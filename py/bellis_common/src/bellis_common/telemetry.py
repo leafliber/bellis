@@ -8,9 +8,12 @@ import threading
 import time
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from types import TracebackType
 from typing import IO, Self
+
+current_trace_id: ContextVar[str | None] = ContextVar("current_trace_id", default=None)
 
 
 def new_trace_id() -> str:
@@ -81,6 +84,13 @@ class JsonlTelemetry:
         finally:
             dur_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
             self.record(name, dur_ms=dur_ms, ok=ok, trace_id=tid, attrs=merged)
+
+    def record_elapsed(
+        self, span: str, start: float, trace_id: str, *, ok: bool = True, **attrs: object
+    ) -> None:
+        self.record(
+            span, dur_ms=(time.perf_counter() - start) * 1000, trace_id=trace_id, ok=ok, attrs=attrs
+        )
 
     def close(self) -> None:
         with self._lock:

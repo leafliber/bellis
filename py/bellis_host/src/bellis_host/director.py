@@ -5,7 +5,7 @@ import json
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock, get_ident
 from typing import Literal, cast
 from uuid import uuid4
@@ -16,13 +16,15 @@ from bellis_common.agent_events import (
     DecisionNeeded,
     FastEvent,
     GameVoiceChanged,
+    GoalSet,
     SceneObserved,
     StepProgress,
 )
 from bellis_common.channel import ChannelError, RpcError
+from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_id
 from bellis_common.wire_codec import ProtocolError
 
-from .audience import AudienceHub, VoteSnapshot
+from .audience import AudienceHub, DanmakuCandidate, VoteSnapshot
 from .director_llm import (
     DEFAULT_PERSONA as DEFAULT_PERSONA,
 )
@@ -67,7 +69,9 @@ class SlowDirector:
         self, safety: SafetyCore, audience: AudienceHub, speech: SpeechArbiter,
         llm: LlmStreamer, *, config: DirectorConfig = _DEFAULT_CONFIG,
         game: GameController | None = None,
+        telemetry: JsonlTelemetry | None = None,
     ):  # fmt: skip
+        self._telemetry = telemetry
         self.safety, self.audience, self.speech = safety, audience, speech
         self.llm, self.config = llm, config
         self.game = game
@@ -193,11 +197,43 @@ class SlowDirector:
                 self._wake_if_live()
 
     async def _respond(self, trigger: str, cancel: asyncio.Event) -> DirectorResult:
+        start, trace_id = time.perf_counter(), new_trace_id()
         candidates = self.audience.drain_candidates()
-        votes = self.audience.active_vote(), self.audience.last_ended_vote()
         with self._events_lock:
             events = tuple(self._game_events)
             self._game_events.clear()
+        token = current_trace_id.set(trace_id)
+        try:
+            result = await self._run_turn(trigger, cancel, candidates, events, trace_id)
+        except asyncio.CancelledError:
+            result = DirectorResult("interrupted")
+        except Exception as exc:
+            result = DirectorResult("error", reason=type(exc).__name__)
+        finally:
+            current_trace_id.reset(token)
+        if self._telemetry:
+            self._telemetry.record_elapsed(
+                "director.turn",
+                start,
+                trace_id,
+                ok=result.action != "error",
+                trigger=trigger,
+                action=result.action,
+                reason=result.reason,
+                candidates=len(candidates),
+                events=len(events),
+            )
+        return result
+
+    async def _run_turn(
+        self,
+        trigger: str,
+        cancel: asyncio.Event,
+        candidates: tuple[DanmakuCandidate, ...],
+        events: tuple[FastEvent, ...],
+        trace_id: str,
+    ) -> DirectorResult:
+        votes = self.audience.active_vote(), self.audience.last_ended_vote()
         game = (
             self.game.director_context(events)
             if self.game and (self.game.link.connected or events)
@@ -217,9 +253,16 @@ class SlowDirector:
 
         playback = reply = None
         game_task: asyncio.Task[CommandAck | None] | None = None
+        stream_start = time.perf_counter()
+        first_delta = True
         stream = self.llm.stream_chat(messages, cancel=cancel)
         try:
             async for delta in stream:
+                if first_delta and delta and self._telemetry:
+                    self._telemetry.record_elapsed(
+                        "director.first_token", stream_start, trace_id, trigger=trigger
+                    )
+                    first_delta = False
                 scanner.feed(delta)
                 text = scanner.text[sent : self.config.max_speak_chars]
                 if scanner.action == "speak" and text:
@@ -227,7 +270,9 @@ class SlowDirector:
                         reply = scanner.reply_to
                         if reply is not None and reply not in ids:
                             raise ValueError("unknown reply target")
-                        req = SpeechRequest(uuid4().hex, chunks(), reply_to=reply)
+                        req = SpeechRequest(
+                            uuid4().hex, chunks(), reply_to=reply, trace_id=trace_id
+                        )
                         playback = asyncio.create_task(self.speech.speak(req))
                     queue.put_nowait(text)
                     sent += len(text)
@@ -240,7 +285,9 @@ class SlowDirector:
                     raise ValueError("inconsistent speech intent")
                 queue.put_nowait(None)
                 if obj.get("game") is not None:
-                    game_task = asyncio.create_task(self._dispatch_game(obj["game"], pending))
+                    game_task = asyncio.create_task(
+                        self._dispatch_game(obj["game"], pending, trace_id)
+                    )
                 outcome = await playback
                 if cancel.is_set():
                     return DirectorResult("interrupted")
@@ -254,14 +301,14 @@ class SlowDirector:
             if scanner.action == "silence" and fields <= {"action", "reason", "game"}:
                 reason = obj.get("reason", "")
                 if isinstance(reason, str):
-                    ack = await self._dispatch_game(obj.get("game"), pending)
+                    ack = await self._dispatch_game(obj.get("game"), pending, trace_id)
                     return DirectorResult("silence", reason=reason, game_ack=ack)
             if scanner.action == "vote":
                 vote, opening = self.audience.start_vote_fields(obj)
-                task = asyncio.create_task(self._announce_end(vote))
+                task = asyncio.create_task(self._announce_end(vote, trace_id))
                 self._votes.add(task)
                 task.add_done_callback(self._votes.discard)
-                await self.speech.speak(SpeechRequest(uuid4().hex, opening))
+                await self.speech.speak(SpeechRequest(uuid4().hex, opening, trace_id=trace_id))
                 return DirectorResult("interrupted" if cancel.is_set() else "vote", opening)
             raise ValueError("invalid intent")
         finally:
@@ -273,7 +320,7 @@ class SlowDirector:
                 await stream.aclose()
 
     async def _dispatch_game(
-        self, raw_game: object, observed: DecisionNeeded | None
+        self, raw_game: object, observed: DecisionNeeded | None, trace_id: str
     ) -> CommandAck | None:
         if raw_game is None or self.game is None:
             return None
@@ -290,6 +337,8 @@ class SlowDirector:
                 command = parse_game_directive(fields, pending_decision=pending)
             else:
                 command = parse_game_directive(fields)
+                if isinstance(command, GoalSet) and command.trace_id is None:
+                    command = replace(command, trace_id=trace_id)
         except ValueError:
             return CommandAck(False, "invalid_game_directive")
         try:
@@ -297,9 +346,9 @@ class SlowDirector:
         except (SafetyError, ChannelError, RpcError, ProtocolError) as exc:
             return CommandAck(False, str(exc) or type(exc).__name__)
 
-    async def _announce_end(self, vote: VoteSnapshot) -> None:
+    async def _announce_end(self, vote: VoteSnapshot, trace_id: str) -> None:
         if result := await self.audience.close_at_deadline(vote):
-            await self.speech.speak(SpeechRequest(uuid4().hex, result[1]))
+            await self.speech.speak(SpeechRequest(uuid4().hex, result[1], trace_id=trace_id))
             self.notify_vote_ended()
 
     def interrupt(self, reason: str = "operator_interrupt") -> None:

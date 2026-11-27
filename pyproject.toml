@@ -17,6 +17,7 @@ dependencies = [
 bellis = "bellis_common.launcher:main"
 bellis-host = "bellis_host.app:main"
 check = "tools.check:main"
+telemetry-stats = "tools.telemetry_stats:main"
 permit-console = "bellis_game.console:main"
 game-agent = "bellis_game.loop.cli:main"
 

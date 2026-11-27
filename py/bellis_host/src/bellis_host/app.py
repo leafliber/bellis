@@ -172,12 +172,14 @@ class HostApp:
                     loop.call_soon_threadsafe(self._schedule_emergency)
 
             stack.callback(self.safety.on_emergency(emergency))
-        voice = self._tts if self._tts is not None else MiniMaxTtsClient(cfg.tts)
+        voice = self._tts
+        if voice is None:
+            voice = MiniMaxTtsClient(cfg.tts, telemetry=telemetry)
         if close := getattr(voice, "close", None):
             stack.push_async_callback(close)
         self.stage = StageServer(self.safety, cfg.stage, on_reauth_needed=self._reauth)
         stack.push_async_callback(self.stage.close)
-        self.speech = SpeechArbiter(self.safety, self.store, self.stage, voice)
+        self.speech = SpeechArbiter(self.safety, self.store, self.stage, voice, telemetry=telemetry)
         stack.push_async_callback(self.speech.close)
         self.audience = AudienceHub(self.safety, self.store)
         model = self._llm
@@ -191,12 +193,14 @@ class HostApp:
         self.game_link = HostGameLink(cfg.game_link, on_event=self._on_game_event)
         stack.push_async_callback(self.game_link.close)
         self.game = GameController(
-            self.safety, self.store, self.game_link, permit_armed=lambda: self.game_permit.armed
-        )
+            self.safety, self.store, self.game_link, permit_armed=lambda: self.game_permit.armed,
+            telemetry=telemetry,
+        )  # fmt: skip
         stack.push_async_callback(self.game.close)
         self.director = SlowDirector(
-            self.safety, self.audience, self.speech, model, config=cfg.director, game=self.game
-        )
+            self.safety, self.audience, self.speech, model, config=cfg.director, game=self.game,
+            telemetry=telemetry,
+        )  # fmt: skip
         stack.push_async_callback(self.director.close)
         self.preflight = HostPreflight(
             safety=self.safety,
@@ -389,6 +393,8 @@ def _live(cfg: HostConfig, args: argparse.Namespace) -> int:
     options.append(f"--link-cred={link_target}" if link_target else "--no-link-cred")
     if args.config:
         options.append(f"--config={args.config}")
+    if cfg.telemetry_path:
+        options.append(f"--telemetry={cfg.telemetry_path}")
     if not cfg.enable_obs:
         options.append("--no-obs")
     group = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -439,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("--link-cred")
         sub.add_argument("--no-link-cred", action="store_true")
         sub.add_argument("--db", type=Path)
+        sub.add_argument("--telemetry", type=Path)
         sub.add_argument("--no-obs", action="store_true")
         sub.add_argument("--console-port", type=int)
         sub.add_argument("--stage-port", type=int)
@@ -467,8 +474,9 @@ def main(argv: list[str] | None = None) -> int:
             target = None if args.no_link_cred else args.link_cred or None
             cfg = replace(cfg, game_link=replace(cfg.game_link, cred_target=target))
         cfg = replace(
-            cfg, db_path=args.db or cfg.db_path, enable_obs=cfg.enable_obs and not args.no_obs
-        )
+            cfg, db_path=args.db or cfg.db_path, enable_obs=cfg.enable_obs and not args.no_obs,
+            telemetry_path=args.telemetry or cfg.telemetry_path,
+        )  # fmt: skip
         if args.console_port is not None:
             cfg = replace(cfg, console=replace(cfg.console, port=args.console_port))
         if args.stage_port is not None:

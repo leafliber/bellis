@@ -4,12 +4,14 @@ import asyncio
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
+from time import perf_counter
 from typing import cast
 from uuid import uuid4
 
 from bellis_common import agent_events as ev
 from bellis_common import channel as ch
 from bellis_common.permit import FATAL_VERIFICATIONS, ReleaseReason
+from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_id
 from bellis_common.wire_codec import ProtocolError
 
 from .game_link import HostGameLink
@@ -56,6 +58,7 @@ def parse_game_directive(
             raise ValueError("timeout_s must be between 5 and 180")
         fields.setdefault("goal_id", uuid4().hex)
         fields.setdefault("max_steps", 8)
+        fields.setdefault("trace_id", None)
         goal = ev.GoalSet.from_dict({"type": ev.GoalSet.TAG, "timeout_s": timeout, **fields})
         if goal.max_steps > 20:
             raise ValueError("max_steps must be between 1 and 20")
@@ -96,7 +99,9 @@ class GameController:
         link: HostGameLink,
         *,
         permit_armed: Callable[[], bool] | None = None,
+        telemetry: JsonlTelemetry | None = None,
     ):
+        self._telemetry = telemetry
         self._safety, self._store, self.link = safety, store, link
         self._permit_armed = permit_armed
         self._off: Callable[[], None] | None = None
@@ -130,6 +135,37 @@ class GameController:
         *,
         source: IntentSource = IntentSource.AGENT,
         holder: str = "director",
+    ) -> ev.CommandAck:
+        start = perf_counter()
+        tid = command.trace_id if isinstance(command, ev.GoalSet) else current_trace_id.get()
+        tid = tid or new_trace_id()
+        if isinstance(command, ev.GoalSet) and command.trace_id is None:
+            command = replace(command, trace_id=tid)
+        accepted, reason = False, ""
+        try:
+            ack = await self._dispatch(command, source, holder)
+            accepted, reason = ack.accepted, ack.reason
+            return ack
+        except (Exception, asyncio.CancelledError) as exc:
+            reason = str(exc) if isinstance(exc, SafetyError) else type(exc).__name__
+            raise
+        finally:
+            if self._telemetry:
+                goal_id = getattr(command, "goal_id", None)
+                self._telemetry.record_elapsed(
+                    "game.dispatch",
+                    start,
+                    tid,
+                    ok=accepted,
+                    command=command.TAG,
+                    source=source.value,
+                    accepted=accepted,
+                    reason=reason,
+                    **({"goal_id": goal_id} if goal_id else {}),
+                )
+
+    async def _dispatch(
+        self, command: ev.SlowCommand, source: IntentSource, holder: str
     ) -> ev.CommandAck:
         async with self._admission:
             if not self.link.connected:

@@ -79,7 +79,6 @@ class FastLoop:
         self._model_stop: GoalStuck | None = None
         self._steps = 0
         self._last_frame: int | None = None
-        self._trace = new_trace_id()
 
     async def _beat(self) -> None:
         seq = 0
@@ -124,8 +123,7 @@ class FastLoop:
 
     def _span(self, name: str, start: float, ok: bool, **attrs: object) -> None:
         if self._telemetry is not None:
-            ms = (perf_counter() - start) * 1000
-            self._telemetry.record(name, dur_ms=ms, ok=ok, trace_id=self._trace, attrs=attrs)
+            self._telemetry.record_elapsed(name, start, self._trace, ok=ok, **attrs)
 
     def _stuck(self, goal: GoalSet, reason: str, detail: str) -> GoalStuck:
         return GoalStuck(goal.goal_id, reason, detail, self._steps, self._last_frame)
@@ -152,6 +150,7 @@ class FastLoop:
         if self._work is not None or self._cleanup is not None:
             raise RuntimeError("this producer generation has already been used")
         start = perf_counter()
+        self._trace = goal.trace_id or new_trace_id()
         control = control or LoopControl()
         cancelled = asyncio.create_task(control.cancel_event.wait())
         signal = self._executor.release_signal()
@@ -159,7 +158,9 @@ class FastLoop:
         try:
             if not (control.paused or control.cancelled or signal.done()):
                 self._heartbeat = asyncio.create_task(self._beat())
-            self._work = asyncio.create_task(self._drive(goal, control, next_producer, budget))
+            self._work = asyncio.create_task(
+                self._drive(goal, control, next_producer, budget, start)
+            )
             with suppress(TimeoutError):
                 async with budget:
                     await asyncio.wait(
@@ -293,10 +294,12 @@ class FastLoop:
         control: LoopControl,
         next_producer: Callable[[], Producer] | None,
         budget: asyncio.Timeout,
+        goal_start: float,
     ) -> LoopOutcome | None:
         history: deque[ActionRecord] = deque(maxlen=self._config.history_limit)
         errors = no_change = 0
         voice_waited = False
+        first_input = True
         last_highlight, highlight_step = "", -1
         last_scene: tuple[str, str] | None = None
         system = build_system_prompt(self._profile)
@@ -439,6 +442,17 @@ class FastLoop:
                         execution = await self._executor.execute_input(
                             proposal, before_frame=frame, transform=image.transform
                         )
+                        status = execution.status
+                        if first_input and status in (
+                            Status.VERIFIED_CHANGED,
+                            Status.NO_VISUAL_CHANGE,
+                            Status.NO_NEW_FRAME,
+                        ):
+                            self._span(
+                                "game.first_action", goal_start, status == Status.VERIFIED_CHANGED,
+                                goal_id=goal.goal_id, step=step, action=action, status=str(status),
+                            )  # fmt: skip
+                            first_input = False
                         if execution.status == Status.VERIFIED_CHANGED:
                             await self._executor.wait_for_settle()
                             if (release := self._executor.last_release) is not None:

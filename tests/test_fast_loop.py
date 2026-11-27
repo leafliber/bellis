@@ -224,10 +224,12 @@ async def test_completion_history_heartbeat_and_redaction(tmp_path: Path) -> Non
     raw = path.read_text("utf-8")
     assert "private" not in raw and "base64" not in raw
     rows = [json.loads(line) for line in raw.splitlines()]
-    assert [row["span"] for row in rows] == ["loop.step"] * 3 + ["loop.goal"]
+    assert [row["span"] for row in rows] == ["game.first_action"] + ["loop.step"] * 3 + [
+        "loop.goal"
+    ]
     assert all(row["ok"] and row["trace_id"] == s.model.traces[0] for row in rows)
     assert all(t == s.model.traces[0] for t in s.model.traces)
-    for row, record in zip(rows[:3], s.records, strict=True):
+    for row, record in zip(rows[1:4], s.records, strict=True):
         assert row["attrs"] == dict(
             step=record.step,
             frame_number=record.frame_number,

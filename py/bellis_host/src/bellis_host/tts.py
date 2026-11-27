@@ -5,11 +5,14 @@ import json
 import logging
 import math
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Any, Self, cast
 
 from bellis_common.cred import CredError, read_secret_text
+from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_id
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 from websockets.protocol import State
@@ -99,7 +102,14 @@ def _words(sub: dict[str, Any], base_ms: float) -> tuple[WordStamp, ...]:
 
 
 class MiniMaxTtsClient:
-    def __init__(self, config: MinimaxConfig = MinimaxConfig(), *, api_key: str | None = None):
+    def __init__(
+        self,
+        config: MinimaxConfig = MinimaxConfig(),
+        *,
+        api_key: str | None = None,
+        telemetry: JsonlTelemetry | None = None,
+    ):
+        self._telemetry = telemetry
         self.config, self.sample_rate = config, config.sample_rate
         self._key = api_key
         self._lock = asyncio.Lock()
@@ -181,6 +191,23 @@ class MiniMaxTtsClient:
     async def synthesize(
         self, text: str, *, cancel: asyncio.Event | None = None
     ) -> AsyncIterator[TtsChunk]:
+        start, tid = perf_counter(), current_trace_id.get() or new_trace_id()
+        ok, samples = False, 0
+        try:
+            async with aclosing(self._stream(text, cancel, tid)) as stream:
+                async for chunk in stream:
+                    samples += len(chunk.pcm) // 2
+                    yield chunk
+            ok = samples > 0 and not (cancel is not None and cancel.is_set())
+        finally:
+            if self._telemetry:
+                self._telemetry.record_elapsed(
+                    "tts.synthesize", start, tid, ok=ok, model=self.config.model, samples=samples
+                )
+
+    async def _stream(
+        self, text: str, cancel: asyncio.Event | None, trace_id: str
+    ) -> AsyncGenerator[TtsChunk]:
         async with self._lock:
             if cancel and cancel.is_set():
                 return
@@ -191,6 +218,7 @@ class MiniMaxTtsClient:
                 ws = await self._session()
                 if cancel and cancel.is_set():
                     return
+                continued = perf_counter()
                 await ws.send(json.dumps({"event": "task_continue", "text": text}))
                 await ws.send('{"event":"task_flush"}')
                 flushed = True
@@ -228,6 +256,10 @@ class MiniMaxTtsClient:
                     audio = tail + bytes.fromhex(data.get("audio") or "")
                     size = len(audio) & ~1
                     pcm, tail = audio[:size], audio[size:]
+                    if pcm and samples == 0 and self._telemetry:
+                        self._telemetry.record_elapsed(
+                            "tts.first_audio", continued, trace_id, model=self.config.model
+                        )
                     samples += size // 2
                     words: tuple[WordStamp, ...] = ()
                     if sub := data.get("subtitle"):

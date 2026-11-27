@@ -247,7 +247,11 @@ async def test_live_siblings_after_host_crash(
 ) -> None:
     assert watchdog_exe.is_file()
     config = tmp_path / "live.toml"
-    config.write_text(f'[obs]\nurl="{obs.config.url}"\nstop_stream=true\n', encoding="utf-8")
+    config.write_text(
+        f'telemetry_path="default.jsonl"\n[obs]\nurl="{obs.config.url}"\nstop_stream=true\n',
+        encoding="utf-8",
+    )
+    telemetry = tmp_path / "live override.jsonl"
     env = {**os.environ, "BELLIS_OBS_PASSWORD": "password", "BELLIS_VLM_API_KEY": "offline"}
     launcher = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -260,6 +264,8 @@ async def test_live_siblings_after_host_crash(
         str(config),
         "--db",
         str(tmp_path / "host.db"),
+        "--telemetry",
+        str(telemetry),
         "--stage-port",
         "0",
         "--console-port",
@@ -280,6 +286,7 @@ async def test_live_siblings_after_host_crash(
                 fields[name] = value
         host, watchdog = int(fields["Host PID"]), int(fields["Watchdog PID"])
         assert len({launcher.pid, host, watchdog}) == 3
+        assert telemetry.is_file() and not (tmp_path / "default.jsonl").exists()
         assert not obs.batches
         os.kill(host, 77)  # Windows reserves exit codes 0 and 1 for console signals.
         await asyncio.wait_for(obs.batch_seen.wait(), 4)

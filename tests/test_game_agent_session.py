@@ -36,6 +36,9 @@ ACK = ev.CommandAck(True)
 
 
 def test_event_contract() -> None:
+    legacy_goal = GOAL.to_dict()
+    del legacy_goal["trace_id"]
+    assert ev.parse_slow_command(legacy_goal) == GOAL
     for cmd in (GOAL, ev.GoalCancel(), ev.PacingPause(), ev.PacingResume(), RESOLVED):
         assert ev.parse_slow_command(cmd.to_dict()) == cmd
     for event in (COMPLETED, STUCK, RELEASED, NEEDED, HIGHLIGHT):
@@ -46,6 +49,8 @@ def test_event_contract() -> None:
         dict(GOAL.to_dict(), extra=True),
         dict(GOAL.to_dict(), max_steps=True),
         dict(GOAL.to_dict(), timeout_s=-1),
+        dict(GOAL.to_dict(), trace_id=" "),
+        dict(GOAL.to_dict(), trace_id=False),
         *(dict(RESOLVED.to_dict(), chosen_index=i) for i in (-1, 4, True)),
         *(
             dict(RESOLVED.to_dict(), **{k: " "})

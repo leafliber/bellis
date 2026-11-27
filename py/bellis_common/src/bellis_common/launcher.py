@@ -109,6 +109,7 @@ def _cleanup_cred_for_pid(target: str | None, pid: int) -> None:
 
 
 def _add_host_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--telemetry", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--db", type=Path)
     parser.add_argument("--no-obs", action="store_true")
@@ -125,7 +126,6 @@ def _add_game_core_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--core-cred", default=cred.DEFAULT_CORE_TARGET)
     parser.add_argument("--core-exe", type=Path)
     parser.add_argument("--emergency-hotkey", default=task_xml.DEFAULT_EMERGENCY_HOTKEY)
-    parser.add_argument("--telemetry", type=Path)
     parser.add_argument("--base-url")
     parser.add_argument("--model")
 
@@ -139,6 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     game_p = sub.add_parser("game", help="Run standalone permit-console and game-agent.")
     _add_game_core_args(game_p)
+    game_p.add_argument("--telemetry", type=Path)
     game_p.add_argument("--permit-cred", default=cred.DEFAULT_SESSION_TARGET)
     game_p.add_argument("--goal", required=True)
     game_p.add_argument("--max-steps", type=int, default=8)
@@ -166,10 +167,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _telemetry_path(args: argparse.Namespace, role: str) -> Path | None:
+    path: Path | None = args.telemetry
+    if path is None or args.command != "all":
+        return path
+    return path.with_name(f"{path.stem}.{role}{path.suffix}")
+
+
 def _host_live_args(args: argparse.Namespace) -> list[str]:
     out = ["live", "--permit-cred", args.permit_cred, "--link-cred", args.link_cred]
     for flag, value in (
         ("--config", args.config),
+        ("--telemetry", _telemetry_path(args, "host")),
         ("--db", args.db),
         ("--console-port", args.console_port),
         ("--stage-port", args.stage_port),
@@ -196,7 +205,7 @@ def _game_common_args(args: argparse.Namespace) -> list[str]:
     elif args.core_exe is not None:
         out.extend(["--core-exe", str(args.core_exe)])
     for flag, value in (
-        ("--telemetry", args.telemetry),
+        ("--telemetry", _telemetry_path(args, "game")),
         ("--base-url", args.base_url),
         ("--model", args.model),
     ):

@@ -62,10 +62,13 @@ class GoalSet(TaggedModel):
     description: str
     max_steps: int = 8
     timeout_s: float = 90.0
+    trace_id: str | None = None
 
     def __post_init__(self) -> None:
         _text(self.goal_id)
         _text(self.description)
+        if self.trace_id is not None:
+            _text(self.trace_id)
         if not positive_count(self.max_steps):
             raise ProtocolError("max_steps must be a positive integer")
         if not positive_time(self.timeout_s):
@@ -279,6 +282,10 @@ type FastEvent = (
 
 
 def parse_slow_command(raw: object) -> SlowCommand:
+    if isinstance(raw, dict):
+        raw = cast(dict[str, object], raw)
+        if raw.get("type") == GoalSet.TAG and "trace_id" not in raw:
+            raw = {**raw, "trace_id": None}
     return decode_tagged(
         raw, (GoalSet, GoalCancel, PacingPause, PacingResume, DecisionResolved), "host.command"
     )

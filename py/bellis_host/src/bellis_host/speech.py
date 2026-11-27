@@ -9,8 +9,11 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import IntEnum
 from threading import get_ident
+from time import perf_counter
 from typing import Literal, Protocol
 from uuid import uuid4
+
+from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_id
 
 from .safety import IntentRequest, Lease, LeaseUpdate, SafetyCore, SafetyError
 from .stage import StageEvent, StageServer
@@ -114,6 +117,7 @@ class SpeechRequest:
     source: IntentSource = IntentSource.AGENT
     holder: str = "speech"
     reply_to: str | None = None
+    trace_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +141,9 @@ class TtsSynthesizer(Protocol):
 @dataclass
 class _Utterance:
     request: SpeechRequest
+    trace_id: str
+    start: float
+    sent_audio: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event)
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     terminal: asyncio.Event = field(default_factory=asyncio.Event)
@@ -163,7 +170,9 @@ class SpeechArbiter:
         tts: TtsSynthesizer,
         *,
         max_history: int = 12,
+        telemetry: JsonlTelemetry | None = None,
     ):
+        self._telemetry = telemetry
         self.safety, self.store, self.stage, self.tts = safety, store, stage, tts
         self._history: deque[str] = deque(maxlen=max_history)
         self._active: _Utterance | None = None
@@ -240,6 +249,15 @@ class SpeechArbiter:
                     await self.stage.send_timing(sid, token, a.starts)
                 if chunk.pcm:
                     await self.stage.send_audio(sid, token, chunk.pcm)
+                    if self._telemetry and not a.sent_audio:
+                        self._telemetry.record_elapsed(
+                            "speech.first_audio",
+                            a.start,
+                            a.trace_id,
+                            priority=a.request.priority.name.lower(),
+                            source=a.request.source.value,
+                        )
+                        a.sent_audio = True
                     samples += len(chunk.pcm) // 2
         finally:
             if isinstance(stream, AsyncGenerator):
@@ -267,7 +285,40 @@ class SpeechArbiter:
             await self._sentence(a, line, token)
 
     async def speak(self, request: SpeechRequest) -> SpeechOutcome:
-        a = _Utterance(request, full=request.text if isinstance(request.text, str) else "")
+        start = perf_counter()
+        tid = request.trace_id or new_trace_id()
+        a = _Utterance(
+            request, tid, start, full=request.text if isinstance(request.text, str) else ""
+        )
+        token = current_trace_id.set(tid)
+        status: Status = "failed"
+        reason = ""
+        try:
+            outcome = await self._speak(a)
+            status, reason = outcome.status, outcome.reason
+            return outcome
+        except asyncio.CancelledError:
+            status, reason = "interrupted", "cancelled"
+            raise
+        except Exception as exc:
+            reason = type(exc).__name__
+            raise
+        finally:
+            current_trace_id.reset(token)
+            if self._telemetry:
+                self._telemetry.record_elapsed(
+                    "speech.utterance",
+                    start,
+                    tid,
+                    ok=status == "completed",
+                    status=status,
+                    reason=reason,
+                    heard_chars=len(a.heard),
+                    full_chars=len(a.full),
+                )
+
+    async def _speak(self, a: _Utterance) -> SpeechOutcome:
+        request = a.request
         if self._closed:
             return SpeechOutcome(request.key, "denied", "", a.full, "closed")
         payload = {"reply_to": request.reply_to}
