@@ -159,6 +159,7 @@ class ConsoleServer:
                 "game_objective": self.game.objective_snapshot() if self.game else None,
                 "game_queued_goal": self.game.queued_goal_snapshot() if self.game else None,
                 "stage_connected": bool(self.stage and self.stage.connected),
+                "obs_connected": self.preflight.obs.connected if self.preflight.obs else None,
                 "pending_danmaku": self.audience.pending_count() if self.audience else 0,
                 "active_vote": vote and asdict(vote),
                 "recent_heard": self.speech.recent_heard() if self.speech else (),

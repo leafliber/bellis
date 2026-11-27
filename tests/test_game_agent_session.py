@@ -533,6 +533,7 @@ def test_serve_stdout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFix
         callbacks["on_command"](RESOLVED, ev.CommandAck(False, "idle"))
         callbacks["on_step"](record)
         callbacks["on_event"](COMPLETED)
+        callbacks["on_disconnected"]()
 
     session.run.side_effect = run
     monkeypatch.setattr(cli, "GameSession", factory)
@@ -541,7 +542,11 @@ def test_serve_stdout(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFix
     )
     monkeypatch.setattr(cli, "_start_core", AsyncMock())
     assert cli.main(["serve", "--core-exe", "core.exe", "--link-cred", "link"]) == 0
-    start, connected, accepted, rejected, step, event, end = capsys.readouterr().out.splitlines()
+    start, connected, accepted, rejected, step, event, lost, end = (
+        capsys.readouterr().out.splitlines()
+    )
+    assert factory.call_args.args[4].reconnect
+    assert lost == "[game-agent] host disconnected, reconnecting..."
     assert start == f"[game-agent] starting {PROFILE.game_id} ({PROFILE.window.process_name})"
     assert connected == "[game-agent] connected host (link)"
     assert "地图" in accepted

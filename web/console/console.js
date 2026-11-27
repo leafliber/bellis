@@ -264,7 +264,7 @@ function renderStatus(s) {
   const queued = s.game_queued_goal;
   const unknown = s.unknown_intents || [];
   const signature = JSON.stringify([
-    s.mode, s.stage_connected, permit.connected, permit.capture, game.connected, unknown.length,
+    s.mode, s.obs_connected, s.stage_connected, permit.connected, permit.capture, game.connected, unknown.length,
   ]);
   if (lastReadinessSignature !== null && signature !== lastReadinessSignature) {
     void refreshPreflight().catch(() => {});

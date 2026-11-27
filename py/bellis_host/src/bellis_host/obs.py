@@ -4,15 +4,17 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Self, cast
 from uuid import uuid4
 
-from bellis_common.cred import read_secret_text
+from bellis_common.cred import CredError, read_secret_text
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 from websockets.typing import Subprotocol
@@ -123,7 +125,23 @@ class ObsClient:
         *,
         password: str | None = None,
         on_external_emergency: Callable[[str], object] | None = None,
+        auto_reconnect: bool = False,
+        reconnect_initial_s: float = 0.5,
+        reconnect_max_s: float = 5.0,
+        on_connection: Callable[[bool], object] | None = None,
     ) -> None:
+        if (
+            type(reconnect_initial_s) not in (int, float)
+            or type(reconnect_max_s) not in (int, float)
+            or not 0 < reconnect_initial_s <= reconnect_max_s < math.inf
+        ):
+            raise ValueError("expected finite positive OBS reconnect delays, initial <= max")
+        self._auto_reconnect = auto_reconnect
+        self._initial, self._maximum = reconnect_initial_s, reconnect_max_s
+        self._on_connection = on_connection
+        self._closed = False
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._opening: asyncio.Task[None] | None = None
         self.config = config
         self._password = password
         self._external = on_external_emergency
@@ -136,43 +154,79 @@ class ObsClient:
 
     @property
     def connected(self) -> bool:
-        return self._ws is not None
+        return not self._closed and self._ws is not None
 
     async def connect(self) -> None:
         async with self._lifecycle:
+            if self._closed:
+                raise ObsError("OBS client is closed")
             if self._ws is not None:
                 return
-            ws = None
+            if self._reader:
+                await asyncio.shield(self._reader)
+            if self._closed:
+                raise ObsError("OBS client is closed")
+            opening = self._opening = asyncio.create_task(self._open())
             try:
-                async with asyncio.timeout(self.config.rpc_timeout_s):
-                    ws = await connect(
-                        self.config.url,
-                        subprotocols=[Subprotocol("obswebsocket.json")],
-                        host="127.0.0.1",
-                        proxy=None,
-                        close_timeout=self.config.rpc_timeout_s,
-                    )
-                    op, hello = await _receive(ws)
-                    if op != 0:
-                        raise ObsError("expected OBS Hello")
-                    identify: Packet = {"rpcVersion": 1, "eventSubscriptions": (1 << 2) | (1 << 3)}
-                    if isinstance(hello.get("authentication"), dict):
-                        auth = _object(hello["authentication"])
-                        password = resolve_obs_password(self.config, self._password)
-                        identify["authentication"] = obs_auth_string(
-                            password, auth["salt"], auth["challenge"]
-                        )
-                    await ws.send(json.dumps({"op": 1, "d": identify}))
-                    op, reply = await _receive(ws)
-                    if op != 2 or reply.get("negotiatedRpcVersion") != 1:
-                        raise ObsError("expected Identified for OBS RPC v1")
-                    self._ws = ws
-                    self._reader = asyncio.create_task(self._read(ws))
-            except (WebSocketException, OSError, KeyError, TypeError, ValueError) as exc:
-                raise ObsError("OBS connection failed") from exc
+                await opening
+            except asyncio.CancelledError:
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+                raise
             finally:
-                if ws is not None and self._ws is None:
-                    await ws.close()
+                self._opening = None
+
+    async def _open(self) -> None:
+        ws = None
+        try:
+            async with asyncio.timeout(self.config.rpc_timeout_s):
+                ws = await connect(
+                    self.config.url,
+                    subprotocols=[Subprotocol("obswebsocket.json")],
+                    host="127.0.0.1",
+                    proxy=None,
+                    close_timeout=self.config.rpc_timeout_s,
+                )
+                op, hello = await _receive(ws)
+                if op != 0:
+                    raise ObsError("expected OBS Hello")
+                identify: Packet = {"rpcVersion": 1, "eventSubscriptions": (1 << 2) | (1 << 3)}
+                if isinstance(hello.get("authentication"), dict):
+                    auth = _object(hello["authentication"])
+                    password = resolve_obs_password(self.config, self._password)
+                    identify["authentication"] = obs_auth_string(
+                        password, auth["salt"], auth["challenge"]
+                    )
+                await ws.send(json.dumps({"op": 1, "d": identify}))
+                op, reply = await _receive(ws)
+                if op != 2 or reply.get("negotiatedRpcVersion") != 1:
+                    raise ObsError("expected Identified for OBS RPC v1")
+                if self._closed:
+                    raise ObsError("OBS client is closed")
+                self._ws = ws
+                self._reader = asyncio.create_task(self._read(ws))
+                self._notify(True)
+        except (WebSocketException, OSError, KeyError, TypeError, ValueError, CredError) as exc:
+            raise ObsError("OBS connection failed") from exc
+        finally:
+            if ws is not None and self._ws is None:
+                await ws.close()
+
+    def _notify(self, connected: bool) -> None:
+        if self._on_connection:
+            with suppress(Exception):
+                self._on_connection(connected)
+
+    async def _reconnect(self) -> None:
+        delay = self._initial
+        while not self._closed and not self.connected:
+            await asyncio.sleep(delay)
+            try:
+                await self.connect()
+            except ObsError:
+                delay = min(delay * 2, self._maximum)
+            else:
+                delay = self._initial
 
     def _event(self, name: str, data: Packet) -> None:
         if name == _SCENE:
@@ -203,17 +257,27 @@ class ObsClient:
                         future.set_result(data)
         except (WebSocketException, OSError, ValueError, TypeError, KeyError, ObsError):
             pass
+        except Exception as exc:
+            logging.error("OBS reader failed (%s)", type(exc).__name__)
         finally:
             self._ws = None
             self._echo.clear()
             for _, future in self._pending.values():
                 if not future.done():
                     future.set_exception(ObsError("OBS reader disconnected"))
-            await ws.close()
+            self._notify(False)
+            with suppress(WebSocketException, OSError):
+                await ws.close()
+            if (
+                self._auto_reconnect
+                and not self._closed
+                and (self._reconnect_task is None or self._reconnect_task.done())
+            ):
+                self._reconnect_task = asyncio.create_task(self._reconnect())
 
     async def _rpc(self, op: int, data: Packet) -> Packet:
         ws = self._ws
-        if ws is None:
+        if ws is None or self._closed:
             raise ObsError("OBS is disconnected")
         rid = str(uuid4())
         future: asyncio.Future[Packet] = asyncio.get_running_loop().create_future()
@@ -226,6 +290,8 @@ class ObsClient:
             raise ObsError("OBS request failed") from exc
         finally:
             self._pending.pop(rid, None)
+            if future.done() and not future.cancelled():
+                future.exception()  # send() can fail concurrently with the reader.
 
     async def request(self, request_type: str, data: Packet | None = None) -> ObsRequestResult:
         reply = await self._rpc(6, {"requestType": request_type, "requestData": data or {}})
@@ -250,6 +316,8 @@ class ObsClient:
         self._echo[name] = asyncio.get_running_loop().time() + self.config.rpc_timeout_s
 
     async def run_emergency(self, timeout: float = 1.0) -> EmergencyOutcome:
+        if not self.connected:
+            raise ObsError("OBS is disconnected")
         requests: list[Packet] = [
             {
                 "requestType": "SetInputMute",
@@ -321,6 +389,12 @@ class ObsClient:
                 raise ObsError(f"找不到{label}「{expected}」")
 
     async def close(self) -> None:
+        self._closed = True
+        if self._reconnect_task:
+            self._reconnect_task.cancel()
+            await asyncio.gather(self._reconnect_task, return_exceptions=True)
+        if self._opening:
+            self._opening.cancel()
         async with self._lifecycle:
             if self._ws is not None:
                 await self._ws.close()

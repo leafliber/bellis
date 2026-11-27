@@ -261,7 +261,7 @@ async def _serve(args: argparse.Namespace) -> int:
         telemetry, vlm, ring, audio_ring = await _resources(stack, args, profile)
 
         core = _core_client(core_options(args), lambda: session)
-        config = GameSessionConfig(link_cred_target=args.link_cred)
+        config = GameSessionConfig(link_cred_target=args.link_cred, reconnect=True)
         voice = _build_voice_monitor(
             audio_ring,
             args.vad_model,
@@ -271,6 +271,9 @@ async def _serve(args: argparse.Namespace) -> int:
             core, ring, vlm, profile, config, telemetry=telemetry, voice=voice,
             on_connected=lambda: print(
                 f"[game-agent] connected host ({args.link_cred})", flush=True
+            ),
+            on_disconnected=lambda: print(
+                "[game-agent] host disconnected, reconnecting...", flush=True
             ),
             on_command=_log_command,
             on_step=lambda record: _log_json("[step]", record.to_prompt_dict()),

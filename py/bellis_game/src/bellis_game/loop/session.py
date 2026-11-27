@@ -1,4 +1,4 @@
-"""Run successive bounded goals on one authenticated Host connection."""
+"""Run bounded goals across authenticated Host connections."""
 
 import asyncio
 from collections.abc import Callable
@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from bellis_common import agent_events as ev
 from bellis_common import channel as ch
 from bellis_common.agent_events import AgentLinkMethods as Methods
-from bellis_common.cred import read_session_info
+from bellis_common.cred import CredError, read_session_info
 from bellis_common.permit_messages import Empty, InputReleasedParams, Producer
 from bellis_common.telemetry import JsonlTelemetry
 from bellis_common.wire_codec import ProtocolError
@@ -34,8 +34,24 @@ class GameSessionConfig:
     rpc_timeout_s: float = 2.0
     producer_id: str = ev.GAME_AGENT_ROLE
     loop_config: LoopConfig = LoopConfig()
+    reconnect: bool = False
+    reconnect_initial_s: float = 0.25
+    reconnect_max_s: float = 5.0
+    max_reconnect_attempts: int | None = None
 
     def __post_init__(self) -> None:
+        if type(self.reconnect) is not bool:
+            raise ValueError("reconnect must be a boolean")
+        if not (
+            ev.positive_time(self.reconnect_initial_s)
+            and ev.positive_time(self.reconnect_max_s)
+            and self.reconnect_initial_s <= self.reconnect_max_s
+        ):
+            raise ValueError("expected finite positive reconnect delays, initial <= max")
+        if self.max_reconnect_attempts is not None and not ev.positive_count(
+            self.max_reconnect_attempts
+        ):
+            raise ValueError("max_reconnect_attempts must be a positive integer")
         if not ev.positive_time(self.rpc_timeout_s):
             raise ValueError("rpc_timeout_s must be finite and positive")
         if type(self.producer_id) is not str or not self.producer_id.strip():
@@ -66,20 +82,26 @@ class GameSession:
         voice: VoiceMonitor | None = None,
         on_step: Callable[[ActionRecord], None] | None = None,
         on_connected: Callable[[], None] | None = None,
+        on_disconnected: Callable[[], None] | None = None,
         on_command: Callable[[ev.SlowCommand, ev.CommandAck], None] | None = None,
         on_event: Callable[[ev.FastEvent], None] | None = None,
     ) -> None:
         self._core, self._frames, self._vlm, self._profile = core, frames, vlm, profile
         self._config, self._telemetry, self._voice = config, telemetry, voice
         self._on_step = on_step
+        self._on_disconnected = on_disconnected
+        self._last_voice: ev.GameVoiceChanged | None = None
         self._on_connected, self._on_command, self._on_event = on_connected, on_command, on_event
         self._generation = 0
         self._executor: ActionExecutor | None = None
         self._control: LoopControl | None = None
         self._goal_id: str | None = None
         self._peer: ch.RpcPeer | None = None
+        self._hello_done = False
         self._paused = self._closed = False
-        self._goals = asyncio.TaskGroup()
+        self._goals: asyncio.TaskGroup | None = None
+        self._connecting: asyncio.Task[ch.Connection] | None = None
+        self._stop_event = asyncio.Event()
         self._finished = asyncio.Event()
         self._finished.set()
 
@@ -96,38 +118,86 @@ class GameSession:
             self._executor.on_released(rel)
 
     def on_voice_changed(self, state: str, reason: str = "") -> None:
-        self._emit_event(ev.GameVoiceChanged(state, reason))
+        self._last_voice = ev.GameVoiceChanged(state, reason)
+        self._emit_event(self._last_voice)
 
     async def run(self) -> None:
         if self._closed or not self._finished.is_set():
             raise RuntimeError("game session cannot start")
         self._finished.clear()
+        cfg = self._config
+        attempts, delay = 0, cfg.reconnect_initial_s
         try:
-            async with AsyncExitStack() as stack:
-                creds = self._config.credentials()
-                conn = await ch.connect(creds.path, ev.GAME_AGENT_ROLE, creds.key)
-                peer = self._peer = ch.RpcPeer(conn, timeout=self._config.rpc_timeout_s)
-                stack.push_async_callback(peer.close)
-                if self._closed:
-                    return
-                await stack.enter_async_context(self._goals)
-                stack.callback(self._disconnect)
-                peer.handle(Methods.HOST_COMMAND, self._handle_command)
-                hello = ev.AgentHelloParams(self._profile.game_id, self._profile.display_name)
+            while not self._closed:
                 try:
-                    Empty.from_dict(await peer.request(Methods.AGENT_HELLO, hello.to_dict()))
-                except ch.ChannelError:
-                    if self._closed:
-                        return
-                    raise
-                _observe(self._on_connected)
-                await asyncio.shield(peer.closed)
+                    await self._cycle()
+                except (ch.ChannelError, ch.RpcError, CredError, OSError):
+                    if not cfg.reconnect and not self._closed:
+                        raise
+                else:
+                    if not self._closed:
+                        _observe(self._on_disconnected)
+                    attempts, delay = 0, cfg.reconnect_initial_s
+                if self._closed or not cfg.reconnect:
+                    break
+                if (
+                    cfg.max_reconnect_attempts is not None
+                    and attempts >= cfg.max_reconnect_attempts
+                ):
+                    break
+                attempts += 1
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop_event.wait(), delay)
+                delay = min(delay * 2, cfg.reconnect_max_s)
         finally:
             self._closed = True
             self._finished.set()
 
-    def _disconnect(self) -> None:
-        self._closed = True
+    async def _cycle(self) -> None:
+        async with AsyncExitStack() as stack:
+            creds = self._config.credentials()
+            connecting = self._connecting = asyncio.create_task(
+                ch.connect(creds.path, ev.GAME_AGENT_ROLE, creds.key)
+            )
+            try:
+                conn = await connecting
+            except asyncio.CancelledError:
+                connecting.cancel()
+                (result,) = await asyncio.gather(connecting, return_exceptions=True)
+                if isinstance(result, ch.Connection):
+                    await result.close()  # Cancellation raced with a completed connection.
+                if self._closed:
+                    return
+                raise
+            finally:
+                self._connecting = None
+            peer = ch.RpcPeer(conn, timeout=self._config.rpc_timeout_s)
+            stack.push_async_callback(peer.close)
+            if self._closed:
+                return
+            self._peer = peer
+            self._goals = await stack.enter_async_context(asyncio.TaskGroup())
+            stack.callback(self._cancel_goal)
+            stack.callback(peer.handle(Methods.HOST_COMMAND, self._handle_command))
+            hello = ev.AgentHelloParams(self._profile.game_id, self._profile.display_name)
+            try:
+                Empty.from_dict(await peer.request(Methods.AGENT_HELLO, hello.to_dict()))
+            except (ch.ChannelError, ch.RpcError) as exc:
+                handshake_error = exc
+            else:
+                if self._closed:
+                    return
+                self._hello_done = True
+                if self._last_voice:
+                    self._send_event(self._last_voice)
+                _observe(self._on_connected)
+                await asyncio.shield(peer.closed)
+                return
+        raise handshake_error
+
+    def _cancel_goal(self) -> None:
+        self._peer = self._goals = None
+        self._hello_done = self._paused = False
         if self._control:
             self._control.cancel("host_disconnected")
 
@@ -141,7 +211,7 @@ class GameSession:
         return ack.to_dict()
 
     def _apply_command(self, cmd: ev.SlowCommand) -> ev.CommandAck:
-        if self._closed:
+        if self._closed or self._goals is None:
             return ev.CommandAck(False, "closed")
         if isinstance(cmd, ev.GoalSet):
             if self._control:
@@ -153,7 +223,7 @@ class GameSession:
                 config=self._config.loop_config, telemetry=self._telemetry, voice=self._voice,
                 on_step=lambda record: _observe(self._on_step, record),
                 on_event=self._emit_event,
-                on_progress=self._emit_progress,
+                on_progress=self._send_event,
             )  # fmt: skip
             self._control = LoopControl()
             if self._paused:
@@ -187,19 +257,22 @@ class GameSession:
             self._control = self._executor = self._goal_id = None
         self._emit_event(outcome)
 
-    def _emit_progress(self, event: ev.StepProgress) -> None:
-        if self._peer and self._peer.connection.is_open:
+    def _send_event(self, event: ev.StepProgress | ev.FastEvent) -> None:
+        if self._hello_done and self._peer and self._peer.connection.is_open:
             with suppress(ch.ChannelError):
                 self._peer.notify(Methods.GAME_EVENT, event.to_dict())
 
     def _emit_event(self, event: ev.FastEvent) -> None:
-        if self._peer and self._peer.connection.is_open:
-            with suppress(ch.ChannelError):
-                self._peer.notify(Methods.GAME_EVENT, event.to_dict())
+        self._send_event(event)
         _observe(self._on_event, event)
 
     async def close(self) -> None:
-        self._disconnect()
+        self._closed = True
+        self._stop_event.set()
+        if self._connecting:
+            self._connecting.cancel()
+        if self._control:
+            self._control.cancel("host_disconnected")
         if self._peer:
             await self._peer.close()
         await self._finished.wait()

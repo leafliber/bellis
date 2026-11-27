@@ -12,6 +12,7 @@ import tomllib
 from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Self
 
@@ -33,7 +34,7 @@ from .game_link import GameLinkConfig, HostGameLink
 from .game_permit import GamePermitConfig, HostGamePermit
 from .obs import ObsClient, ObsConfig, ObsError, resolve_obs_password
 from .preflight import HostPreflight
-from .safety import EmergencySummary, SafetyConfig, SafetyCore
+from .safety import EmergencySummary, HostMode, SafetyConfig, SafetyCore
 from .speech import SpeechArbiter, TtsSynthesizer
 from .stage import StageConfig, StageServer
 from .store import HostStore
@@ -132,7 +133,9 @@ class HostApp:
         self._info: StartInfo | None = None
         self._closed = False
         self._emergency: asyncio.Task[None] | None = None
-        self._refresh: asyncio.Task[None] | None = None
+        self._refresh: asyncio.Task[object] | None = None
+        self._obs_seen = False
+        self._obs_tasks: set[asyncio.Task[None]] = set()
 
     def _wire(self) -> None:
         cfg, stack = self.config, self._stack
@@ -155,9 +158,13 @@ class HostApp:
             stack.push_async_callback(self.watchdog.close, planned=True)
         self.obs = None
         if cfg.enable_obs:
-            self.obs = ObsClient(cfg.obs, on_external_emergency=self.safety.reconcile_obs_external)
+            self.obs = ObsClient(
+                cfg.obs,
+                auto_reconnect=True,
+                on_connection=self._on_obs_connection,
+                on_external_emergency=self.safety.reconcile_obs_external,
+            )
             stack.push_async_callback(self.obs.close)
-            stack.push_async_callback(self._drain_obs)
             loop = asyncio.get_running_loop()
 
             def emergency(_: EmergencySummary) -> None:
@@ -209,9 +216,36 @@ class HostApp:
             config=cfg.console,
             on_emergency_obs=self._console_emergency if self.obs else None,
             preflight=self.preflight,
-            on_unmute_stage=self._unmute_stage if self.obs else None,
+            on_unmute_stage=partial(self.obs.set_stage_muted, False) if self.obs else None,
         )
+        stack.push_async_callback(self._drain_obs)
         stack.push_async_callback(self.console.close)
+
+    def _on_obs_connection(self, connected: bool) -> None:
+        if self._closed:
+            return
+        if connected:
+            if not self._obs_seen:
+                self._obs_seen = True
+                return
+            task = asyncio.create_task(self._recover_obs())
+        elif self.safety.snapshot().mode == HostMode.LIVE:
+            reason = "obs_disconnected"
+            self.safety.pause_live(reason=reason)
+            self.game_permit.cancel_pending_arm()
+            self.director.interrupt(reason)
+            task = asyncio.create_task(self.game.cancel_for_stop(reason))
+        else:
+            return
+        self._obs_tasks.add(task)
+        task.add_done_callback(self._obs_tasks.discard)
+        task.add_done_callback(_observe)
+
+    async def _recover_obs(self) -> None:
+        assert self.obs
+        await self.obs.preflight()
+        if not self.stage.connected:
+            await self.obs.set_stage_url(self.stage.issue_stage_url())
 
     def _on_game_event(self, event: FastEvent) -> None:
         self.director.submit_game_event(event)
@@ -223,21 +257,21 @@ class HostApp:
         if self.game.resume_objective_after_takeover():
             self.director.notify_objective_resumed()
 
-    async def _obs_action(self, refresh: bool = False) -> None:
+    async def _run_obs_emergency(self) -> None:
         assert self.obs
-        if refresh:
-            await self.obs.set_stage_url(self.stage.issue_stage_url())
-        elif not (await self.obs.run_emergency()).ok:
+        if not (await self.obs.run_emergency()).ok:
             raise ObsError("OBS emergency batch failed")
 
     def _reauth(self) -> None:
         if self.obs and not self._closed and (not self._refresh or self._refresh.done()):
-            self._refresh = asyncio.create_task(self._obs_action(refresh=True))
+            self._refresh = asyncio.create_task(
+                self.obs.set_stage_url(self.stage.issue_stage_url())
+            )
             self._refresh.add_done_callback(_observe)
 
     def _schedule_emergency(self) -> None:
         if not self._emergency or self._emergency.done():
-            self._emergency = asyncio.create_task(self._obs_action())
+            self._emergency = asyncio.create_task(self._run_obs_emergency())
             self._emergency.add_done_callback(_observe)
 
     async def _console_emergency(self) -> None:
@@ -245,15 +279,16 @@ class HostApp:
         if self._emergency:
             await asyncio.shield(self._emergency)
 
-    async def _unmute_stage(self) -> None:
-        assert self.obs
-        await self.obs.set_stage_muted(False)
-
     async def _drain_obs(self) -> None:
         await asyncio.sleep(0)  # Admit already queued thread-safe emergency callbacks.
-        await asyncio.gather(
-            *(t for t in (self._refresh, self._emergency) if t), return_exceptions=True
-        )
+        pending: list[asyncio.Task[object]] = list(self._obs_tasks)
+        if self._refresh:
+            pending.append(self._refresh)
+        for task in pending:
+            task.cancel()
+        if self._emergency:
+            pending.append(self._emergency)
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def start(self) -> StartInfo:
         async with self._lock:
@@ -296,7 +331,7 @@ class HostApp:
     quiesce = close
 
 
-def _observe(task: asyncio.Task[None]) -> None:
+def _observe(task: asyncio.Task[object]) -> None:
     if not task.cancelled() and (error := task.exception()):
         logging.error("Host OBS request failed (%s)", type(error).__name__)
 
