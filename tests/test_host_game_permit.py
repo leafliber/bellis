@@ -16,7 +16,7 @@ from bellis_common.permit import (
 )
 from bellis_game import console
 from bellis_game.io import protocol
-from bellis_host import HostApp, HostGamePermit, HostMode, SafetyError
+from bellis_host import HostApp, HostGamePermit, HostMode, IntentSource, IntentState, SafetyError
 from bellis_host import app as launcher
 from test_console_and_slow_agent import Browser
 from test_host_app import running as running
@@ -499,3 +499,32 @@ def test_host_credential_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     delete.assert_not_called()
     cleanup("target", 42)
     delete.assert_called_once_with("target")
+
+
+async def test_unknown_intent_blocks_permit_arm_and_focus_wait(
+    running: tuple[HostApp, Browser],
+) -> None:
+    app, browser = running
+    app.safety.start_live()
+    record, _ = app.store.create_intent(
+        "inflight-goal",
+        "game.goal_set",
+        "game.link",
+        {"goal": "daily"},
+        IntentSource.OPERATOR,
+        {"game.control"},
+    )
+    app.store.mark_executing(record.id)
+    app.store.finish_intent(record.id, IntentState.UNKNOWN, error="ChannelError")
+    async with pipe(app.game_permit) as peer:
+        respond(peer, PermitMethods.LEASE_RENEW)
+        with pytest.raises(SafetyError, match="unresolved_unknown_intents"):
+            await app.game_permit.arm_input()
+        with pytest.raises(SafetyError, match="unresolved_unknown_intents"):
+            await app.game_permit.request_arm(wait_for_focus=True)
+        code, body = await browser.api("/api/game/arm", {"wait_for_focus": True})
+        assert code == 409 and body["reason"] == "unresolved_unknown_intents"
+        assert not app.game_permit.snapshot().arm_pending
+        app.safety.resolve_unknown_intent(record.id, IntentState.FAILED, note="stopped")
+        token = await app.game_permit.arm_input()
+        assert token >= 1 and app.game_permit.armed

@@ -143,19 +143,41 @@ os._exit(0)
     subprocess.run([sys.executable, "-c", program, str(path)], check=True, timeout=15)
     with HostStore(path) as journal:
         core = SafetyCore(journal)
-        core.start_live()
         assert [i.key for i in journal.recovered_intents] == ["pending", "executing"]
+        assert journal.list_unknown_intents() == journal.recovered_intents
+        with pytest.raises(SafetyError, match="unresolved_unknown_intents"):
+            core.start_live()
         for intent in journal.recovered_intents:
             assert intent.state == IntentState.UNKNOWN and intent.error == "interrupted_by_restart"
             with pytest.raises(StoreError):
                 journal.mark_executing(intent.id)
-            denied = core.authorize_intent(replace(SPEAK, key=intent.key, payload={}))
-            assert denied == GateDecision(False, "duplicate_intent", intent, True)
         done = journal.get_intent("done")
         assert done and done.state == IntentState.FAILED and done.error == "offline"
+    # Second restart without resolving must still block live entry.
     with HostStore(path) as journal:
         assert journal.recovered_intents == ()
+        unknown = journal.list_unknown_intents()
+        assert [i.key for i in unknown] == ["pending", "executing"]
         assert [e.event_type for e in journal.list_events()].count("intent.recovered") == 2
+        core = SafetyCore(journal)
+        with pytest.raises(SafetyError, match="unresolved_unknown_intents"):
+            core.start_live()
+        first_resolved = core.resolve_unknown_intent(
+            unknown[0].id, IntentState.FAILED, note="never_sent"
+        )
+        assert first_resolved.state == IntentState.FAILED and first_resolved.error == "never_sent"
+        with pytest.raises(SafetyError, match="unresolved_unknown_intents"):
+            core.start_live()
+        second_resolved = core.resolve_unknown_intent(
+            unknown[1].id, IntentState.SUCCEEDED, note="verified_in_obs"
+        )
+        assert second_resolved.state == IntentState.SUCCEEDED and second_resolved.error is None
+        assert journal.list_unknown_intents() == ()
+        assert [e.event_type for e in journal.list_events()].count("intent.resolved") == 2
+        core.start_live()
+        for resolved in (first_resolved, second_resolved):
+            denied = core.authorize_intent(replace(SPEAK, key=resolved.key, payload={}))
+            assert denied == GateDecision(False, "duplicate_intent", resolved, True)
 
 
 def test_failed_audit_rolls_back_intent(tmp_path: Path) -> None:
@@ -250,10 +272,36 @@ def test_emergency_precedes_storage_even_if_closed(store: HostStore) -> None:
     unsubscribe()
     core.clear_emergency()
     assert core.snapshot().mode == HostMode.SAFE_STOP
-    core.start_live()
-    assert core.authorize_intent(SPEAK).reason == "store_unavailable"
+    with pytest.raises(SafetyError, match="store_unavailable"):
+        core.start_live()
+    assert core.authorize_intent(STAGE_URL).reason == "store_unavailable"
     assert core.trigger_emergency("db offline").mode == HostMode.EMERGENCY_STOP
     assert len(observed) == 3
+
+
+def test_unknown_intent_blocks_live_operations_and_validates_resolution(store: HostStore) -> None:
+    core = SafetyCore(store)
+    core.start_live()
+    decision = core.authorize_intent(SPEAK)
+    assert decision.allowed and decision.intent is not None
+    store.mark_executing(decision.intent.id)
+    store.finish_intent(decision.intent.id, IntentState.UNKNOWN, error="rpc_lost")
+    assert core.has_unknown_intents()
+    assert core.authorize_intent(replace(SPEAK, key="next")).reason == "unresolved_unknown_intents"
+    assert core.authorize_intent(STAGE_URL).allowed
+    with pytest.raises(SafetyError, match="unresolved_unknown_intents"):
+        core.grant_lease("game.input", "host")
+    assert core.grant_lease("obs.stage-url", "console").token == 1
+    with pytest.raises(ValueError):
+        store.resolve_unknown_intent(0, IntentState.FAILED)
+    with pytest.raises(StoreError):
+        store.resolve_unknown_intent(9999, IntentState.FAILED)
+    resolved = core.resolve_unknown_intent(decision.intent.id, IntentState.FAILED, note="checked")
+    assert resolved.state == IntentState.FAILED
+    with pytest.raises(StoreError):
+        store.resolve_unknown_intent(decision.intent.id, IntentState.SUCCEEDED)
+    assert core.grant_lease("game.input", "host").token == 1
+    assert core.authorize_intent(replace(SPEAK, key="next")).allowed
 
 
 def test_obs_watchdog_and_telemetry(store: HostStore, tmp_path: Path) -> None:

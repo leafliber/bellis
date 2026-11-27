@@ -156,6 +156,8 @@ class HostGamePermit:
                 raise ChannelError("closed", "realtime-core is not connected")
             if self._safety.snapshot().mode != HostMode.LIVE:
                 raise SafetyError("arming game input requires LIVE")
+            if self._safety.has_unknown_intents():
+                raise SafetyError("unresolved_unknown_intents")
             if self._stop and not self._stop.done():
                 raise SafetyError("input stop is awaiting verification")
             if self.armed and self.active_token is not None:
@@ -193,6 +195,8 @@ class HostGamePermit:
             raise ChannelError("closed", "realtime-core is not connected")
         if self._safety.snapshot().mode != HostMode.LIVE:
             raise SafetyError("arming game input requires LIVE")
+        if self._safety.has_unknown_intents():
+            raise SafetyError("unresolved_unknown_intents")
         if self._stop and not self._stop.done():
             raise SafetyError("input stop is awaiting verification")
         if self.armed and self.active_token is not None:
@@ -371,6 +375,11 @@ class HostGamePermit:
             or self._safety.snapshot().mode != HostMode.LIVE
             or (self._stop is not None and not self._stop.done())
         ):
+            return False
+        try:
+            if self._safety.has_unknown_intents():
+                return False
+        except SafetyError:
             return False
         if self._arm_pending:
             need_ms = int(self._arm_settle_s * 1000)

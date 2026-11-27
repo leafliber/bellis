@@ -346,10 +346,18 @@ async def test_speech_restart(tmp_path: Path) -> None:
         store.mark_executing(record.id)
     with host_api.HostStore(path) as store:
         safety = host_api.SafetyCore(store)
-        safety.start_live()
-        arb = host_api.SpeechArbiter(safety, store, host_api.StageServer(safety), Voice())
         assert store.recovered_intents[0].state is host_api.IntentState.UNKNOWN
+        with pytest.raises(host_api.SafetyError, match="unresolved_unknown_intents"):
+            safety.start_live()
+        arb = host_api.SpeechArbiter(safety, store, host_api.StageServer(safety), Voice())
+        blocked = await arb.speak(host_api.SpeechRequest("crashed", "previous speech"))
+        assert blocked.status == "denied" and not arb.recent_heard()
+        safety.resolve_unknown_intent(
+            store.recovered_intents[0].id, host_api.IntentState.FAILED, note="crashed"
+        )
+        safety.start_live()
         outcome = await arb.speak(host_api.SpeechRequest("crashed", "previous speech"))
-        assert outcome.status == "denied" and not arb.recent_heard()
+        assert outcome.status == "denied" and outcome.reason == "duplicate_intent"
+        assert not arb.recent_heard()
         await arb.close()
         safety.close()

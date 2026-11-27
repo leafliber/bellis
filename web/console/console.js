@@ -20,6 +20,8 @@ const REASONS = {
   rejected: "输入被实时核拒绝", cancelled: "已手动取消", goal_timeout: "目标超时",
   safe_stop: "请先点击「开始直播」", busy: "当前已有任务运行，请先点「停止任务」",
   rate_limited: "操作过于频繁，请稍后再试", no_pending_decision: "当前没有待处理的决策点",
+  unresolved_unknown_intents: "存在未结案的中断意图，请先人工结案",
+  store_unavailable: "本地意图日志不可用",
 };
 const VERIFY = {
   verified: "已核验释放", unverified: "核验中", up_failed: "抬键失败",
@@ -51,6 +53,7 @@ const PRESETS = {
 let csrf = "";
 let sessionEnded = false;
 let renderedDecisionId = "";
+let renderedUnknownKey = "";
 let lastStatus = null;
 let pollTimer = 0;
 const busyButtons = new Set();
@@ -108,8 +111,12 @@ async function api(path, data, timeoutMs = 8000) {
     if (response.status === 401) endSession();
     if (!response.ok) {
       let detail = "";
-      if (response.status === 409) detail = "（当前状态不允许此操作）";
-      if (response.status === 503) detail = "（目标进程尚未连接）";
+      try {
+        const errBody = await response.json();
+        if (errBody && errBody.reason) detail = "（" + tReason(errBody.reason) + "）";
+      } catch (_) {}
+      if (!detail && response.status === 409) detail = "（当前状态不允许此操作）";
+      if (!detail && response.status === 503) detail = "（目标进程尚未连接）";
       throw new Error("请求失败 HTTP " + response.status + detail);
     }
     csrf = response.headers.get("X-Bellis-Csrf") || csrf;
@@ -166,6 +173,52 @@ function renderSteps(steps) {
   list.replaceChildren(...items);
 }
 
+function renderUnknownIntents(items) {
+  const box = el("unknown-intents-box");
+  const list = el("unknown-intents-list");
+  if (!items || !items.length) {
+    box.hidden = true;
+    renderedUnknownKey = "";
+    list.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  const sig = items.map(item => item.id + ":" + item.updated_at_ms).join(",");
+  if (sig === renderedUnknownKey) return;
+  renderedUnknownKey = sig;
+  list.replaceChildren(...items.map(item => {
+    const li = document.createElement("li");
+    li.className = "intent-item";
+    const head = document.createElement("div");
+    head.className = "intent-head";
+    const title = document.createElement("strong");
+    title.textContent = "#" + item.id + " " + item.intent_type + " → " + item.target;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    const stamp = item.updated_at_ms ? new Date(item.updated_at_ms).toLocaleTimeString() : "";
+    meta.textContent = [item.source, item.error, stamp].filter(Boolean).join(" · ");
+    head.append(title, meta);
+    const actions = document.createElement("div");
+    actions.className = "controls";
+    for (const [outcome, label, cls] of [
+      ["succeeded", "确认已生效（结案）", "primary"],
+      ["failed", "确认未生效（标记失败）", ""],
+    ]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      if (cls) btn.className = cls;
+      btn.textContent = label;
+      btn.disabled = sessionEnded;
+      btn.addEventListener("click", () => runAction(btn, () => api("intents/resolve", {
+        intent_id: item.id, outcome,
+      }), "意图 #" + item.id + " 已结案"));
+      actions.append(btn);
+    }
+    li.append(head, actions);
+    return li;
+  }));
+}
+
 function renderStatus(s) {
   lastStatus = s;
   const live = s.mode === "live";
@@ -173,16 +226,20 @@ function renderStatus(s) {
   const game = s.game_link || {};
   const obj = s.game_objective;
   const queued = s.game_queued_goal;
+  const unknown = s.unknown_intents || [];
+
+  renderUnknownIntents(unknown);
 
   el("mode").textContent = MODES[s.mode] || s.mode;
   el("lamp").dataset.mode = s.mode;
   el("reason").textContent = [
     s.emergency_reason && "原因：" + tReason(s.emergency_reason),
     s.watchdog_acted && "看门狗已接管保护",
+    unknown.length && "存在 " + unknown.length + " 条未结案中断意图，结案前禁止开播与代打",
   ].filter(Boolean).join(" · ");
 
   setDisabled("logout", false);
-  setDisabled("btn-live", s.mode !== "safe_stop");
+  setDisabled("btn-live", s.mode !== "safe_stop" || unknown.length > 0);
   setDisabled("btn-pause", s.mode !== "live");
   setDisabled("btn-clear", s.mode !== "emergency_stop");
   setDisabled("btn-emergency", false);
@@ -236,7 +293,7 @@ function renderStatus(s) {
       pDetail.textContent = live ? "点击「开启代打」后切回游戏即可自动生效" : "请先点击顶部「开始直播」";
     }
     pBtn.textContent = "开启代打"; pBtn.className = "primary";
-    setDisabled("btn-permit", !live);
+    setDisabled("btn-permit", !live || unknown.length > 0);
   }
 
   const arToggle = el("auto-resume-toggle");

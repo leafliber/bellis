@@ -10,6 +10,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from threading import RLock
+from typing import Literal
 
 from bellis_common.telemetry import JsonlTelemetry
 
@@ -160,8 +161,48 @@ class SafetyCore:
             self._mode, self._reason, self._watchdog = mode, None, False
         self._audit(event, actor, "", {})
 
+    def unknown_intents(self) -> tuple[IntentRecord, ...]:
+        return self._store.list_unknown_intents()
+
+    def _check_unknown_intents(self) -> bool:
+        try:
+            return bool(self._store.list_unknown_intents())
+        except StoreError as exc:
+            raise SafetyError("store_unavailable") from exc
+
+    def has_unknown_intents(self) -> bool:
+        return self._check_unknown_intents()
+
+    def resolve_unknown_intent(
+        self,
+        intent_id: int,
+        resolution: Literal[IntentState.SUCCEEDED, IntentState.FAILED],
+        *,
+        note: str = "",
+        actor: str = "operator",
+    ) -> IntentRecord:
+        resolved = self._store.resolve_unknown_intent(intent_id, resolution, note=note, actor=actor)
+        if self._telemetry:
+            with suppress(OSError, ValueError):
+                self._telemetry.record(
+                    "intent.resolved",
+                    attrs={
+                        "id": resolved.id,
+                        "intent_type": resolved.intent_type,
+                        "state": resolved.state.value,
+                        "actor": actor,
+                    },
+                )
+        return resolved
+
     def start_live(self, *, actor: str = "operator") -> None:
-        self._transition(HostMode.SAFE_STOP, HostMode.LIVE, actor, "safety.live")
+        with self._state:
+            if self._closed or self._mode != HostMode.SAFE_STOP:
+                raise SafetyError("transition to live requires safe_stop")
+        with self._admission:
+            if self._check_unknown_intents():
+                raise SafetyError("unresolved_unknown_intents")
+            self._transition(HostMode.SAFE_STOP, HostMode.LIVE, actor, "safety.live")
 
     def _remove(self, resources: Iterable[str], reason: str) -> dict[str, int]:
         self._generation += 1
@@ -215,6 +256,8 @@ class SafetyCore:
         if not holder or not cap or not 0 < ttl < math.inf or self._blocked({cap}):
             raise SafetyError("lease grant denied")
         with self._admission:
+            if cap not in self._exempt and self._check_unknown_intents():
+                raise SafetyError("unresolved_unknown_intents")
             now = self._clock()
             old = self._leases.get(resource)
             if old and old.expires_at > now and old.holder != holder:
@@ -263,6 +306,12 @@ class SafetyCore:
         if reason := self._blocked(caps):
             return GateDecision(False, reason)
         with self._admission:
+            if not (caps <= self._exempt):
+                try:
+                    if self._store.list_unknown_intents():
+                        return GateDecision(False, "unresolved_unknown_intents")
+                except StoreError:
+                    return GateDecision(False, "store_unavailable")
             now = self._clock()
             windows = [self._windows[cap] for cap in caps & self._windows.keys()]
             if any(len(hits) == hits.maxlen and hits[0] > now - span for hits, span in windows):

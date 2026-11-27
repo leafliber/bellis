@@ -276,6 +276,70 @@ class HostStore:
             self._event("intent.finished", {"id": intent_id, "key": row["key"], "state": state})
             return _intent(row)
 
+    def list_unknown_intents(self) -> tuple[IntentRecord, ...]:
+        with self._access() as db:
+            rows = db.execute("SELECT * FROM intents WHERE state='unknown' ORDER BY id")
+            return tuple(map(_intent, rows))
+
+    def resolve_unknown_intent(
+        self,
+        intent_id: int,
+        resolution: Literal[IntentState.SUCCEEDED, IntentState.FAILED],
+        *,
+        note: str = "",
+        actor: str = "operator",
+    ) -> IntentRecord:
+        if type(intent_id) is not int or intent_id < 1:
+            raise ValueError("intent_id must be a positive integer")
+        if resolution not in (IntentState.SUCCEEDED, IntentState.FAILED):
+            raise StoreError("expected succeeded or failed resolution")
+        if (
+            not isinstance(note, str)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or not isinstance(actor, str)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or not actor.strip()
+        ):
+            raise ValueError("expected string note and non-empty actor")
+        clean_note, clean_actor = note.strip(), actor.strip()
+        clean_note.encode("utf-8")
+        clean_actor.encode("utf-8")
+        with self._access() as db:
+            existing = db.execute(
+                "SELECT * FROM intents WHERE id=? AND state='unknown'", (intent_id,)
+            ).fetchone()
+            if not existing:
+                raise StoreError("intent is missing or not unknown")
+            prior_error = existing["error"]
+            resolved_result = {
+                "resolved_from": IntentState.UNKNOWN.value,
+                "resolution": resolution.value,
+                "actor": clean_actor,
+                "note": clean_note,
+                "prior_error": prior_error,
+            }
+            final_error = (
+                None
+                if resolution == IntentState.SUCCEEDED
+                else (clean_note or prior_error or "resolved_failed")
+            )
+            row = db.execute(
+                "UPDATE intents SET state=?, result=?, error=?, updated_at_ms=? "
+                "WHERE id=? AND state='unknown' RETURNING *",
+                (resolution, _json(resolved_result), final_error, self._now(), intent_id),
+            ).fetchone()
+            if not row:
+                raise StoreError("intent is missing or not unknown")
+            self._event(
+                "intent.resolved",
+                {
+                    "id": intent_id,
+                    "key": row["key"],
+                    "state": resolution.value,
+                    "note": clean_note,
+                },
+                source=clean_actor,
+            )
+            return _intent(row)
+
     def get_intent(self, key: str) -> IntentRecord | None:
         with self._access() as db:
             row = db.execute("SELECT * FROM intents WHERE key=?", (key,)).fetchone()

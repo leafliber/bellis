@@ -426,6 +426,58 @@ async def test_http_framing(rig: Rig) -> None:
         await server.close()
 
 
+async def test_console_unknown_intent_resolution_gate(rig: Rig) -> None:
+    record, _ = rig.speech.store.create_intent(
+        "crashed-say",
+        "speech.say",
+        "stage.audio",
+        {"reply_to": None},
+        host.IntentSource.AGENT,
+        {"speech.output"},
+    )
+    rig.speech.store.mark_executing(record.id)
+    rig.speech.store.finish_intent(
+        record.id, host.IntentState.UNKNOWN, error="interrupted_by_restart"
+    )
+    server = host.ConsoleServer(rig.safety, stage=rig.stage, speech=rig.speech, audience=rig.hub)
+    await server.start()
+    browser = Browser(server)
+    try:
+        code, html = await browser.api("/")
+        assert code == 200 and "unknown-intents-box" in html and "style=" not in html
+        login = {"token": server.issue_login_url().split("#token=")[1]}
+        assert (await browser.api("/api/login", login))[0] == 200
+        code, status = await browser.api("/api/status")
+        assert code == 200 and len(status["unknown_intents"]) == 1
+        assert status["unknown_intents"][0]["id"] == record.id
+        assert status["unknown_intents"][0]["intent_type"] == "speech.say"
+        code, blocked = await browser.api("/api/control/live", {})
+        assert code == 409 and blocked["reason"] == "unresolved_unknown_intents"
+        assert (await browser.api("/api/intents/resolve", {"intent_id": 0, "outcome": "failed"}))[
+            0
+        ] == 400
+        assert (
+            await browser.api("/api/intents/resolve", {"intent_id": record.id, "outcome": "maybe"})
+        )[0] == 400
+        assert (
+            await browser.api("/api/intents/resolve", {"intent_id": 99999, "outcome": "failed"})
+        )[0] == 409
+        code, resolved = await browser.api(
+            "/api/intents/resolve",
+            {"intent_id": record.id, "outcome": "failed", "note": "confirmed_silent"},
+        )
+        assert code == 200 and resolved["ok"] is True and resolved["intent"]["state"] == "failed"
+        assert (
+            await browser.api(
+                "/api/intents/resolve", {"intent_id": record.id, "outcome": "succeeded"}
+            )
+        )[0] == 409
+        assert (await browser.api("/api/status"))[1]["unknown_intents"] == []
+        assert (await browser.api("/api/control/live", {}))[0] == 200
+    finally:
+        await server.close()
+
+
 async def test_sdk_stream_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     closed = asyncio.Event()

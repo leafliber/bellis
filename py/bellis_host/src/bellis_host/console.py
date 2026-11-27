@@ -28,7 +28,7 @@ from .game_permit import HostGamePermit
 from .safety import SafetyCore, SafetyError
 from .speech import SpeechArbiter, SpeechPriority, SpeechRequest
 from .stage import StageServer
-from .store import IntentSource
+from .store import IntentSource, IntentState, StoreError
 
 _DEFAULT_CONFIG = ConsoleConfig()
 
@@ -88,11 +88,63 @@ class ConsoleServer:
             if self.director:
                 self.director.notify_vote_ended()
 
+    def _unknown_intents_payload(self) -> list[Data]:
+        try:
+            items = self.safety.unknown_intents()
+        except StoreError:
+            return []
+        return [
+            {
+                "id": item.id,
+                "key": item.key,
+                "intent_type": item.intent_type,
+                "target": item.target,
+                "source": item.source.value,
+                "error": item.error or "",
+                "created_at_ms": item.created_at_ms,
+                "updated_at_ms": item.updated_at_ms,
+            }
+            for item in items
+        ]
+
+    def _resolve_intent_api(self, data: Data) -> Data:
+        if data.keys() - {"intent_id", "outcome", "note"}:
+            raise HttpError(400)
+        intent_id = data.get("intent_id")
+        outcome = data.get("outcome")
+        note = data.get("note", "")
+        if (
+            type(intent_id) is not int
+            or intent_id < 1
+            or outcome not in ("succeeded", "failed")
+            or not isinstance(note, str)
+            or len(note) > 200
+        ):
+            raise HttpError(400)
+        note.encode("utf-8")
+        resolution = IntentState.SUCCEEDED if outcome == "succeeded" else IntentState.FAILED
+        try:
+            resolved = self.safety.resolve_unknown_intent(
+                intent_id, resolution, note=note, actor="operator"
+            )
+        except StoreError as exc:
+            raise HttpError(409, str(exc)) from None
+        return {
+            "ok": True,
+            "intent": {
+                "id": resolved.id,
+                "key": resolved.key,
+                "state": resolved.state.value,
+                "error": resolved.error or "",
+            },
+        }
+
     async def _api(self, method: str, path: str, data: Data) -> Data:
         if method == "GET" and path == "/api/status":
             vote = self.audience and self.audience.active_vote()
             return {
                 **asdict(self.safety.snapshot()),
+                "unknown_intents": self._unknown_intents_payload(),
                 "game_permit": asdict(self.game_permit.snapshot()) if self.game_permit else None,
                 "game_link": asdict(self.game.link.snapshot()) if self.game else None,
                 "game_objective": self.game.objective_snapshot() if self.game else None,
@@ -105,6 +157,8 @@ class ConsoleServer:
         if method != "POST":
             raise HttpError(405)
         controls = self.director or self.speech
+        if path == "/api/intents/resolve":
+            return self._resolve_intent_api(data)
         if path in {"/api/game/arm", "/api/game/disarm"}:
             return await self._game_permit_api(path, data)
         if path == "/api/game/auto-resume":
@@ -326,7 +380,7 @@ class ConsoleServer:
         assert task is not None
         self._tasks.add(task)
         try:
-            status, mime, body = 200, "application/json", b""
+            status, mime, body, reason = 200, "application/json", b"", ""
             extra: dict[str, str] = {}
             try:
                 async with asyncio.timeout(5):
@@ -342,16 +396,16 @@ class ConsoleServer:
                 else:
                     raise HttpError(404)
             except HttpError as exc:
-                status = exc.status
-            except SafetyError:
-                status = 409
+                status, reason = exc.status, exc.reason
+            except SafetyError as exc:
+                status, reason = 409, str(exc)
             except FileNotFoundError:
                 status = 404
             except (ValueError, EOFError, TimeoutError, asyncio.LimitOverrunError, RecursionError):
                 status = 400
             except Exception:
                 status = 500
-            await write_http_response(writer, status, mime, body, extra)
+            await write_http_response(writer, status, mime, body, extra, reason=reason)
         finally:
             writer.close()
             with suppress(ConnectionError):

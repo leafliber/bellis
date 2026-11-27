@@ -176,6 +176,36 @@ textarea { resize: vertical; }
   display: grid;
   gap: .55rem;
 }
+.alert-box {
+  background: var(--err-bg);
+  border: 1px solid #e1a0a7;
+  border-left: .28rem solid var(--err-fg);
+  display: grid;
+  gap: .7rem;
+}
+.alert-box h2 { margin: 0; color: var(--err-fg); }
+.intent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: .55rem;
+}
+.intent-item {
+  background: #fff;
+  border: 1px solid #e6b8bd;
+  border-radius: .4rem;
+  padding: .65rem .8rem;
+  display: grid;
+  gap: .45rem;
+}
+.intent-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .5rem;
+  flex-wrap: wrap;
+}
 .step-list {
   list-style: none;
   margin: 0;
