@@ -61,6 +61,10 @@ section, .debug-drawer {
   display: none;
 }
 .health-strip { border-top: 1px solid var(--line); padding-top: .75rem; gap: .55rem; }
+.preflight { border-top: 1px solid var(--line); padding-top: .75rem; }
+.preflight h2 { margin: 0 .4rem 0 0; font-size: 1rem; }
+#preflight-failures { margin: .5rem 0 0; padding-left: 1.4rem; color: var(--warn-fg); }
+#preflight-failures:empty { display: none; }
 .pill, .badge {
   display: inline-flex;
   align-items: center;

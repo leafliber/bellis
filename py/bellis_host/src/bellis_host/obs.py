@@ -134,6 +134,10 @@ class ObsClient:
         self._lifecycle = asyncio.Lock()
         self._control = asyncio.Lock()
 
+    @property
+    def connected(self) -> bool:
+        return self._ws is not None
+
     async def connect(self) -> None:
         async with self._lifecycle:
             if self._ws is not None:
@@ -277,6 +281,13 @@ class ObsClient:
             {"inputName": self.config.stage_source, "inputSettings": {"url": url}, "overlay": True},
         )
 
+    async def get_stage_muted(self) -> bool:
+        result = await self.request("GetInputMute", {"inputName": self.config.stage_source})
+        muted = result.data.get("inputMuted")
+        if type(muted) is not bool:
+            raise ObsError("invalid GetInputMute response")
+        return muted
+
     async def set_stage_muted(self, muted: bool) -> ObsRequestResult:
         async with self._control:
             if muted:
@@ -303,8 +314,11 @@ class ObsClient:
             if not isinstance(rows, list):
                 raise ObsError(f"invalid OBS {field}")
             names = [_object(row).get(key) for row in cast(list[object], rows)]
-            if any(not isinstance(name, str) for name in names) or expected not in names:
-                raise ObsError(f"invalid or missing {key} in OBS {field}")
+            if any(not isinstance(name, str) for name in names):
+                raise ObsError(f"invalid {key} in OBS {field}")
+            if expected not in names:
+                label = "安全场景" if field == "scenes" else "Stage 输入源"
+                raise ObsError(f"找不到{label}「{expected}」")
 
     async def close(self) -> None:
         async with self._lifecycle:

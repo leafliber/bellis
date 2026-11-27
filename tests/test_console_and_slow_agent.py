@@ -452,7 +452,8 @@ async def test_console_unknown_intent_resolution_gate(rig: Rig) -> None:
         assert status["unknown_intents"][0]["id"] == record.id
         assert status["unknown_intents"][0]["intent_type"] == "speech.say"
         code, blocked = await browser.api("/api/control/live", {})
-        assert code == 409 and blocked["reason"] == "unresolved_unknown_intents"
+        assert code == 409 and blocked["reason"] == "preflight_failed"
+        assert any(i["code"] == "unresolved_unknown_intents" for i in blocked["preflight"]["items"])
         assert (await browser.api("/api/intents/resolve", {"intent_id": 0, "outcome": "failed"}))[
             0
         ] == 400
@@ -502,7 +503,10 @@ async def test_sdk_stream_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async with await asyncio.start_server(provider, "127.0.0.1", 0) as server:
         url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-        client = host.OpenAiLlmClient(host.DirectorConfig(base_url=url), api_key="offline")
+        cfg = host.DirectorConfig(base_url=url, api_key_env="TEST_STREAM_KEY", cred_targets=())
+        monkeypatch.delenv(cfg.api_key_env, raising=False)
+        client = host.OpenAiLlmClient(cfg)
+        monkeypatch.setenv(cfg.api_key_env, "offline")
         cancel = asyncio.Event()
         try:
             stream = client.stream_chat([{"role": "user", "content": "hi"}], cancel=cancel)

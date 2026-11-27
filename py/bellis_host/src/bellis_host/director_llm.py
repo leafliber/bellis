@@ -157,9 +157,12 @@ class LlmStreamer(Protocol):
 class OpenAiLlmClient:
     def __init__(self, config: DirectorConfig = DirectorConfig(), *, api_key: str | None = None):
         self.config = config
-        key = resolve_llm_api_key(config, api_key)
+
+        async def current_key() -> str:
+            return resolve_llm_api_key(config, api_key)
+
         self._client = AsyncOpenAI(
-            api_key=key, base_url=config.base_url, timeout=config.timeout_s, max_retries=0
+            api_key=current_key, base_url=config.base_url, timeout=config.timeout_s, max_retries=0
         )
 
     async def stream_chat(

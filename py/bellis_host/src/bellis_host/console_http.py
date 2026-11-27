@@ -41,9 +41,10 @@ class ConsoleConfig:
 
 
 class HttpError(Exception):
-    def __init__(self, status: int, reason: str = ""):
+    def __init__(self, status: int, reason: str = "", extra_body: Data | None = None):
         self.status = status
         self.reason = reason
+        self.extra_body = extra_body
 
 
 def matches_secret(value: object, secret: str | None) -> bool:
@@ -153,9 +154,10 @@ async def write_http_response(
     extra: dict[str, str],
     *,
     reason: str = "",
+    extra_body: Data | None = None,
 ) -> None:
     if status != 200:
-        payload: dict[str, str] = {"error": HTTPStatus(status).phrase}
+        payload: Data = {**(extra_body or {}), "error": HTTPStatus(status).phrase}
         if reason:
             payload["reason"] = reason
         mime, body = "application/json", json.dumps(payload).encode()

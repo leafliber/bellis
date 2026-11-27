@@ -42,6 +42,7 @@ class ObsServer:
         self.challenge: Packet = {"authentication": {"salt": "salt", "challenge": "challenge"}}
         self.scenes: object = [{"sceneName": "Safe"}]
         self.inputs: object = [{"inputName": "浏览器"}]
+        self.stage_muted: bool = False
         self.batch_seen = asyncio.Event()
 
     async def event(self, name: str, data: object) -> None:
@@ -80,7 +81,11 @@ class ObsServer:
             reply["scenes"] = self.scenes
         elif name == "GetInputList":
             reply["inputs"] = self.inputs
+        elif name == "GetInputMute":
+            assert data == {"inputName": self.config.stage_source}
+            reply["inputMuted"] = self.stage_muted
         elif name == "SetInputMute":
+            self.stage_muted = data["inputMuted"]
             await self.event(MUTE, data)
         elif name == "SetCurrentProgramScene":
             await self.event(SCENE, data)
@@ -165,6 +170,7 @@ async def test_obs_controls_and_external_hotkeys(obs: ObsServer, safety: SafetyC
         await obs.event(SCENE, None)
         await obs.event(MUTE, "malformed")
         await client.preflight()
+        assert client.connected and await client.get_stage_muted() is False
         assert safety.snapshot().mode == HostMode.LIVE
         await client.set_stage_url("http://127.0.0.1/stage")
         assert obs.calls[-1]["requestData"] == {
@@ -173,6 +179,7 @@ async def test_obs_controls_and_external_hotkeys(obs: ObsServer, safety: SafetyC
             "overlay": True,
         }
         await client.set_stage_muted(True)
+        assert await client.get_stage_muted() is True
         await client.set_stage_muted(False)
         outcome = await client.run_emergency()
         assert outcome.ok and outcome.results[-1].code == 501
@@ -189,6 +196,7 @@ async def test_obs_controls_and_external_hotkeys(obs: ObsServer, safety: SafetyC
             assert snapshot.emergency_reason == f"obs_external:{event}"
             safety.clear_emergency()
             safety.start_live()
+    assert not client.connected
 
 
 @pytest.mark.parametrize("challenge", [{}, {"authentication": None}])

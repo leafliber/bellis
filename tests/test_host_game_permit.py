@@ -6,7 +6,7 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from bellis_common import channel, permit
+from bellis_common import agent_events, channel, permit
 from bellis_common.cred import SessionInfo
 from bellis_common.permit import (
     InputReleasedParams,
@@ -48,6 +48,35 @@ def respond(peer: channel.RpcPeer, method: str, **result: object) -> Mock:
     handler = Mock(return_value=result)
     peer.handle(method, handler)
     return handler
+
+
+@asynccontextmanager
+async def agent_peer(app: HostApp) -> AsyncGenerator[channel.RpcPeer]:
+    creds = app.game_link.credentials
+    conn = await channel.connect(creds.path, agent_events.GAME_AGENT_ROLE, creds.key)
+    peer = channel.RpcPeer(conn, timeout=2)
+    try:
+        hello = agent_events.AgentHelloParams("hsr", "HSR")
+        await peer.request(agent_events.AgentLinkMethods.AGENT_HELLO, hello.to_dict())
+        yield peer
+    finally:
+        await peer.close()
+
+
+async def start_capture(peer: channel.RpcPeer, game: HostGamePermit) -> None:
+    health = permit.HealthParams(
+        1,
+        permit.CaptureState.CAPTURING,
+        permit.CaptureState.IDLE,
+        False,
+        None,
+        None,
+        None,
+        permit.LeaseStatus.REVOKED,
+        0,
+    )
+    peer.notify(PermitMethods.HEALTH, health.to_dict())
+    await until(lambda: game.snapshot().capture == "capturing")
 
 
 async def test_shared_permit_and_final_verification() -> None:
@@ -138,7 +167,8 @@ async def test_operator_routes_and_downward_sync(running: tuple[HostApp, Browser
     game = app.game_permit
     assert (await browser.api("/api/game/arm", {}))[0] == 503
     assert not (await browser.api("/api/status"))[1]["game_permit"]["connected"]
-    async with pipe(game) as peer:
+    async with pipe(game) as peer, agent_peer(app):
+        await start_capture(peer, game)
         renew = respond(peer, PermitMethods.LEASE_RENEW)
         revoke = respond(peer, PermitMethods.LEASE_REVOKE)
         stop = respond(peer, PermitMethods.INPUT_STOP, release_id=8)
@@ -386,7 +416,8 @@ async def test_wait_for_focus_arm_activates_on_focus_and_clears_on_pause(
     app, browser = running
     game = app.game_permit
     app.safety.start_live()
-    async with pipe(game) as peer:
+    async with pipe(game) as peer, agent_peer(app):
+        await start_capture(peer, game)
         respond(peer, PermitMethods.LEASE_RENEW)
         respond(peer, PermitMethods.LEASE_REVOKE)
         cap, aud = permit.CaptureState.CAPTURING, permit.CaptureState.IDLE

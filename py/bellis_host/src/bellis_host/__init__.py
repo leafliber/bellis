@@ -35,6 +35,7 @@ from .obs import (
     obs_auth_string,
     resolve_obs_password,
 )
+from .preflight import HostPreflight, PreflightItem, PreflightReport
 from .safety import (
     EmergencySummary,
     GateDecision,
@@ -116,6 +117,7 @@ __all__ = [
     "HostGameLink",
     "HostGamePermit",
     "HostMode",
+    "HostPreflight",
     "HostStore",
     "IntentRecord",
     "IntentRequest",
@@ -132,6 +134,8 @@ __all__ = [
     "ObsError",
     "ObsRequestResult",
     "OpenAiLlmClient",
+    "PreflightItem",
+    "PreflightReport",
     "RateLimit",
     "SafetyConfig",
     "SafetyCore",

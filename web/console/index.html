@@ -32,6 +32,16 @@
         <span class="pill" id="pill-agent" data-state="off">游戏端 · —</span>
         <span class="pill" id="pill-window" data-state="off">游戏窗口 · —</span>
       </div>
+      <div class="preflight" aria-labelledby="preflight-title">
+        <div class="controls">
+          <h2 id="preflight-title">开播预检</h2>
+          <span class="pill" id="preflight-live">直播 · 待检查</span>
+          <span class="pill" id="preflight-game">代打 · 待检查</span>
+          <button id="refresh-preflight" type="button" disabled>刷新预检</button>
+          <button id="unmute-stage" type="button" hidden disabled>取消 Stage 静音</button>
+        </div>
+        <ul id="preflight-failures" aria-live="polite"></ul>
+      </div>
     </section>
 
     <section id="unknown-intents-box" class="alert-box" aria-label="未结案中断意图" hidden>

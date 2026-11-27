@@ -76,6 +76,31 @@ function setPill(id, text, state) {
   node.dataset.state = state;
 }
 
+function renderPreflight(report) {
+  const failures = report.items.filter(item => !item.ok);
+  const hasGame = report.items.some(item => item.scope === "game");
+  for (const [scope, label] of [["live", "直播"], ["game", "代打"]]) {
+    const ok = report[scope + "_ok"];
+    const enabled = scope === "live" || hasGame;
+    setPill("preflight-" + scope, label + " · " + (enabled ? (ok ? "通过" : "未通过") : "未配置"),
+      enabled ? (ok ? "ok" : "warn") : "off");
+  }
+  el("preflight-failures").replaceChildren(...failures.map(item => {
+    const li = document.createElement("li");
+    li.textContent = (item.scope === "live" ? "直播" : "代打") + " · " + item.detail;
+    return li;
+  }));
+  el("unmute-stage").hidden = !failures.some(item => item.code === "obs_stage_muted");
+}
+
+let preflightRequest = 0;
+let lastReadinessSignature = null;
+async function refreshPreflight() {
+  const seq = ++preflightRequest;
+  const report = await api("preflight");
+  if (seq === preflightRequest && !sessionEnded) renderPreflight(report);
+}
+
 function setDisabled(id, disabled) {
   const node = el(id);
   if (node) node.disabled = sessionEnded || busyButtons.has(id) || disabled;
@@ -113,14 +138,25 @@ async function api(path, data, timeoutMs = 8000) {
       let detail = "";
       try {
         const errBody = await response.json();
-        if (errBody && errBody.reason) detail = "（" + tReason(errBody.reason) + "）";
+        if (response.status === 409 && errBody.reason === "preflight_failed") {
+          const report = errBody.preflight;
+          renderPreflight(report);
+          const reasons = report.items.filter(item => !item.ok && (path === "game/arm"
+            ? item.scope === "game" || item.name === "unknown_intents" : item.scope === "live"));
+          detail = "（" + reasons.map(item => item.detail).join("；") + "）";
+          void refreshPreflight().catch(() => {}); // Keep the rejection report if refresh fails.
+        } else if (errBody.reason) detail = "（" + tReason(errBody.reason) + "）";
       } catch (_) {}
       if (!detail && response.status === 409) detail = "（当前状态不允许此操作）";
       if (!detail && response.status === 503) detail = "（目标进程尚未连接）";
       throw new Error("请求失败 HTTP " + response.status + detail);
     }
     csrf = response.headers.get("X-Bellis-Csrf") || csrf;
-    return await response.json();
+    const result = await response.json();
+    if (path.startsWith("control/") || path === "intents/resolve" || path === "obs/unmute-stage") {
+      void refreshPreflight().catch(error => setFeedback("预检刷新失败：" + error.message, "warn"));
+    }
+    return result;
   } catch (error) {
     if (error.name === "AbortError") throw new Error("请求超时（" + Math.round(timeoutMs / 1000) + "s），请检查服务状态");
     throw error;
@@ -227,6 +263,13 @@ function renderStatus(s) {
   const obj = s.game_objective;
   const queued = s.game_queued_goal;
   const unknown = s.unknown_intents || [];
+  const signature = JSON.stringify([
+    s.mode, s.stage_connected, permit.connected, permit.capture, game.connected, unknown.length,
+  ]);
+  if (lastReadinessSignature !== null && signature !== lastReadinessSignature) {
+    void refreshPreflight().catch(() => {});
+  }
+  lastReadinessSignature = signature;
 
   renderUnknownIntents(unknown);
 
@@ -239,6 +282,8 @@ function renderStatus(s) {
   ].filter(Boolean).join(" · ");
 
   setDisabled("logout", false);
+  setDisabled("refresh-preflight", false);
+  setDisabled("unmute-stage", s.mode === "emergency_stop");
   setDisabled("btn-live", s.mode !== "safe_stop" || unknown.length > 0);
   setDisabled("btn-pause", s.mode !== "live");
   setDisabled("btn-clear", s.mode !== "emergency_stop");
@@ -430,6 +475,11 @@ async function runAction(button, fn, okText) {
   }
 }
 
+el("refresh-preflight").addEventListener("click", event =>
+  runAction(event.currentTarget, refreshPreflight, "预检已刷新"));
+el("unmute-stage").addEventListener("click", event =>
+  runAction(event.currentTarget, () => api("obs/unmute-stage", {}), "已取消 Stage 静音"));
+
 document.querySelectorAll("[data-control]").forEach(btn => {
   btn.addEventListener("click", () => {
     const path = btn.dataset.control;
@@ -567,6 +617,7 @@ async function connect() {
     if (token) csrf = (await api("login", {token})).csrf;
     await refresh();
     pollTimer = window.setTimeout(poll, 1000);
+    refreshPreflight().catch(error => setFeedback(error.message, "warn"));
   } catch (error) {
     endSession();
     setFeedback(error.message, "err");

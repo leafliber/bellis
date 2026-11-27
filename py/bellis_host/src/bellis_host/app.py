@@ -32,6 +32,7 @@ from .game_control import GameController
 from .game_link import GameLinkConfig, HostGameLink
 from .game_permit import GamePermitConfig, HostGamePermit
 from .obs import ObsClient, ObsConfig, ObsError, resolve_obs_password
+from .preflight import HostPreflight
 from .safety import EmergencySummary, SafetyConfig, SafetyCore
 from .speech import SpeechArbiter, TtsSynthesizer
 from .stage import StageConfig, StageServer
@@ -190,6 +191,16 @@ class HostApp:
             self.safety, self.audience, self.speech, model, config=cfg.director, game=self.game
         )
         stack.push_async_callback(self.director.close)
+        self.preflight = HostPreflight(
+            safety=self.safety,
+            obs=self.obs,
+            stage=self.stage,
+            watchdog=self.watchdog,
+            director_config=cfg.director if self._llm is None else None,
+            tts_config=cfg.tts if self._tts is None else None,
+            game_permit=self.game_permit,
+            game=self.game,
+        )
         self.console = ConsoleServer(
             self.safety,
             director=self.director,
@@ -197,6 +208,8 @@ class HostApp:
             game=self.game,
             config=cfg.console,
             on_emergency_obs=self._console_emergency if self.obs else None,
+            preflight=self.preflight,
+            on_unmute_stage=self._unmute_stage if self.obs else None,
         )
         stack.push_async_callback(self.console.close)
 
@@ -231,6 +244,10 @@ class HostApp:
         self._schedule_emergency()
         if self._emergency:
             await asyncio.shield(self._emergency)
+
+    async def _unmute_stage(self) -> None:
+        assert self.obs
+        await self.obs.set_stage_muted(False)
 
     async def _drain_obs(self) -> None:
         await asyncio.sleep(0)  # Admit already queued thread-safe emergency callbacks.

@@ -25,7 +25,8 @@ from .console_http import ConsoleConfig as ConsoleConfig
 from .director import SlowDirector
 from .game_control import GameController, parse_game_directive
 from .game_permit import HostGamePermit
-from .safety import SafetyCore, SafetyError
+from .preflight import HostPreflight
+from .safety import HostMode, SafetyCore, SafetyError
 from .speech import SpeechArbiter, SpeechPriority, SpeechRequest
 from .stage import StageServer
 from .store import IntentSource, IntentState, StoreError
@@ -45,6 +46,8 @@ class ConsoleServer:
         game_permit: HostGamePermit | None = None,
         game: GameController | None = None,
         on_emergency_obs: Callable[[], Awaitable[object]] | None = None,
+        on_unmute_stage: Callable[[], Awaitable[object]] | None = None,
+        preflight: HostPreflight | None = None,
         config: ConsoleConfig = _DEFAULT_CONFIG,
     ):
         self.game_permit = game_permit
@@ -52,6 +55,10 @@ class ConsoleServer:
         self.safety, self.director = safety, director
         self.speech = speech or (director and director.speech)
         self.stage = stage or (self.speech and self.speech.stage)
+        self.preflight = preflight or HostPreflight(
+            safety, stage=self.stage, game_permit=game_permit, game=game
+        )
+        self._unmute_stage = on_unmute_stage
         self.audience = audience or (director and director.audience)
         self._obs, self.config = on_emergency_obs, config
         self._dir = config.static_dir or Path(__file__).resolve().parents[4] / "web" / "console"
@@ -140,6 +147,8 @@ class ConsoleServer:
         }
 
     async def _api(self, method: str, path: str, data: Data) -> Data:
+        if method == "GET" and path == "/api/preflight":
+            return (await self.preflight.check()).to_dict()
         if method == "GET" and path == "/api/status":
             vote = self.audience and self.audience.active_vote()
             return {
@@ -157,6 +166,16 @@ class ConsoleServer:
         if method != "POST":
             raise HttpError(405)
         controls = self.director or self.speech
+        if path == "/api/obs/unmute-stage":
+            if self._unmute_stage is None:
+                raise HttpError(503)
+            if self.safety.snapshot().mode == HostMode.EMERGENCY_STOP:
+                raise HttpError(409, "emergency_stop")
+            try:
+                await self._unmute_stage()
+            except Exception:
+                raise HttpError(502) from None
+            return {"ok": True, "muted": False}
         if path == "/api/intents/resolve":
             return self._resolve_intent_api(data)
         if path in {"/api/game/arm", "/api/game/disarm"}:
@@ -170,6 +189,9 @@ class ConsoleServer:
         if path == "/api/game/objective":
             return await self._game_objective_api(data)
         if path == "/api/control/live":
+            report = await self.preflight.check()
+            if not report.live_ok:
+                raise HttpError(409, "preflight_failed", {"preflight": report.to_dict()})
             self.safety.start_live(actor="operator")
         elif path == "/api/control/pause":
             reason = require_text(data, "reason", "operator_pause")
@@ -232,6 +254,8 @@ class ConsoleServer:
         if self.game_permit is None:
             raise HttpError(503)
         if path == "/api/game/arm":
+            if not self.game_permit.connected:
+                raise HttpError(503)
             if data.keys() - {"wait_for_focus", "settle_s"}:
                 raise HttpError(400)
             wait_focus = data.get("wait_for_focus", False)
@@ -240,6 +264,15 @@ class ConsoleServer:
                 type(raw_settle) is int or type(raw_settle) is float
             ):
                 raise HttpError(400)
+            if self.safety.snapshot().mode != HostMode.LIVE:
+                raise HttpError(409, "arming game input requires LIVE")
+            report = await self.preflight.check()
+            if not self.game_permit.connected:
+                raise HttpError(503)
+            if any(i.code == "unresolved_unknown_intents" for i in report.failed("live")):
+                raise HttpError(409, "unresolved_unknown_intents")
+            if not report.game_ok:
+                raise HttpError(409, "preflight_failed", {"preflight": report.to_dict()})
             try:
                 status, token = await self.game_permit.request_arm(
                     actor="operator", wait_for_focus=wait_focus, settle_s=float(raw_settle)
@@ -382,6 +415,7 @@ class ConsoleServer:
         try:
             status, mime, body, reason = 200, "application/json", b"", ""
             extra: dict[str, str] = {}
+            extra_body: Data | None = None
             try:
                 async with asyncio.timeout(5):
                     method, path, headers, data = await read_http_request(reader, self.port)
@@ -396,7 +430,7 @@ class ConsoleServer:
                 else:
                     raise HttpError(404)
             except HttpError as exc:
-                status, reason = exc.status, exc.reason
+                status, reason, extra_body = exc.status, exc.reason, exc.extra_body
             except SafetyError as exc:
                 status, reason = 409, str(exc)
             except FileNotFoundError:
@@ -405,7 +439,9 @@ class ConsoleServer:
                 status = 400
             except Exception:
                 status = 500
-            await write_http_response(writer, status, mime, body, extra, reason=reason)
+            await write_http_response(
+                writer, status, mime, body, extra, reason=reason, extra_body=extra_body
+            )
         finally:
             writer.close()
             with suppress(ConnectionError):

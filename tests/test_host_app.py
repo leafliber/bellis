@@ -15,7 +15,7 @@ from test_console_and_slow_agent import Browser, Model
 from test_obs_and_watchdog import SCENE, ObsServer, assert_batch
 from test_obs_and_watchdog import obs as obs
 from test_obs_and_watchdog import watchdog_exe as watchdog_exe
-from test_stage_and_speech import link, packet
+from test_stage_and_speech import link, packet, page
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.server import ServerConnection, serve
 
@@ -124,19 +124,26 @@ async def test_danmaku_reaches_obs_stage(running: tuple[HostApp, Browser], obs: 
         await ws.wait_closed()
         assert ws.close_code == 4401
     async with asyncio.timeout(2):
-        while len(obs.calls) < 4:
+        while sum(r["requestType"] == "SetInputSettings" for r in obs.calls) < 2:
             await asyncio.sleep(0.01)
     assert obs.calls[-1]["requestData"]["inputSettings"]["url"] != info.stage_url
 
 
 async def test_emergency_sources(running: tuple[HostApp, Browser], obs: ObsServer) -> None:
     app, browser = running
-    assert (await browser.api("/api/control/live", {}))[0] == 200
-    assert (await browser.api("/api/control/emergency", {}))[0] == 200
-    assert app.safety.snapshot().mode == HostMode.EMERGENCY_STOP
-    assert_batch(obs)
-    assert (await browser.api("/api/control/clear-emergency", {}))[0] == 200
-    assert (await browser.api("/api/control/live", {}))[0] == 200
+    async with page(app.stage):
+        assert (await browser.api("/api/control/live", {}))[0] == 200
+        assert (await browser.api("/api/control/emergency", {}))[0] == 200
+        assert app.safety.snapshot().mode == HostMode.EMERGENCY_STOP
+        assert_batch(obs)
+        assert (await browser.api("/api/obs/unmute-stage", {}))[0] == 409
+        assert (await browser.api("/api/control/clear-emergency", {}))[0] == 200
+        status, body = await browser.api("/api/control/live", {})
+        assert status == 409 and body["reason"] == "preflight_failed"
+        assert any(i["code"] == "obs_stage_muted" for i in body["preflight"]["items"])
+        assert obs.stage_muted
+        assert await browser.api("/api/obs/unmute-stage", {}) == (200, {"ok": True, "muted": False})
+        assert (await browser.api("/api/control/live", {}))[0] == 200
     await obs.event(SCENE, {"sceneName": "Safe"})
     assert app.obs
     await app.obs.preflight()
