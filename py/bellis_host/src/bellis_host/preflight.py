@@ -14,6 +14,7 @@ from .safety import SafetyCore
 from .stage import StageServer
 from .store import StoreError
 from .tts_manager import HostTtsManager
+from .vts import VtsClient
 from .watchdog import WatchdogLink
 
 type Scope = Literal["live", "game"]
@@ -67,6 +68,7 @@ class HostPreflight:
         game_permit: HostGamePermit | None = None,
         game: GameController | None = None,
         bilibili: BilibiliDanmakuClient | None = None,
+        vts: VtsClient | None = None,
     ):
         self.safety = safety
         self.obs = obs
@@ -78,6 +80,7 @@ class HostPreflight:
         self.game_permit = game_permit
         self.game = game
         self.bilibili = bilibili
+        self.vts = vts
 
     def _unknown_intents(self) -> PreflightItem:
         try:
@@ -183,6 +186,16 @@ class HostPreflight:
                 )
             )
         warnings: list[PreflightItem] = []
+        if self.vts and (vts := self.vts.snapshot()).enabled and not vts.ready:
+            if vts.denied:
+                detail = "VTS 授权被拒绝"
+            elif vts.halted:
+                detail = "VTS 口型控制已停止"
+            elif vts.awaiting_approval:
+                detail = "VTS 正在等待授权确认"
+            else:
+                detail = "VTS 正在认证" if vts.connected else "VTS 未连接"
+            warnings.append(PreflightItem("vts", "live", True, "vts_not_ready", detail))
         if self.bilibili is not None and self.bilibili.snapshot().enabled:
             has_creds = self.bilibili.has_credentials()
             items.append(

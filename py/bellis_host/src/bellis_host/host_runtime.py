@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Self
 
 import httpx2
-from bellis_common.agent_events import FastEvent
+from bellis_common.agent_events import FastEvent, HighlightObserved
 from bellis_common.llm import LlmConfigStore, seed_llm_config
 from bellis_common.telemetry import JsonlTelemetry
 
@@ -30,13 +30,14 @@ from .llm_manager import HostLlmManager
 from .memory import MemoryConfig, PublicMemoryService
 from .obs import ObsClient, ObsConfig, ObsError
 from .preflight import HostPreflight
-from .safety import EmergencySummary, HostMode, SafetyConfig, SafetyCore
+from .safety import EmergencySummary, HostMode, LeaseUpdate, SafetyConfig, SafetyCore
 from .speech import SpeechArbiter, TtsSynthesizer
 from .stage import StageConfig, StageServer
 from .store import HostStore
 from .tts import MinimaxConfig
 from .tts_config import TtsConfigStore, seed_tts_config
 from .tts_manager import HostTtsManager
+from .vts import VtsClient, VtsConfig
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,7 @@ class HostConfig:
     tts_config_path: Path | None = None
     memory: MemoryConfig = MemoryConfig()
     bilibili: BilibiliConfig = BilibiliConfig()
+    vts: VtsConfig = VtsConfig()
 
     def registry_path(self, explicit: Path | None, filename: str) -> Path | None:
         return explicit or (
@@ -87,6 +89,11 @@ class HostConfig:
         for key in ("db_path", "telemetry_path", "llm_config_path", "tts_config_path"):
             if key in values:
                 values[key] = path.parent / values[key]
+        if "vts" in values:
+            options = values["vts"]
+            if isinstance(options.get("expressions"), dict):
+                options["expressions"] = tuple(options["expressions"].items())
+            values["vts"] = replace(defaults.vts, **options)
         for key in ("obs", "stage", "console", "tts", "director", "memory", "bilibili"):
             if key in values:
                 options = values[key]
@@ -96,7 +103,13 @@ class HostConfig:
                     options["cred_targets"] = tuple(options["cred_targets"])
                 values[key] = replace(getattr(defaults, key), **options)
         cfg = cls(**values)
-        switches = cfg.enable_obs, cfg.enable_watchdog, cfg.obs.stop_stream, cfg.bilibili.enabled
+        switches = (
+            cfg.enable_obs,
+            cfg.enable_watchdog,
+            cfg.obs.stop_stream,
+            cfg.bilibili.enabled,
+            cfg.vts.enabled,
+        )
         if any(type(value) is not bool for value in switches):
             raise ValueError("Host and OBS switches require TOML booleans")
         return cfg
@@ -142,7 +155,7 @@ class HostApp:
         self._emergency: asyncio.Task[None] | None = None
         self._refresh: asyncio.Task[object] | None = None
         self._obs_seen = False
-        self._obs_tasks: set[asyncio.Task[None]] = set()
+        self._background: set[asyncio.Task[None]] = set()
 
     def _wire(self) -> None:
         cfg, stack = self.config, self._stack
@@ -192,6 +205,25 @@ class HostApp:
         stack.push_async_callback(self.stage.close)
         self.speech = SpeechArbiter(self.safety, self.store, self.stage, voice, telemetry=telemetry)
         stack.push_async_callback(self.speech.close)
+        self.vts: VtsClient | None = None
+        if cfg.vts.enabled:
+            self.vts = vts = VtsClient(
+                cfg.vts,
+                envelope_lookup=self.speech.envelope,
+                presentation_delay_ms=cfg.stage.presentation_delay_ms,
+                telemetry=telemetry,
+            )
+            stack.push_async_callback(vts.close)
+            stack.callback(self.stage.on_event(vts.on_stage_event))
+            stack.callback(
+                self.safety.on_emergency(lambda _: vts.force_close_mouth(reset_expression=True))
+            )
+
+            def close_on_revoke(change: LeaseUpdate) -> None:
+                if change.resource == "stage.audio" and change.lease is None:
+                    vts.force_close_mouth()
+
+            stack.callback(self.safety.on_lease_update(close_on_revoke))
         self.memory = PublicMemoryService(self.store, cfg.memory)
         self.audience = AudienceHub(self.safety, self.store)
         path = cfg.registry_path(cfg.llm_config_path, "llm_config.json")
@@ -221,7 +253,7 @@ class HostApp:
         stack.push_async_callback(self.game.close)
         self.director = SlowDirector(
             self.safety, self.audience, self.speech, model, config=cfg.director, game=self.game,
-            memory=self.memory, telemetry=telemetry,
+            memory=self.memory, vts=self.vts, telemetry=telemetry,
         )  # fmt: skip
         stack.push_async_callback(self.director.close)
         self.bilibili = None
@@ -237,16 +269,16 @@ class HostApp:
             safety=self.safety, obs=self.obs, stage=self.stage, watchdog=self.watchdog,
             llm_manager=self.llm_manager, check_llm=self._llm is None,
             tts_manager=self.tts_manager, check_tts=self._tts is None,
-            game_permit=self.game_permit, game=self.game, bilibili=self.bilibili,
+            game_permit=self.game_permit, game=self.game, bilibili=self.bilibili, vts=self.vts,
         )  # fmt: skip
         self.console = ConsoleServer(
             self.safety, director=self.director, game_permit=self.game_permit, game=self.game,
             config=cfg.console, llm_manager=self.llm_manager, tts_manager=self.tts_manager,
             on_emergency_obs=self._console_emergency if self.obs else None,
-            preflight=self.preflight, memory=self.memory, bilibili=self.bilibili,
+            preflight=self.preflight, memory=self.memory, bilibili=self.bilibili, vts=self.vts,
             on_unmute_stage=partial(self.obs.set_stage_muted, False) if self.obs else None,
         )  # fmt: skip
-        stack.push_async_callback(self._drain_obs)
+        stack.push_async_callback(self._drain_background)
         stack.push_async_callback(self.console.close)
 
     def _on_obs_connection(self, connected: bool) -> None:
@@ -265,8 +297,11 @@ class HostApp:
             task = asyncio.create_task(self.game.cancel_for_stop(reason))
         else:
             return
-        self._obs_tasks.add(task)
-        task.add_done_callback(self._obs_tasks.discard)
+        self._track(task)
+
+    def _track(self, task: asyncio.Task[None]) -> None:
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
         task.add_done_callback(_observe)
 
     async def _recover_obs(self) -> None:
@@ -277,6 +312,18 @@ class HostApp:
 
     def _on_game_event(self, event: FastEvent) -> None:
         self.director.submit_game_event(event)
+        if (
+            isinstance(event, HighlightObserved)
+            and self.vts
+            and "highlight" in self.vts.expressions
+            and not self._closed
+            and self.safety.snapshot().mode == HostMode.LIVE
+        ):
+            self._track(asyncio.create_task(self._highlight(self.vts)))
+
+    async def _highlight(self, vts: VtsClient) -> None:
+        if not self._closed and self.safety.snapshot().mode == HostMode.LIVE:
+            await vts.trigger_expression("highlight")
 
     def _on_bilibili_danmaku(self, dm: BilibiliDanmaku) -> None:
         self.director.submit_danmaku(dm.viewer_id, dm.viewer_name, dm.text)
@@ -310,9 +357,9 @@ class HostApp:
         if self._emergency:
             await asyncio.shield(self._emergency)
 
-    async def _drain_obs(self) -> None:
+    async def _drain_background(self) -> None:
         await asyncio.sleep(0)  # Admit already queued thread-safe emergency callbacks.
-        pending: list[asyncio.Task[object]] = list(self._obs_tasks)
+        pending: list[asyncio.Task[object]] = list(self._background)
         if self._refresh:
             pending.append(self._refresh)
         for task in pending:
@@ -343,6 +390,8 @@ class HostApp:
                     await self.watchdog.start()
                     if os.getenv("BELLIS_LAUNCHER_STDIN") == "1":
                         await self.watchdog.wait_connected(10)
+                if self.vts:
+                    await self.vts.start()
                 await self.director.start()
                 if self.bilibili is not None:
                     await self.bilibili.start()
@@ -366,4 +415,4 @@ class HostApp:
 
 def _observe(task: asyncio.Task[object]) -> None:
     if not task.cancelled() and (error := task.exception()):
-        logging.error("Host OBS request failed (%s)", type(error).__name__)
+        logging.error("Host background request failed (%s)", type(error).__name__)

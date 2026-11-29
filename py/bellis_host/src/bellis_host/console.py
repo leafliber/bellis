@@ -36,6 +36,7 @@ from .speech import SpeechArbiter, SpeechPriority, SpeechRequest
 from .stage import StageServer
 from .store import IntentSource, IntentState, StoreError
 from .tts_manager import HostTtsManager
+from .vts import VtsClient
 
 _DEFAULT_CONFIG = ConsoleConfig()
 
@@ -58,12 +59,12 @@ class ConsoleServer:
         tts_manager: HostTtsManager | None = None,
         memory: PublicMemoryService | None = None,
         bilibili: BilibiliDanmakuClient | None = None,
+        vts: VtsClient | None = None,
         config: ConsoleConfig = _DEFAULT_CONFIG,
     ):
         self.game_permit = game_permit
         self.game = game
-        self.memory = memory
-        self.bilibili = bilibili
+        self.memory, self.bilibili, self.vts = memory, bilibili, vts
         self.safety, self.director = safety, director
         self.speech = speech or (director and director.speech)
         self.stage = stage or (self.speech and self.speech.stage)
@@ -77,6 +78,7 @@ class ConsoleServer:
             llm_manager=llm_manager,
             tts_manager=tts_manager,
             bilibili=bilibili,
+            vts=vts,
         )
         self._unmute_stage = on_unmute_stage
         self.audience = audience or (director and director.audience)
@@ -188,6 +190,7 @@ class ConsoleServer:
                 "game_queued_goal": self.game.queued_goal_snapshot() if self.game else None,
                 "stage_connected": bool(self.stage and self.stage.connected),
                 "bilibili": asdict(self.bilibili.snapshot()) if self.bilibili else None,
+                "vts": asdict(self.vts.snapshot()) if self.vts else None,
                 "obs_connected": self.preflight.obs.connected if self.preflight.obs else None,
                 "pending_danmaku": self.audience.pending_count() if self.audience else 0,
                 "active_vote": vote and asdict(vote),
@@ -228,6 +231,8 @@ class ConsoleServer:
         elif path == "/api/control/pause":
             reason = require_text(data, "reason", "operator_pause")
             self.safety.pause_live(reason=reason)
+            if self.vts:
+                self.vts.force_close_mouth(reset_expression=True)
             if self.game_permit:
                 self.game_permit.cancel_pending_arm()
             if controls:

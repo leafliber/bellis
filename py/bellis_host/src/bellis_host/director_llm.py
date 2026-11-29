@@ -107,6 +107,7 @@ def build_messages(
     *,
     game: Mapping[str, object] | None = None,
     memories: Sequence[Mapping[str, object]] = (),
+    emotions: Sequence[str] = (),
 ) -> list[dict[str, str]]:
     rules = (
         '\n只输出 JSON，action 在首位。发言格式 {"action":"speak","replyTo":null,"text":"…"}，'
@@ -120,6 +121,8 @@ def build_messages(
     )
     data = dict(trigger=trigger, heard=heard, candidates=candidates)
     context: dict[str, object] = dict(**data, active_vote=active_vote, ended_vote=ended_vote)
+    if emotions:
+        rules += f' speak 和 silence 可附加 "emotion" 字符串，仅可选自：{"、".join(emotions)}。'
     if memories:
         context["memories"] = list(memories)
     if game is not None:

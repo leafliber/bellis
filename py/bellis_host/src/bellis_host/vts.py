@@ -154,6 +154,10 @@ class VtsClient:
         self._halted = self._error = ""
 
     @property
+    def expressions(self) -> tuple[str, ...]:
+        return tuple(sorted(self._hotkeys))
+
+    @property
     def connected(self) -> bool:
         return self._ws is not None and not self._closed
 

@@ -49,6 +49,7 @@ from .memory import PublicMemoryService
 from .safety import HostMode, SafetyCore, SafetyError
 from .speech import SpeechArbiter, SpeechRequest
 from .store import IntentSource, StoreError
+from .vts import VtsClient
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class SlowDirector:
         llm: LlmStreamer, *, config: DirectorConfig = _DEFAULT_CONFIG,
         game: GameController | None = None,
         memory: PublicMemoryService | None = None,
+        vts: VtsClient | None = None,
         telemetry: JsonlTelemetry | None = None,
     ):  # fmt: skip
         self._telemetry = telemetry
@@ -76,6 +78,7 @@ class SlowDirector:
         self.llm, self.config = llm, config
         self.game = game
         self.memory = memory
+        self.vts = vts
         self._game_events: deque[FastEvent] = deque(maxlen=8)
         self._events_lock = Lock()
         self._vote_ended = False
@@ -310,6 +313,7 @@ class SlowDirector:
             *votes,
             game=game,
             memories=memories,
+            emotions=self.vts.expressions if self.vts else (),
         )
         viewers = {c.candidate_id: c.viewer_name for c in candidates}
         scanner, sent = IntentScanner(), 0
@@ -354,8 +358,8 @@ class SlowDirector:
             if cancel.is_set():
                 return DirectorResult("interrupted")
             obj: dict[str, object] = json.loads(scanner.raw)
-            fields = obj.keys()
-            if playback and fields <= {"action", "replyTo", "text", "game", "memory"}:
+            action_fields = obj.keys() - {"game", "memory", "emotion"}
+            if playback and action_fields <= {"action", "replyTo", "text"}:
                 if reply != scanner.reply_to or obj.get("text") != scanner.text:
                     raise ValueError("inconsistent speech intent")
                 queue.put_nowait(None)
@@ -363,6 +367,7 @@ class SlowDirector:
                     game_task = asyncio.create_task(
                         self._dispatch_game(obj["game"], pending, trace_id)
                     )
+                await self._express(obj.get("emotion"), cancel)
                 outcome = await asyncio.shield(playback)
                 game_ack = await game_task if game_task else None
                 if cancel.is_set():
@@ -374,12 +379,13 @@ class SlowDirector:
                     )
                 action = "interrupted" if outcome.status == "interrupted" else "error"
                 return DirectorResult(action, reason=outcome.reason, game_ack=game_ack)
-            if scanner.action == "silence" and fields <= {"action", "reason", "game", "memory"}:
+            if scanner.action == "silence" and action_fields <= {"action", "reason"}:
                 reason = obj.get("reason", "")
                 if isinstance(reason, str):
                     ack = await self._dispatch_game(obj.get("game"), pending, trace_id)
                     if cancel.is_set():
                         return DirectorResult("interrupted")
+                    await self._express(obj.get("emotion"), cancel)
                     remember(obj)
                     return DirectorResult("silence", reason=reason, game_ack=ack)
             if scanner.action == "vote":
@@ -400,6 +406,18 @@ class SlowDirector:
                     await asyncio.gather(task, return_exceptions=True)
             if isinstance(stream, AsyncGenerator):
                 await stream.aclose()
+
+    async def _express(self, emotion: object, cancel: asyncio.Event) -> None:
+        if (
+            self.vts
+            and isinstance(emotion, str)
+            and emotion in self.vts.expressions
+            and not self._closed
+            and not cancel.is_set()
+            and self.safety.snapshot().mode == HostMode.LIVE
+        ):
+            with suppress(Exception):
+                await self.vts.trigger_expression(emotion)
 
     async def _dispatch_game(
         self, raw_game: object, observed: DecisionNeeded | None, trace_id: str

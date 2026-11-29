@@ -230,7 +230,7 @@ function renderStatus(s) {
   const unknown = s.unknown_intents || [];
   const signature = JSON.stringify([
     s.mode, s.obs_connected, s.stage_connected, permit.connected, permit.capture, game.connected, unknown.length,
-    s.bilibili?.connected, s.bilibili?.enabled,
+    s.bilibili?.connected, s.bilibili?.enabled, s.vts?.ready, s.vts?.enabled,
     s.tts_status?.primary_ref, s.tts_status?.primary_issue, s.tts_status?.active_ref,
     s.tts_status?.degraded, Object.keys(s.tts_status?.cooldowns || {}).sort(),
     ...Object.values(s.llm_status || {}).map(slot => [slot.primary_ref, slot.degraded, slot.cooldown_remaining_s > 0]),
@@ -259,6 +259,10 @@ function renderStatus(s) {
   setDisabled("btn-emergency", false);
 
   setPill("pill-stage", "OBS Stage · " + (s.stage_connected ? "已连接" : "未连接"), s.stage_connected ? "ok" : "warn");
+  el("pill-vts").hidden = !s.vts?.enabled;
+  if (s.vts?.enabled) {
+    setPill("pill-vts", "VTS 形象 · " + (s.vts.ready ? "就绪" : "未就绪"), s.vts.ready ? "ok" : "warn");
+  }
   el("pill-bilibili").hidden = !s.bilibili?.enabled;
   if (s.bilibili?.enabled) {
     const connected = s.bilibili.connected;

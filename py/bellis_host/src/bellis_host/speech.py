@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import IntEnum
-from threading import get_ident
+from threading import Lock, get_ident
 from time import perf_counter
 from typing import Literal, Protocol
 from uuid import uuid4
@@ -19,6 +19,7 @@ from .safety import IntentRequest, Lease, LeaseUpdate, SafetyCore, SafetyError
 from .stage import StageEvent, StageServer
 from .store import HostStore, IntentSource, IntentState
 from .tts import TtsChunk, WordStamp
+from .vts_mouth import LoudnessEnvelope
 
 type Status = Literal["completed", "interrupted", "denied", "failed"]
 
@@ -175,6 +176,8 @@ class SpeechArbiter:
         self._telemetry = telemetry
         self.safety, self.store, self.stage, self.tts = safety, store, stage, tts
         self._history: deque[str] = deque(maxlen=max_history)
+        self._envelopes: dict[str, LoudnessEnvelope] = {}
+        self._envelope_lock = Lock()
         self._active: _Utterance | None = None
         self._pending: set[asyncio.Event] = set()
         self._generation = 0
@@ -182,6 +185,10 @@ class SpeechArbiter:
         self._off_stage: Callable[[], None] | None = stage.on_event(self._event)
         self._off_lease = safety.on_lease_update(self._lease_changed)
         self._off_stop = safety.on_emergency(lambda e: self.interrupt(e.reason))
+
+    def envelope(self, sentence_id: str) -> LoudnessEnvelope | None:
+        with self._envelope_lock:
+            return self._envelopes.get(sentence_id)
 
     def interrupt(self, reason: str = "interrupted") -> None:
         self._generation += 1
@@ -233,6 +240,7 @@ class SpeechArbiter:
             return subtitle_starts(spoken, align, len(subtitle), rate, words, total)
 
         samples = 0
+        envelope = None
         stream = self.tts.synthesize(spoken, cancel=a.cancel)
         try:
             async for chunk in stream:
@@ -244,15 +252,21 @@ class SpeechArbiter:
                     or len(chunk.pcm) % 2
                 ):
                     raise ValueError("invalid TTS audio format")
-                first = rate == 0
-                if first:
+                update_timing = envelope is None or bool(chunk.words)
+                if envelope is None:
                     rate, a.sid = chunk.sample_rate, sid
+                    envelope = LoudnessEnvelope(rate)
+                    with self._envelope_lock:
+                        self._envelopes[sid] = envelope
+                        if len(self._envelopes) > 8:
+                            del self._envelopes[next(iter(self._envelopes))]
                     await self.stage.begin_sentence(sid, token, subtitle, rate)
-                if first or chunk.words:
+                if update_timing:
                     words = chunk.words
                     a.starts = timing(None)
                     await self.stage.send_timing(sid, token, a.starts)
                 if chunk.pcm:
+                    envelope.append(chunk.pcm)
                     await self.stage.send_audio(sid, token, chunk.pcm)
                     if self._telemetry and not a.sent_audio:
                         self._telemetry.record_elapsed(
