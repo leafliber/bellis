@@ -59,7 +59,7 @@ bellis/
 
 - **启动模式**：统一由极简启动入口支持 3 种模式：`game`（独立练游戏：`Game Agent` + `Realtime Core` + 独立许可控制台）、`live`（纯直播：`Host` + `Watchdog`）、`all`（边玩边播：四进程齐开）。
 - **进程拉起与连接交付**：`Watchdog` 由启动器并列拉起（不做 Host 子进程）；`Realtime Core` 不提权时直接拉起，游戏需要提权时沿用已验证的按需计划任务；跨进程一次性会话密钥与管道名经 Windows 凭据管理器交付。
-- **本地 TTS（后续切换）**：保持薄 `TtsSynthesizer` 接口，现阶段使用云端 MiniMax，后续按需对接本机 TTS API 服务，不向仓库引入 PyTorch/CUDA 依赖。
+- **模型与本地 TTS 路由**：LLM/VLM 与 TTS 均通过薄客户端接口支持多供应商配置、健康冷却与主备回退路由；其中 TTS 同时支持云端 MiniMax WebSocket 与本机/局域网 OpenAI-PCM HTTP 流式服务，不向仓库引入 PyTorch/CUDA 依赖。
 
 ## 三、不可妥协的 5 条安全底线
 
