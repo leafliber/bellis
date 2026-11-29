@@ -11,6 +11,8 @@ from .audience import (
     sanitize_name,
     sanitize_text,
 )
+from .bilibili import BilibiliConfig, BilibiliDanmakuClient, BilibiliSnapshot
+from .bilibili_proto import BilibiliDanmaku, BilibiliError
 from .console import ConsoleConfig, ConsoleServer
 from .director import (
     DEFAULT_PERSONA,
@@ -131,6 +133,11 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "ALL_TTS_PROTOCOLS",
     "AudienceHub",
+    "BilibiliConfig",
+    "BilibiliDanmaku",
+    "BilibiliDanmakuClient",
+    "BilibiliError",
+    "BilibiliSnapshot",
     "ConsoleConfig",
     "ConsoleServer",
     "CustomVoice",
