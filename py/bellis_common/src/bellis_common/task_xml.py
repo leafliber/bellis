@@ -372,10 +372,6 @@ def schtasks_path(env: Mapping[str, str] | None = None) -> str:
     return ntpath.join(root, "System32", "schtasks.exe")
 
 
-def create_command(task_name: str, xml_path: str, *, schtasks: str = "schtasks.exe") -> list[str]:
-    return [schtasks, "/Create", "/TN", valid_task_name(task_name), "/XML", xml_path, "/F"]
-
-
 def query_command(task_name: str, *, schtasks: str = "schtasks.exe") -> list[str]:
     return [schtasks, "/Query", "/TN", valid_task_name(task_name), "/XML"]
 

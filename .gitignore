@@ -39,6 +39,7 @@ target/
 
 # 本地工具与遗留缓存
 .claude/worktrees/
+.codex/
 node_modules/
 .pnpm-store/
 .cache/
