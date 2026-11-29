@@ -113,6 +113,8 @@ from .tts_manager import (
     RoutedTtsClient,
     TtsHealthTracker,
 )
+from .vts import VtsClient, VtsConfig, VtsError, VtsSnapshot
+from .vts_mouth import LoudnessEnvelope, MouthTracker
 from .watchdog import WATCHDOG_ROLE, WatchdogLink, find_watchdog_executable
 
 __version__ = "0.1.0"
@@ -172,9 +174,11 @@ __all__ = [
     "Lease",
     "LeaseUpdate",
     "LlmStreamer",
+    "LoudnessEnvelope",
     "MemoryConfig",
     "MiniMaxTtsClient",
     "MinimaxConfig",
+    "MouthTracker",
     "ObsClient",
     "ObsConfig",
     "ObsError",
@@ -217,6 +221,10 @@ __all__ = [
     "TtsTestResult",
     "TtsVoiceProfile",
     "VoteSnapshot",
+    "VtsClient",
+    "VtsConfig",
+    "VtsError",
+    "VtsSnapshot",
     "WATCHDOG_ROLE",
     "WatchdogLink",
     "WordStamp",
