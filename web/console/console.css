@@ -232,6 +232,11 @@ textarea { resize: vertical; }
 .pair label { flex: 1 1 9rem; }
 ol { padding-left: 1.4rem; margin: 0; overflow-wrap: anywhere; }
 li { padding: .18rem 0; }
+#refresh-memories { margin-top: .6rem; }
+#memory-list { padding: 0; margin-bottom: 0; }
+#memory-list li { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+#memory-list span { overflow-wrap: anywhere; }
+#memory-list button { flex-shrink: 0; }
 .debug-drawer summary { cursor: pointer; font-weight: 600; font-size: .92rem; color: #3d5155; }
 .debug-form { margin-top: .85rem; }
 .debug-form > button { justify-self: start; }

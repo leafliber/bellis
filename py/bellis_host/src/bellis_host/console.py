@@ -28,6 +28,7 @@ from .director import SlowDirector
 from .game_control import GameController, parse_game_directive
 from .game_permit import HostGamePermit
 from .llm_manager import HostLlmManager
+from .memory import PublicMemoryService, handle_memory_api
 from .preflight import HostPreflight
 from .safety import HostMode, SafetyCore, SafetyError
 from .speech import SpeechArbiter, SpeechPriority, SpeechRequest
@@ -54,10 +55,12 @@ class ConsoleServer:
         preflight: HostPreflight | None = None,
         llm_manager: HostLlmManager | None = None,
         tts_manager: HostTtsManager | None = None,
+        memory: PublicMemoryService | None = None,
         config: ConsoleConfig = _DEFAULT_CONFIG,
     ):
         self.game_permit = game_permit
         self.game = game
+        self.memory = memory
         self.safety, self.director = safety, director
         self.speech = speech or (director and director.speech)
         self.stage = stage or (self.speech and self.speech.stage)
@@ -160,6 +163,8 @@ class ConsoleServer:
         }
 
     async def _api(self, method: str, path: str, data: Data) -> Data:
+        if path in {"/api/memories", "/api/memories/delete"}:
+            return handle_memory_api(self.memory, method, path, data)
         if path.startswith("/api/tts/"):
             return await handle_tts_api(self.tts_manager, method, path, data)
         if path.startswith("/api/llm/"):

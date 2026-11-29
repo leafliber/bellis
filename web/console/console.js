@@ -20,6 +20,7 @@ const REASONS = {
   unknown_provider: "找不到指定供应商",
   cred_store_error: "无法更新凭据管理器",
   invalid_llm_config: "模型配置无效，请检查字段与凭据名",
+  memory_unavailable: "公开记忆服务未连接",
   llm_unavailable: "模型管理器未连接",
 };
 
@@ -187,6 +188,38 @@ function renderUnknownIntents(items) {
     return li;
   }));
 }
+
+let memoryRequest = 0;
+async function refreshMemories() {
+  const request = ++memoryRequest;
+  const {memories} = await api("memories");
+  if (sessionEnded || request !== memoryRequest) return;
+  const list = el("memory-list");
+  list.replaceChildren(...memories.map(item => {
+    const row = node("li");
+    const label = [item.viewer_name, item.content].filter(Boolean).join(" · ");
+    const remove = button("删除", async () => {
+      remove.disabled = true;
+      try {
+        await api("memories/delete", {id: item.id});
+        row.remove();
+        await refreshMemories();
+      } catch (error) { setFeedback(error.message, "err"); }
+      finally { remove.disabled = sessionEnded; }
+    });
+    remove.setAttribute("aria-label", "删除记忆 · " + label);
+    row.append(node("span", label), remove);
+    return row;
+  }));
+  if (!memories.length) list.append(node("li", "暂无公开记忆", "muted"));
+}
+
+function loadMemories() {
+  if (!sessionEnded) refreshMemories().catch(error => setFeedback(error.message, "err"));
+}
+el("refresh-memories").addEventListener("click", loadMemories);
+el("memories").addEventListener("toggle", () => { if (el("memories").open) loadMemories(); });
+sessionListeners.add(() => el("memory-list").replaceChildren());
 
 function renderStatus(s) {
   lastStatus = s;

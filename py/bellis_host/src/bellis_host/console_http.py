@@ -69,7 +69,7 @@ async def read_http_request(
 ) -> tuple[str, str, dict[str, str], Data]:
     block = (await reader.readuntil(b"\r\n\r\n"))[:-4].decode("ascii")
     line, *lines = block.split("\r\n")
-    match = re.fullmatch(r"(GET|POST) (/[\x21-\x7e]*) HTTP/1\.1", line)
+    match = re.fullmatch(r"([A-Z]+) (/[\x21-\x7e]*) HTTP/1\.1", line)
     if not match:
         raise HttpError(400)
     method, path = match.groups()
@@ -82,16 +82,17 @@ async def read_http_request(
     host = headers.get("host")
     if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
         raise HttpError(403)
+    if method not in ("GET", "POST"):
+        raise HttpError(405 if path in ("/api/memories", "/api/memories/delete") else 400)
     length = headers.get("content-length", "0")
     if "transfer-encoding" in headers or not re.fullmatch("[0-9]+", length):
         raise HttpError(400)
     if len(length) > 6 or int(length) > 65536:
         raise HttpError(413)
     if method == "GET":
-        if (
-            path.startswith(("/api/llm/", "/api/tts/"))
-            and headers.get("origin", f"http://{host}") != f"http://{host}"
-        ):
+        if (path == "/api/memories" or path.startswith(("/api/llm/", "/api/tts/"))) and headers.get(
+            "origin", f"http://{host}"
+        ) != f"http://{host}":
             raise HttpError(403)
         if int(length):
             raise HttpError(400)

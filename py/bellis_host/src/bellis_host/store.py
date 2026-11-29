@@ -90,6 +90,13 @@ CREATE TABLE IF NOT EXISTS intents(
     state TEXT NOT NULL CHECK (state IN ('pending','executing','succeeded','failed','unknown')),
     result TEXT, error TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS intents_state ON intents(state);
+CREATE TABLE IF NOT EXISTS public_memories(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL,
+    viewer_id TEXT NOT NULL DEFAULT '', viewer_name TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'director',
+    created_at_ms INTEGER NOT NULL, last_used_at_ms INTEGER NOT NULL) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS memory_content ON public_memories(lower(replace(content,' ','')));
+CREATE INDEX IF NOT EXISTS memory_recent ON public_memories(last_used_at_ms DESC, id DESC);
 CREATE TABLE IF NOT EXISTS lease_tokens(
     resource TEXT PRIMARY KEY, token INTEGER NOT NULL CHECK (token > 0)) STRICT, WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS token_increases BEFORE UPDATE ON lease_tokens
@@ -187,6 +194,63 @@ class HostStore:
                 EventRecord(seq, kind, src, occurred, recorded, json.loads(data))
                 for seq, kind, src, occurred, recorded, data in rows
             ]
+
+    def _memory_time(self, db: sqlite3.Connection) -> int:
+        # Preserve LRU order even for multiple operations in one clock tick.
+        latest = db.execute("SELECT max(last_used_at_ms) FROM public_memories").fetchone()[0]
+        return max(self._now(), latest + 1) if latest is not None else self._now()
+
+    def upsert_public_memory(
+        self,
+        content: str,
+        viewer_id: str,
+        viewer_name: str,
+        topic: str,
+        source: str,
+        *,
+        max_entries: int,
+    ) -> sqlite3.Row:
+        with self._access() as db:
+            now = self._memory_time(db)
+            row = db.execute(
+                "INSERT INTO public_memories(content, viewer_id, viewer_name, topic, source,"
+                " created_at_ms, last_used_at_ms) VALUES(?,?,?,?,?,?,?)"
+                " ON CONFLICT DO UPDATE SET last_used_at_ms=excluded.last_used_at_ms RETURNING *",
+                (content, viewer_id, viewer_name, topic, source, now, now),
+            ).fetchone()
+            db.execute(
+                "DELETE FROM public_memories WHERE id IN (SELECT id FROM public_memories"
+                " ORDER BY last_used_at_ms DESC, id DESC LIMIT -1 OFFSET ?)",
+                (max_entries,),
+            )
+            return row
+
+    def list_public_memories(self, limit: int) -> list[sqlite3.Row]:
+        with self._access() as db:
+            return db.execute(
+                "SELECT * FROM public_memories ORDER BY last_used_at_ms DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+
+    def touch_public_memories(self, ids: Collection[int]) -> None:
+        if ids:
+            with self._access() as db:
+                now = self._memory_time(db)
+                db.executemany(
+                    "UPDATE public_memories SET last_used_at_ms=? WHERE id=?",
+                    ((now, memory_id) for memory_id in ids),
+                )
+
+    def delete_public_memory(self, memory_id: int) -> bool:
+        with self._access() as db:
+            deleted = db.execute("DELETE FROM public_memories WHERE id=?", (memory_id,)).rowcount
+            if deleted:
+                self._event("memory.deleted", {"id": memory_id})
+            return bool(deleted)
+
+    def count_public_memories(self) -> int:
+        with self._access() as db:
+            return db.execute("SELECT count(*) FROM public_memories").fetchone()[0]
 
     def next_lease_token(self, resource: str) -> int:
         with self._access() as db:

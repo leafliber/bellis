@@ -26,6 +26,7 @@ from .game_control import GameController, parse_game_directive
 from .game_link import GameLinkConfig, GameLinkSnapshot, HostGameLink
 from .game_permit import GamePermitConfig, GamePermitSnapshot, HostGamePermit
 from .llm_manager import HostLlmManager
+from .memory import MemoryConfig, PublicMemory, PublicMemoryService
 from .obs import (
     EmergencyOutcome,
     ObsClient,
@@ -164,6 +165,7 @@ __all__ = [
     "Lease",
     "LeaseUpdate",
     "LlmStreamer",
+    "MemoryConfig",
     "MiniMaxTtsClient",
     "MinimaxConfig",
     "ObsClient",
@@ -173,6 +175,8 @@ __all__ = [
     "OpenAiPcmTtsClient",
     "PreflightItem",
     "PreflightReport",
+    "PublicMemory",
+    "PublicMemoryService",
     "RateLimit",
     "ResolvedTtsCandidate",
     "ResolvedTtsRoute",

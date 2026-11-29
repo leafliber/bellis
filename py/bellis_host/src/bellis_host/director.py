@@ -5,6 +5,7 @@ import json
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from threading import Lock, get_ident
 from typing import Literal, cast
@@ -44,9 +45,10 @@ from .director_llm import (
     build_messages as build_messages,
 )
 from .game_control import GameController, parse_game_directive
+from .memory import PublicMemoryService
 from .safety import HostMode, SafetyCore, SafetyError
 from .speech import SpeechArbiter, SpeechRequest
-from .store import IntentSource
+from .store import IntentSource, StoreError
 
 
 @dataclass(frozen=True)
@@ -66,12 +68,14 @@ class SlowDirector:
         self, safety: SafetyCore, audience: AudienceHub, speech: SpeechArbiter,
         llm: LlmStreamer, *, config: DirectorConfig = _DEFAULT_CONFIG,
         game: GameController | None = None,
+        memory: PublicMemoryService | None = None,
         telemetry: JsonlTelemetry | None = None,
     ):  # fmt: skip
         self._telemetry = telemetry
         self.safety, self.audience, self.speech = safety, audience, speech
         self.llm, self.config = llm, config
         self.game = game
+        self.memory = memory
         self._game_events: deque[FastEvent] = deque(maxlen=8)
         self._events_lock = Lock()
         self._vote_ended = False
@@ -237,12 +241,37 @@ class SlowDirector:
             else None
         )
         pending = self.game.link.pending_decision if self.game else None
+        memories: list[dict[str, str]] = []
+        if self.memory:
+            narrative = self.game.link.snapshot().recent_narrative if self.game and game else ()
+            with suppress(StoreError):
+                recalled = self.memory.recall(
+                    viewer_names=[c.viewer_name for c in candidates],
+                    query_texts=[*(c.text for c in candidates), *narrative],
+                )
+                memories = [
+                    {"content": item.content, "viewer": item.viewer_name, "topic": item.topic}
+                    for item in recalled
+                ]
         messages = build_messages(
-            self.config.persona, trigger, self.speech.recent_heard(), candidates, *votes, game=game
+            self.config.persona,
+            trigger,
+            self.speech.recent_heard(),
+            candidates,
+            *votes,
+            game=game,
+            memories=memories,
         )
-        ids = {c.candidate_id for c in candidates}
+        viewers = {c.candidate_id: c.viewer_name for c in candidates}
         scanner, sent = IntentScanner(), 0
         queue = asyncio.Queue[str | None]()
+
+        def remember(obj: dict[str, object], reply_to: str | None = None) -> None:
+            value = obj.get("memory")
+            if self.memory and isinstance(value, str) and value.strip():
+                # Playback is already complete even if the optional journal write fails.
+                with suppress(StoreError):
+                    self.memory.remember(value, viewer_name=viewers.get(reply_to or "", ""))
 
         async def chunks() -> AsyncIterator[str]:
             while not cancel.is_set() and (part := await queue.get()) is not None:
@@ -265,7 +294,7 @@ class SlowDirector:
                 if scanner.action == "speak" and text:
                     if playback is None:
                         reply = scanner.reply_to
-                        if reply is not None and reply not in ids:
+                        if reply is not None and reply not in viewers:
                             raise ValueError("unknown reply target")
                         req = SpeechRequest(
                             uuid4().hex, chunks(), reply_to=reply, trace_id=trace_id
@@ -277,7 +306,7 @@ class SlowDirector:
                 return DirectorResult("interrupted")
             obj: dict[str, object] = json.loads(scanner.raw)
             fields = obj.keys()
-            if playback and fields <= {"action", "replyTo", "text", "game"}:
+            if playback and fields <= {"action", "replyTo", "text", "game", "memory"}:
                 if reply != scanner.reply_to or obj.get("text") != scanner.text:
                     raise ValueError("inconsistent speech intent")
                 queue.put_nowait(None)
@@ -286,19 +315,23 @@ class SlowDirector:
                         self._dispatch_game(obj["game"], pending, trace_id)
                     )
                 outcome = await asyncio.shield(playback)
+                game_ack = await game_task if game_task else None
                 if cancel.is_set():
                     return DirectorResult("interrupted")
-                game_ack = await game_task if game_task else None
                 if outcome.status == "completed":
+                    remember(obj, reply)
                     return DirectorResult(
                         "speak", scanner.text[:sent], scanner.reply_to, game_ack=game_ack
                     )
                 action = "interrupted" if outcome.status == "interrupted" else "error"
                 return DirectorResult(action, reason=outcome.reason, game_ack=game_ack)
-            if scanner.action == "silence" and fields <= {"action", "reason", "game"}:
+            if scanner.action == "silence" and fields <= {"action", "reason", "game", "memory"}:
                 reason = obj.get("reason", "")
                 if isinstance(reason, str):
                     ack = await self._dispatch_game(obj.get("game"), pending, trace_id)
+                    if cancel.is_set():
+                        return DirectorResult("interrupted")
+                    remember(obj)
                     return DirectorResult("silence", reason=reason, game_ack=ack)
             if scanner.action == "vote":
                 vote, opening = self.audience.start_vote_fields(obj)
