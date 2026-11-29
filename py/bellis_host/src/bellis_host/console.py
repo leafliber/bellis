@@ -12,6 +12,7 @@ from bellis_common.agent_events import GoalSet
 from bellis_common.channel import ChannelError
 
 from .audience import AudienceHub, VoteSnapshot
+from .bilibili import BilibiliDanmakuClient
 from .console_http import (
     ASSETS,
     ConsoleSessionAuth,
@@ -56,11 +57,13 @@ class ConsoleServer:
         llm_manager: HostLlmManager | None = None,
         tts_manager: HostTtsManager | None = None,
         memory: PublicMemoryService | None = None,
+        bilibili: BilibiliDanmakuClient | None = None,
         config: ConsoleConfig = _DEFAULT_CONFIG,
     ):
         self.game_permit = game_permit
         self.game = game
         self.memory = memory
+        self.bilibili = bilibili
         self.safety, self.director = safety, director
         self.speech = speech or (director and director.speech)
         self.stage = stage or (self.speech and self.speech.stage)
@@ -73,6 +76,7 @@ class ConsoleServer:
             game=game,
             llm_manager=llm_manager,
             tts_manager=tts_manager,
+            bilibili=bilibili,
         )
         self._unmute_stage = on_unmute_stage
         self.audience = audience or (director and director.audience)
@@ -183,6 +187,7 @@ class ConsoleServer:
                 "game_objective": self.game.objective_snapshot() if self.game else None,
                 "game_queued_goal": self.game.queued_goal_snapshot() if self.game else None,
                 "stage_connected": bool(self.stage and self.stage.connected),
+                "bilibili": asdict(self.bilibili.snapshot()) if self.bilibili else None,
                 "obs_connected": self.preflight.obs.connected if self.preflight.obs else None,
                 "pending_danmaku": self.audience.pending_count() if self.audience else 0,
                 "active_vote": vote and asdict(vote),
@@ -218,6 +223,8 @@ class ConsoleServer:
             if not report.live_ok:
                 raise HttpError(409, "preflight_failed", {"preflight": report.to_dict()})
             self.safety.start_live(actor="operator")
+            if self.director:
+                self.director.notify_live()
         elif path == "/api/control/pause":
             reason = require_text(data, "reason", "operator_pause")
             self.safety.pause_live(reason=reason)

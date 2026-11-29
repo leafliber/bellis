@@ -203,6 +203,7 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         await asyncio.wait_for(llm.called.wait(), timeout=1.0)
 
         # Emergency stop permanently clears paused_for_takeover (never auto-resumes)
+        llm.called.clear()
         app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
             ev.ControlReleased(
                 "g3", ReleaseReason.EMERGENCY_STOP, ReleaseVerification.VERIFIED, 1
@@ -213,7 +214,8 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         # Console clear removes objective; let pending ControlReleased director turn drain first
         code, cleared = await browser.api("/api/game/objective", {"clear": True})
         assert code == 200 and cleared["objective"] is None
-        await asyncio.sleep(0.06)
+        await asyncio.wait_for(llm.called.wait(), timeout=1.0)
+        await asyncio.sleep(0)
 
         # StepProgress updates phase/recent_steps without waking LLM or clobbering last_event
         llm.called.clear()

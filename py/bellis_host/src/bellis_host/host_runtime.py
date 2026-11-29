@@ -12,12 +12,15 @@ from functools import partial
 from pathlib import Path
 from typing import Self
 
+import httpx2
 from bellis_common.agent_events import FastEvent
 from bellis_common.llm import LlmConfigStore, seed_llm_config
 from bellis_common.telemetry import JsonlTelemetry
 
 from . import watchdog
 from .audience import AudienceHub
+from .bilibili import BilibiliConfig, BilibiliDanmakuClient
+from .bilibili_proto import BilibiliDanmaku
 from .console import ConsoleConfig, ConsoleServer
 from .director import DirectorConfig, LlmStreamer, SlowDirector
 from .game_control import GameController
@@ -56,6 +59,7 @@ class HostConfig:
     llm_config_path: Path | None = None
     tts_config_path: Path | None = None
     memory: MemoryConfig = MemoryConfig()
+    bilibili: BilibiliConfig = BilibiliConfig()
 
     def registry_path(self, explicit: Path | None, filename: str) -> Path | None:
         return explicit or (
@@ -83,7 +87,7 @@ class HostConfig:
         for key in ("db_path", "telemetry_path", "llm_config_path", "tts_config_path"):
             if key in values:
                 values[key] = path.parent / values[key]
-        for key in ("obs", "stage", "console", "tts", "director", "memory"):
+        for key in ("obs", "stage", "console", "tts", "director", "memory", "bilibili"):
             if key in values:
                 options = values[key]
                 if "static_dir" in options:
@@ -92,7 +96,7 @@ class HostConfig:
                     options["cred_targets"] = tuple(options["cred_targets"])
                 values[key] = replace(getattr(defaults, key), **options)
         cfg = cls(**values)
-        switches = cfg.enable_obs, cfg.enable_watchdog, cfg.obs.stop_stream
+        switches = cfg.enable_obs, cfg.enable_watchdog, cfg.obs.stop_stream, cfg.bilibili.enabled
         if any(type(value) is not bool for value in switches):
             raise ValueError("Host and OBS switches require TOML booleans")
         return cfg
@@ -127,9 +131,11 @@ class HostApp:
         *,
         tts: TtsSynthesizer | None = None,
         llm: LlmStreamer | None = None,
+        bilibili_transport: httpx2.AsyncBaseTransport | None = None,
     ):
         self.config, self._stack = config, AsyncExitStack()
         self._tts, self._llm = tts, llm
+        self._bilibili_transport = bilibili_transport
         self._lock = asyncio.Lock()
         self._info: StartInfo | None = None
         self._closed = False
@@ -218,17 +224,26 @@ class HostApp:
             memory=self.memory, telemetry=telemetry,
         )  # fmt: skip
         stack.push_async_callback(self.director.close)
+        self.bilibili = None
+        if cfg.bilibili.enabled:
+            self.bilibili = BilibiliDanmakuClient(
+                cfg.bilibili,
+                self._on_bilibili_danmaku,
+                transport=self._bilibili_transport,
+                telemetry=telemetry,
+            )
+            stack.push_async_callback(self.bilibili.close)
         self.preflight = HostPreflight(
             safety=self.safety, obs=self.obs, stage=self.stage, watchdog=self.watchdog,
             llm_manager=self.llm_manager, check_llm=self._llm is None,
             tts_manager=self.tts_manager, check_tts=self._tts is None,
-            game_permit=self.game_permit, game=self.game,
+            game_permit=self.game_permit, game=self.game, bilibili=self.bilibili,
         )  # fmt: skip
         self.console = ConsoleServer(
             self.safety, director=self.director, game_permit=self.game_permit, game=self.game,
             config=cfg.console, llm_manager=self.llm_manager, tts_manager=self.tts_manager,
             on_emergency_obs=self._console_emergency if self.obs else None,
-            preflight=self.preflight, memory=self.memory,
+            preflight=self.preflight, memory=self.memory, bilibili=self.bilibili,
             on_unmute_stage=partial(self.obs.set_stage_muted, False) if self.obs else None,
         )  # fmt: skip
         stack.push_async_callback(self._drain_obs)
@@ -262,6 +277,9 @@ class HostApp:
 
     def _on_game_event(self, event: FastEvent) -> None:
         self.director.submit_game_event(event)
+
+    def _on_bilibili_danmaku(self, dm: BilibiliDanmaku) -> None:
+        self.director.submit_danmaku(dm.viewer_id, dm.viewer_name, dm.text)
 
     def _on_permit_auto_resumed(self) -> None:
         if (queued := self.game.take_queued_goal()) is not None:
@@ -326,6 +344,8 @@ class HostApp:
                     if os.getenv("BELLIS_LAUNCHER_STDIN") == "1":
                         await self.watchdog.wait_connected(10)
                 await self.director.start()
+                if self.bilibili is not None:
+                    await self.bilibili.start()
                 await self.console.start()
                 self._info = StartInfo(
                     self.console.issue_login_url(), url, self.console.port, self.stage.port

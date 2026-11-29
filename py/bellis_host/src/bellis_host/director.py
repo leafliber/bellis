@@ -82,6 +82,8 @@ class SlowDirector:
         self._objective_resumed = False
         self._turn: asyncio.Task[DirectorResult] | None = None
         self._timer: asyncio.Task[None] | None = None
+        self._idle_timer: asyncio.Task[None] | None = None
+        self._idle_streak = 0
         self._votes: set[asyncio.Task[None]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread = get_ident()
@@ -91,10 +93,12 @@ class SlowDirector:
 
     async def start(self) -> None:
         self._loop, self._thread = asyncio.get_running_loop(), get_ident()
+        self.notify_live()
 
     def submit_danmaku(self, viewer_id: str, viewer_name: str, text: str) -> bool:
         if self._closed or not self.audience.ingest(viewer_id, viewer_name, text):
             return False
+        self._idle_streak = 0
         self._wake_if_live()
         return True
 
@@ -104,15 +108,14 @@ class SlowDirector:
         if self.game is not None:
             self.game.on_game_event(event)
         if isinstance(event, GameVoiceChanged):
-            if event.state != "busy" and (
-                self.audience.pending_count() or self._game_events or self._vote_ended
-            ):
+            if event.state != "busy":
                 self._wake_if_live()
             return True
         if isinstance(event, SceneObserved | StepProgress):
             return True
         with self._events_lock:
             self._game_events.append(event)
+        self._idle_streak = 0
         self._wake_if_live()
         return True
 
@@ -125,11 +128,15 @@ class SlowDirector:
             )
 
     def notify_vote_ended(self) -> None:
+        self._idle_streak = 0
         if not self._closed and self.game and self.game.link.pending_decision is not None:
             self._vote_ended = True
             self._wake_if_live()
+        else:
+            self.notify_live()
 
     def notify_objective_resumed(self) -> None:
+        self._idle_streak = 0
         if (
             not self._closed
             and self.game
@@ -138,15 +145,59 @@ class SlowDirector:
         ):
             self._objective_resumed = True
             self._wake_if_live()
+        else:
+            self.notify_live()
+
+    def _has_work(self) -> bool:
+        return bool(
+            self.audience.pending_count()
+            or self._game_events
+            or self._vote_ended
+            or self._objective_resumed
+        )
+
+    def _can_idle(self) -> bool:
+        return (
+            self.config.idle_interval_s > 0
+            and self._idle_streak < self.config.max_consecutive_idle
+            and not self._closed
+            and self.safety.snapshot().mode == HostMode.LIVE
+            and not (self._turn or self._timer or self._idle_timer or self._has_work())
+        )
+
+    def notify_live(self) -> None:
+        if self._loop and self._thread != get_ident():
+            self._loop.call_soon_threadsafe(self.notify_live)
+        elif self._can_idle():
+            self._idle_timer = asyncio.create_task(self._idle_after_interval())
 
     def _wake_if_live(self) -> None:
-        if self.safety.snapshot().mode == HostMode.LIVE:
-            if self._loop and self._thread != get_ident():
-                self._loop.call_soon_threadsafe(self._schedule)
-            else:
-                self._schedule()
+        if self._closed or self.safety.snapshot().mode != HostMode.LIVE:
+            return
+        if self._loop and self._thread != get_ident():
+            self._loop.call_soon_threadsafe(self._wake_if_live)
+        elif self._has_work():
+            self._schedule()
+        else:
+            self.notify_live()
+
+    async def _idle_after_interval(self) -> None:
+        await asyncio.sleep(self.config.idle_interval_s)
+        self._idle_timer = None
+        if self._can_idle():
+            if self.game and self.game.voice_busy:
+                self.notify_live()
+                return
+            self._idle_streak += 1
+            await self.run_once(trigger="idle")
+
+    def _cancel_idle(self) -> None:
+        if self._idle_timer:
+            self._idle_timer.cancel()
+            self._idle_timer = None
 
     def _schedule(self) -> None:
+        self._cancel_idle()
         if not self._closed and not self._timer and not self._turn:
             self._timer = asyncio.create_task(self._batch())
 
@@ -166,12 +217,12 @@ class SlowDirector:
         await self.run_once()
 
     async def run_once(self, trigger: str = "danmaku") -> DirectorResult:
+        self._cancel_idle()
         if self._timer:
             self._timer.cancel()
             self._timer = None
         if self._closed or self._turn or self.safety.snapshot().mode != HostMode.LIVE:
             return DirectorResult("skipped")
-        await self.start()
         self._cancel = asyncio.Event()
         if self._vote_ended:
             self._vote_ended = False
@@ -180,8 +231,12 @@ class SlowDirector:
         elif self._objective_resumed:
             self._objective_resumed = False
             trigger = "objective_resumed"
+        if trigger != "idle":
+            self._idle_streak = 0
         self._turn = asyncio.create_task(self._respond(trigger, self._cancel))
         try:
+            if self._loop is None:
+                await self.start()
             return await self._turn
         except asyncio.CancelledError:
             return DirectorResult("interrupted")
@@ -189,13 +244,7 @@ class SlowDirector:
             return DirectorResult("error", reason=type(exc).__name__)
         finally:
             self._turn = None
-            if (
-                self.audience.pending_count()
-                or self._game_events
-                or self._vote_ended
-                or self._objective_resumed
-            ):
-                self._wake_if_live()
+            self._wake_if_live()
 
     async def _respond(self, trigger: str, cancel: asyncio.Event) -> DirectorResult:
         start, trace_id = time.perf_counter(), new_trace_id()
@@ -389,6 +438,7 @@ class SlowDirector:
         turn, event = self._turn, self._cancel
 
         def stop() -> None:
+            self._cancel_idle()
             if turn and not event.is_set():
                 event.set()
                 turn.cancel()
@@ -406,7 +456,7 @@ class SlowDirector:
             return
         self._closed = True
         self._off()
-        pending = [t for t in (self._turn, self._timer) if t]
+        pending = [t for t in (self._turn, self._timer, self._idle_timer) if t]
         self.interrupt("closed")
         for task in self._votes:
             task.cancel()

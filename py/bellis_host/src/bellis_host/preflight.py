@@ -5,6 +5,7 @@ from typing import Literal
 
 from bellis_common.llm import LlmSlot
 
+from .bilibili import BilibiliDanmakuClient
 from .game_control import GameController
 from .game_permit import HostGamePermit
 from .llm_manager import HostLlmManager
@@ -65,6 +66,7 @@ class HostPreflight:
         check_tts: bool = True,
         game_permit: HostGamePermit | None = None,
         game: GameController | None = None,
+        bilibili: BilibiliDanmakuClient | None = None,
     ):
         self.safety = safety
         self.obs = obs
@@ -75,6 +77,7 @@ class HostPreflight:
         self.tts_manager, self.check_tts = tts_manager, check_tts
         self.game_permit = game_permit
         self.game = game
+        self.bilibili = bilibili
 
     def _unknown_intents(self) -> PreflightItem:
         try:
@@ -180,6 +183,27 @@ class HostPreflight:
                 )
             )
         warnings: list[PreflightItem] = []
+        if self.bilibili is not None and self.bilibili.snapshot().enabled:
+            has_creds = self.bilibili.has_credentials()
+            items.append(
+                _item(
+                    "bilibili_credential",
+                    "live",
+                    has_creds,
+                    "bilibili_credential_missing",
+                    "缺少可用的 B 站开放平台凭据",
+                )
+            )
+            if has_creds and not self.bilibili.connected:
+                warnings.append(
+                    PreflightItem(
+                        "bilibili_connection",
+                        "live",
+                        True,
+                        "bilibili_disconnected",
+                        "B 站弹幕尚未连接，将在后台自动重连",
+                    )
+                )
         if self.check_llm and self.llm_manager:
             items.append(self._llm_item("slow_director", warnings))
         if self.check_tts and self.tts_manager:
