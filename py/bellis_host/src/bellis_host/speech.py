@@ -224,26 +224,31 @@ class SpeechArbiter:
 
     async def _sentence(self, a: _Utterance, subtitle: str, token: int) -> None:
         spoken, align = speakable(subtitle)
-        sid, rate = uuid4().hex, self.tts.sample_rate
-        a.sid, a.subtitle, a.played, a.total = sid, subtitle, 0, None
+        sid, rate = uuid4().hex, 0
+        a.subtitle, a.played, a.total = subtitle, 0, None
         a.terminal.clear()
         words: tuple[WordStamp, ...] = ()
 
         def timing(total: int | None) -> list[int]:
             return subtitle_starts(spoken, align, len(subtitle), rate, words, total)
 
-        a.starts = timing(None)
-        await self.stage.begin_sentence(sid, token, subtitle, rate)
-        await self.stage.send_timing(sid, token, a.starts)
         samples = 0
         stream = self.tts.synthesize(spoken, cancel=a.cancel)
         try:
             async for chunk in stream:
                 if a.cancel.is_set():
                     raise asyncio.CancelledError
-                if chunk.sample_rate != rate or len(chunk.pcm) % 2:
+                if (
+                    chunk.sample_rate <= 0
+                    or (rate and chunk.sample_rate != rate)
+                    or len(chunk.pcm) % 2
+                ):
                     raise ValueError("invalid TTS audio format")
-                if chunk.words:
+                first = rate == 0
+                if first:
+                    rate, a.sid = chunk.sample_rate, sid
+                    await self.stage.begin_sentence(sid, token, subtitle, rate)
+                if first or chunk.words:
                     words = chunk.words
                     a.starts = timing(None)
                     await self.stage.send_timing(sid, token, a.starts)

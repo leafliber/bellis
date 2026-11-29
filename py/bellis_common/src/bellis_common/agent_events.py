@@ -12,6 +12,9 @@ DEFAULT_GAME_LINK_TARGET: Final = "game-link.bellis"
 
 
 class AgentLinkMethods:
+    LLM_ROUTE_SET: Final = "host.llm_route"
+    LLM_HEALTH_RESET: Final = "host.llm_reset"
+    LLM_STATUS: Final = "game.llm_status"
     AGENT_HELLO: Final = "agent.hello"
     HOST_COMMAND: Final = "host.command"
     GAME_EVENT: Final = "game.event"

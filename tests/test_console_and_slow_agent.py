@@ -1,12 +1,12 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import bellis_host as host
 import pytest
-from bellis_common import cred
+from bellis_common.llm import RoutedLlmClient, seed_llm_config
 from test_stage_and_speech import Voice, page
 from websockets.asyncio.client import ClientConnection
 
@@ -106,17 +106,6 @@ def test_scanner_and_boundary() -> None:
         and ">" not in body
         and json.loads(body)["active_vote"]["question"] == attack
     )
-
-
-def test_resolve_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = host.DirectorConfig()
-    monkeypatch.setattr(cred, "read_secret_text", {"ark.bellis-game-runtime": "cred"}.get)
-    monkeypatch.setenv(cfg.api_key_env, "env")
-    assert host.resolve_llm_api_key(cfg, "explicit") == "explicit"
-    assert host.resolve_llm_api_key(cfg) == "env"
-    monkeypatch.delenv(cfg.api_key_env)
-    assert host.resolve_llm_api_key(cfg) == "cred"
-    assert host.resolve_llm_api_key(replace(cfg, cred_targets=())) == ""
 
 
 class Model:
@@ -445,6 +434,8 @@ async def test_console_unknown_intent_resolution_gate(rig: Rig) -> None:
     try:
         code, html = await browser.api("/")
         assert code == 200 and "unknown-intents-box" in html and "style=" not in html
+        css_code, css = await browser.api("/console.css")
+        assert css_code == 200 and "[hidden]" in css and "display: none !important" in css
         login = {"token": server.issue_login_url().split("#token=")[1]}
         assert (await browser.api("/api/login", login))[0] == 200
         code, status = await browser.api("/api/status")
@@ -505,7 +496,8 @@ async def test_sdk_stream_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
         url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         cfg = host.DirectorConfig(base_url=url, api_key_env="TEST_STREAM_KEY", cred_targets=())
         monkeypatch.delenv(cfg.api_key_env, raising=False)
-        client = host.OpenAiLlmClient(cfg)
+        route = seed_llm_config(director=asdict(cfg)).resolve_slot("slow_director")
+        client = host.RoutedDirectorLlm(RoutedLlmClient(route))
         monkeypatch.setenv(cfg.api_key_env, "offline")
         cancel = asyncio.Event()
         try:
@@ -523,4 +515,4 @@ async def test_sdk_stream_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
             assert requests[0]["stream"] and requests[0]["reasoning_effort"] == "low"
             assert requests[0]["response_format"] == {"type": "json_object"}
         finally:
-            await client.close()
+            await client.client.close()

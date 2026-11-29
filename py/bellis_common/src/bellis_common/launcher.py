@@ -48,7 +48,7 @@ def _base_python() -> str:
     return str(getattr(sys, "_base_executable", sys.executable))
 
 
-def _python_cmd(module: str, args: Sequence[str]) -> tuple[list[str], str, dict[str, str]]:
+def python_command(module: str, args: Sequence[str]) -> tuple[list[str], str, dict[str, str]]:
     env = os.environ.copy()
     env["__PYVENV_LAUNCHER__"] = sys.executable
     return [sys.executable, "-m", module, *args], _base_python(), env
@@ -62,7 +62,7 @@ def _spawn_python(
     stdin: int | IO[Any] | None = None,
     popen: PopenFactory = subprocess.Popen,
 ) -> subprocess.Popen[bytes]:
-    argv, executable, env = _python_cmd(module, args)
+    argv, executable, env = python_command(module, args)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     return popen(
         argv,
@@ -72,6 +72,14 @@ def _spawn_python(
         env=env,
         creationflags=flags,
     )
+
+
+def wait_or_kill(proc: subprocess.Popen[bytes], timeout: float) -> int:
+    try:
+        return proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait()
 
 
 def _stop_process(proc: subprocess.Popen[bytes], *, timeout: float) -> int:
@@ -151,6 +159,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_game_core_args(all_p)
     all_p.add_argument("--ready-timeout", type=float, default=30.0)
 
+    for runtime in (live_p, all_p):
+        runtime.add_argument("--tts-config", type=Path)
+    for runtime in (live_p, game_p, all_p):
+        runtime.add_argument("--llm-config", type=Path)
+
     task_p = sub.add_parser("task", help="Prepare, verify, or print delete command for core task.")
     task_p.add_argument("action", choices=("prepare", "check", "delete"))
     task_p.add_argument("--task-name", default=task_xml.DEFAULT_TASK_NAME)
@@ -178,6 +191,8 @@ def _host_live_args(args: argparse.Namespace) -> list[str]:
     out = ["live", "--permit-cred", args.permit_cred, "--link-cred", args.link_cred]
     for flag, value in (
         ("--config", args.config),
+        ("--tts-config", args.tts_config),
+        ("--llm-config", args.llm_config),
         ("--telemetry", _telemetry_path(args, "host")),
         ("--db", args.db),
         ("--console-port", args.console_port),
@@ -205,6 +220,7 @@ def _game_common_args(args: argparse.Namespace) -> list[str]:
     elif args.core_exe is not None:
         out.extend(["--core-exe", str(args.core_exe)])
     for flag, value in (
+        ("--llm-config", args.llm_config),
         ("--telemetry", _telemetry_path(args, "game")),
         ("--base-url", args.base_url),
         ("--model", args.model),

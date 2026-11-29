@@ -18,6 +18,9 @@ ASSETS = {
     "/": ("index.html", "text/html"),
     "/index.html": ("index.html", "text/html"),
     "/console.js": ("console.js", "text/javascript"),
+    "/game.js": ("game.js", "text/javascript"),
+    "/llm.js": ("llm.js", "text/javascript"),
+    "/tts.js": ("tts.js", "text/javascript"),
     "/console.css": ("console.css", "text/css"),
 }
 COOKIE_NAME = "bellis_console"
@@ -85,6 +88,11 @@ async def read_http_request(
     if len(length) > 6 or int(length) > 65536:
         raise HttpError(413)
     if method == "GET":
+        if (
+            path.startswith(("/api/llm/", "/api/tts/"))
+            and headers.get("origin", f"http://{host}") != f"http://{host}"
+        ):
+            raise HttpError(403)
         if int(length):
             raise HttpError(400)
         return method, path, headers, {}

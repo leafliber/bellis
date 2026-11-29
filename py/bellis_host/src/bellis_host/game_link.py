@@ -7,11 +7,13 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
+from typing import cast
 
 from bellis_common import agent_events as ev
 from bellis_common import channel as ch
 from bellis_common import cred
 from bellis_common.agent_events import AgentLinkMethods as Methods
+from bellis_common.llm import ResolvedRoute
 from bellis_common.permit_messages import Empty
 from bellis_common.wire_codec import ProtocolError
 
@@ -57,6 +59,8 @@ class HostGameLink:
         config: GameLinkConfig = GameLinkConfig(),
         *,
         on_event: Callable[[ev.FastEvent], None] | None = None,
+        on_llm_status: Callable[[dict[str, object] | None], None] | None = None,
+        fast_route_provider: Callable[[], ResolvedRoute] | None = None,
         on_connection: Callable[[bool], None] | None = None,
     ) -> None:
         self._config = config
@@ -84,6 +88,12 @@ class HostGameLink:
         self._recent_steps: deque[dict[str, object]] = deque(maxlen=8)
         self.last_event: ev.FastEvent | None = None
         self._paused = self._closed = False
+        self._on_llm_status = on_llm_status
+        self._fast_route_provider = fast_route_provider
+        self.llm_status: dict[str, object] | None = None
+        self.synced_route: ResolvedRoute | None = None
+        self._llm_lock = asyncio.Lock()
+        self._hello_tasks: set[asyncio.Task[None]] = set()
         self._commands = asyncio.Lock()
         self._lifecycle = asyncio.Lock()
 
@@ -125,6 +135,7 @@ class HostGameLink:
             return
         peer = self._peer = ch.RpcPeer(conn, timeout=self._config.rpc_timeout_s)
         peer.handle(Methods.AGENT_HELLO, self._receive_hello)
+        peer.on_notification(Methods.LLM_STATUS, self._receive_llm_status)
         peer.on_notification(Methods.GAME_EVENT, self._receive_event)
         peer.closed.add_done_callback(lambda _: self._disconnect(peer))
 
@@ -137,7 +148,105 @@ class HostGameLink:
             raise ch.RpcError(ch.RpcErrorCode.INVALID_PARAMS, str(exc)) from exc
         if self._on_connection:
             self._on_connection(True)
+        if self._fast_route_provider:
+            task = asyncio.create_task(
+                self._push_initial_route(self._peer, self._fast_route_provider)
+            )
+            self._hello_tasks.add(task)
+            task.add_done_callback(self._hello_tasks.discard)
         return Empty().to_dict()
+
+    async def _push_initial_route(
+        self, peer: ch.RpcPeer | None, provider: Callable[[], ResolvedRoute]
+    ) -> None:
+        if self.connected and peer is self._peer:
+            await self.push_llm_route(provider())
+
+    def _receive_llm_status(self, status: dict[str, object]) -> None:
+        if not self.connected or status.get("slot") != "fast_vlm":
+            return
+        # Only expose health fields on the console, even if the peer sends extra metadata.
+        rows = status.get("candidates")
+        if not isinstance(rows, list) or type(status.get("degraded")) is not bool:
+            return
+        fields = (
+            "model_ref",
+            "model",
+            "provider_id",
+            "provider_name",
+            "display_name",
+            "protocol",
+            "is_primary",
+            "in_cooldown",
+            "cooldown_remaining_s",
+            "consecutive_failures",
+            "cooldown_until",
+            "last_error_code",
+            "last_status_code",
+            "last_success_at",
+        )
+        candidates: list[dict[str, object]] = []
+        for raw in cast(list[object], rows):
+            if not isinstance(raw, dict):
+                return
+            row = cast(dict[str, object], raw)
+            if any(isinstance(row.get(k), (dict, list)) for k in fields):
+                return
+            remaining = row.get("cooldown_remaining_s")
+            if (
+                not isinstance(row.get("model_ref"), str)
+                or type(row.get("is_primary")) is not bool
+                or not isinstance(remaining, (float, int))
+                or not 0 <= remaining <= 600
+            ):
+                return
+            candidates.append({k: row.get(k) for k in fields})
+        safe = {
+            k: status.get(k)
+            for k in (
+                "slot",
+                "primary_ref",
+                "primary_issue",
+                "active_ref",
+                "cooldown_s",
+                "failure_threshold",
+                "degraded",
+            )
+        }
+        if any(isinstance(v, (dict, list)) for v in safe.values()):
+            return
+        safe["candidates"] = candidates
+        self.llm_status = safe
+        if self._on_llm_status:
+            self._on_llm_status(safe)
+
+    async def _llm_request(self, method: str, params: dict[str, object]) -> ev.CommandAck:
+        peer = self._peer
+        if not peer or not self.connected:
+            return ev.CommandAck(False, "disconnected")
+        try:
+            return ev.CommandAck.from_dict(await peer.request(method, params))
+        except ch.ChannelError:
+            return ev.CommandAck(False, "unavailable")
+        except ch.RpcError as exc:
+            missing = exc.code == ch.RpcErrorCode.METHOD_NOT_FOUND
+            return ev.CommandAck(False, "unsupported" if missing else "rpc_error")
+        except ProtocolError:
+            return ev.CommandAck(False, "invalid_ack")
+
+    async def push_llm_route(self, route: ResolvedRoute) -> ev.CommandAck:
+        peer = self._peer
+        async with self._llm_lock:
+            if peer is not self._peer:
+                return ev.CommandAck(False, "disconnected")
+            ack = await self._llm_request(Methods.LLM_ROUTE_SET, route.to_dict())
+            if peer is self._peer:
+                self.synced_route = route if ack.accepted else None
+            return ack
+
+    async def reset_game_llm_health(self) -> ev.CommandAck:
+        async with self._llm_lock:
+            return await self._llm_request(Methods.LLM_HEALTH_RESET, {})
 
     def _receive_event(self, raw: object) -> None:
         if not self.connected:
@@ -207,6 +316,9 @@ class HostGameLink:
         self._current_step = self._max_steps = 0
         self._recent_steps.clear()
         self._paused = False
+        self.llm_status = self.synced_route = None
+        if self._on_llm_status:
+            self._on_llm_status(None)
         if had_hello and self._on_connection:
             self._on_connection(False)
 
@@ -281,4 +393,7 @@ class HostGameLink:
                 if self._peer:
                     await self._peer.close()
             finally:
+                for task in self._hello_tasks:
+                    task.cancel()
+                await asyncio.gather(*self._hello_tasks, return_exceptions=True)
                 await self._resources.aclose()

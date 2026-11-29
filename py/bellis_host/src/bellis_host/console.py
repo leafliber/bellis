@@ -22,14 +22,18 @@ from .console_http import (
     write_http_response,
 )
 from .console_http import ConsoleConfig as ConsoleConfig
+from .console_llm import handle_llm_api
+from .console_tts import handle_tts_api
 from .director import SlowDirector
 from .game_control import GameController, parse_game_directive
 from .game_permit import HostGamePermit
+from .llm_manager import HostLlmManager
 from .preflight import HostPreflight
 from .safety import HostMode, SafetyCore, SafetyError
 from .speech import SpeechArbiter, SpeechPriority, SpeechRequest
 from .stage import StageServer
 from .store import IntentSource, IntentState, StoreError
+from .tts_manager import HostTtsManager
 
 _DEFAULT_CONFIG = ConsoleConfig()
 
@@ -48,6 +52,8 @@ class ConsoleServer:
         on_emergency_obs: Callable[[], Awaitable[object]] | None = None,
         on_unmute_stage: Callable[[], Awaitable[object]] | None = None,
         preflight: HostPreflight | None = None,
+        llm_manager: HostLlmManager | None = None,
+        tts_manager: HostTtsManager | None = None,
         config: ConsoleConfig = _DEFAULT_CONFIG,
     ):
         self.game_permit = game_permit
@@ -55,8 +61,15 @@ class ConsoleServer:
         self.safety, self.director = safety, director
         self.speech = speech or (director and director.speech)
         self.stage = stage or (self.speech and self.speech.stage)
+        self.llm_manager = llm_manager
+        self.tts_manager = tts_manager
         self.preflight = preflight or HostPreflight(
-            safety, stage=self.stage, game_permit=game_permit, game=game
+            safety,
+            stage=self.stage,
+            game_permit=game_permit,
+            game=game,
+            llm_manager=llm_manager,
+            tts_manager=tts_manager,
         )
         self._unmute_stage = on_unmute_stage
         self.audience = audience or (director and director.audience)
@@ -147,12 +160,18 @@ class ConsoleServer:
         }
 
     async def _api(self, method: str, path: str, data: Data) -> Data:
+        if path.startswith("/api/tts/"):
+            return await handle_tts_api(self.tts_manager, method, path, data)
+        if path.startswith("/api/llm/"):
+            return await handle_llm_api(self.llm_manager, method, path, data)
         if method == "GET" and path == "/api/preflight":
             return (await self.preflight.check()).to_dict()
         if method == "GET" and path == "/api/status":
             vote = self.audience and self.audience.active_vote()
             return {
                 **asdict(self.safety.snapshot()),
+                "llm_status": self.llm_manager.status_summary() if self.llm_manager else None,
+                "tts_status": self.tts_manager.status_summary() if self.tts_manager else None,
                 "unknown_intents": self._unknown_intents_payload(),
                 "game_permit": asdict(self.game_permit.snapshot()) if self.game_permit else None,
                 "game_link": asdict(self.game.link.snapshot()) if self.game else None,

@@ -1,19 +1,29 @@
-"""A single-request, JSON-only vision client with redacted errors and telemetry."""
+"""A routed, JSON-only vision client with redacted errors and telemetry."""
 
 import json
 import math
-import os
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from time import perf_counter
 from typing import Self, cast
 
 import httpx2
-import openai
 from bellis_common import cred
+from bellis_common.llm import (
+    LlmCallError,
+    LlmCompletionResult,
+    LlmConfigError,
+    LlmMessage,
+    ProtocolKind,
+    ResolvedRoute,
+    RoutedLlmClient,
+    RouteHealthTracker,
+    find_candidate_api_key,
+    seed_llm_config,
+)
+from bellis_common.llm import LlmUsage as VlmUsage
 from bellis_common.telemetry import JsonlTelemetry
-from openai.types.chat import ChatCompletion, ChatCompletionContentPartParam
 
 from .frame import EncodedFrame
 from .profile import ProfileError, VlmProfileConfig, checked_base_url, timeout_seconds
@@ -44,6 +54,7 @@ class VlmConfig:
     response_format_json: bool = True
     cred_targets: tuple[str, ...] = ("ark.bellis", "ark.bellis-game-runtime")
     api_key_env: str = "BELLIS_VLM_API_KEY"
+    protocol: ProtocolKind = "openai_chat"
 
     def __post_init__(self) -> None:
         try:
@@ -55,6 +66,12 @@ class VlmConfig:
             raise VlmError("invalid_config", "Invalid VLM model")
         if type(self.max_tokens) is not int or self.max_tokens < 1:
             raise VlmError("invalid_config", "Invalid VLM token limit")
+
+    def to_route(self) -> ResolvedRoute:
+        try:
+            return seed_llm_config(vlm=asdict(self)).resolve_slot("fast_vlm")
+        except LlmConfigError:
+            raise VlmError("invalid_config", "Invalid VLM configuration") from None
 
     @classmethod
     def from_profile(cls, profile_vlm: VlmProfileConfig) -> Self:
@@ -71,26 +88,15 @@ def resolve_vlm_api_key(
     env: Mapping[str, str] | None = None,
     cred_reader: Callable[[str], str | None] | None = None,
 ) -> str:
-    if key := (explicit_key or "").strip():
-        return key
-    source = os.environ if env is None else env
-    if key := source.get(config.api_key_env, "").strip():
-        return key
-    reader = cred.read_secret_text if cred_reader is None else cred_reader
-    for target in config.cred_targets:
-        try:
-            if key := (reader(target) or "").strip():
-                return key
-        except cred.CredError:
-            continue
-    raise VlmError("missing_credentials", "No VLM credential found")
-
-
-@dataclass(frozen=True, slots=True)
-class VlmUsage:
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
+    key = find_candidate_api_key(
+        config.to_route().candidates[0],
+        explicit_key=explicit_key,
+        env=env,
+        cred_reader=cred_reader or cred.read_secret_text,
+    )
+    if key is None:
+        raise VlmError("missing_credentials", "No VLM credential found")
+    return key
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,61 +152,66 @@ def parse_strict_json_object(
     return data
 
 
+def _vlm_error(exc: LlmCallError) -> VlmError:
+    messages = {
+        "closed": "VLM client is closed",
+        "timeout": "VLM request timed out",
+        "missing_credentials": "No VLM credential found",
+        "network_error": "VLM connection failed",
+        "http_error": f"VLM HTTP request failed (status={exc.status_code})",
+        "truncated": "Incomplete VLM response",
+        "invalid_json": "Invalid VLM response envelope",
+        "schema_error": "Malformed VLM completion",
+        "invalid_config": "Invalid VLM configuration",
+    }
+    message = (
+        "Invalid VLM token counts" if exc.schema_issue == "token_counts" else messages[exc.code]
+    )
+    return VlmError(exc.code, message, status_code=exc.status_code, schema_issue=exc.schema_issue)
+
+
 class VlmClient:
     def __init__(
         self,
-        config: VlmConfig,
+        config: VlmConfig | ResolvedRoute,
         *,
         api_key: str | None = None,
         transport: httpx2.AsyncBaseTransport | None = None,
         telemetry: JsonlTelemetry | None = None,
+        env: Mapping[str, str] | None = None,
+        cred_reader: Callable[[str], str | None] | None = None,
+        health: RouteHealthTracker | None = None,
+        on_status_change: Callable[[dict[str, object]], None] | None = None,
     ) -> None:
-        key = resolve_vlm_api_key(config, explicit_key=api_key)
-        self._config = config
-        self._telemetry = telemetry
-        timeout = config.timeout_s
-        http = httpx2.AsyncClient(follow_redirects=False, timeout=timeout, transport=transport)
-        self._client = openai.AsyncOpenAI(
-            api_key=key, base_url=config.base_url, http_client=http, timeout=timeout, max_retries=0
+        legacy = isinstance(config, VlmConfig)
+        if isinstance(config, VlmConfig):
+            resolve_vlm_api_key(config, explicit_key=api_key, env=env, cred_reader=cred_reader)
+            route = config.to_route()
+        else:
+            route = config
+        self._legacy_telemetry = telemetry if legacy else None
+        self._client = RoutedLlmClient(
+            route,
+            explicit_key=api_key,
+            env=env,
+            health=health,
+            cred_reader=cred_reader or cred.read_secret_text,
+            transport=transport,
+            telemetry=None if legacy else telemetry,
+            on_status_change=on_status_change,
         )
 
-    async def _request(
-        self, system_prompt: str, user_text: str, image: EncodedFrame
-    ) -> ChatCompletion:
-        cfg = self._config
-        content: list[ChatCompletionContentPartParam] = [
-            {"type": "text", "text": user_text},
-            {"type": "image_url", "image_url": {"url": image.data_url}},
-        ]
-        extra = {"reasoning_effort": cfg.reasoning_effort} if cfg.reasoning_effort else None
-        try:
-            return await self._client.chat.completions.create(
-                model=cfg.model,
-                max_tokens=cfg.max_tokens,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": content},
-                ],
-                response_format={"type": "json_object"}
-                if cfg.response_format_json
-                else openai.omit,
-                extra_body=extra,
-            )
-        except (openai.APITimeoutError, httpx2.TimeoutException):
-            raise VlmError("timeout", "VLM request timed out") from None
-        except (openai.APIStatusError, httpx2.HTTPStatusError) as exc:
-            status = (
-                exc.status_code
-                if isinstance(exc, openai.APIStatusError)
-                else exc.response.status_code
-            )
-            raise VlmError(
-                "http_error", f"VLM HTTP request failed (status={status})", status_code=status
-            ) from None
-        except (openai.APIConnectionError, httpx2.RequestError):
-            raise VlmError("network_error", "VLM connection failed") from None
-        except (ValueError, openai.APIResponseValidationError):
-            raise VlmError("invalid_json", "Invalid VLM response envelope") from None
+    def update_route(self, route: ResolvedRoute) -> None:
+        self._client.update_route(route)
+
+    def reset_health(self) -> None:
+        self._client.reset_health()
+
+    def status_snapshot(self) -> dict[str, object]:
+        return self._client.status_snapshot()
+
+    def set_status_callback(self, cb: Callable[[dict[str, object]], None] | None) -> None:
+        self._client.set_status_callback(cb)
 
     async def complete_json(
         self,
@@ -213,52 +224,66 @@ class VlmClient:
         trace_id: str | None = None,
     ) -> VlmJsonResult:
         start = perf_counter()
-        attrs: dict[str, object] = {"model": self._config.model}
-        result = None
+        route = self._client.route
+        attrs: dict[str, object] = (
+            {"model": route.candidates[0].model.model} if route.candidates else {}
+        )
+        data: dict[str, object] = {}
+
+        def validate(result: LlmCompletionResult) -> None:
+            nonlocal data
+            attrs["finish_reason"] = result.finish_reason
+            if result.finish_reason not in (None, "stop"):
+                raise LlmCallError("truncated")
+            if usage := result.usage:
+                attrs.update(
+                    prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens
+                )
+            try:
+                data = parse_strict_json_object(
+                    result.text, required_keys=required_keys, allowed_keys=allowed_keys
+                )
+            except VlmError as exc:
+                raise LlmCallError(
+                    "invalid_json" if exc.code == "invalid_json" else "schema_error",
+                    schema_issue=exc.schema_issue,
+                ) from exc
+
+        messages = [
+            LlmMessage("system", system_prompt),
+            LlmMessage("user", user_text, image.media_type, image.base64_data),
+        ]
+        ok = False
         try:
-            if self._client.is_closed():
-                raise VlmError("closed", "VLM client is closed")
-            response = await self._request(system_prompt, user_text, image)
-            choice = response.choices[0]
-            reason = choice.finish_reason
-            # Only known protocol values may enter telemetry from the response.
-            reasons = (None, "stop", "length", "tool_calls", "function_call", "content_filter")
-            attrs["finish_reason"] = reason if reason in reasons else "unknown"
-            if reason not in (None, "stop"):
-                raise VlmError("truncated", "Incomplete VLM response")
-            usage = None
-            if (u := response.usage) is not None:
-                counts = (u.prompt_tokens, u.completion_tokens, u.total_tokens)
-                if not all(type(n) is int and n >= 0 for n in counts):
-                    raise VlmError("schema_error", "Invalid VLM token counts")
-                usage = VlmUsage(*counts)
-                attrs.update(prompt_tokens=u.prompt_tokens, completion_tokens=u.completion_tokens)
-            raw = choice.message.content
-            if not isinstance(raw, str) or type(response.model) is not str:
-                raise VlmError("schema_error", "Missing VLM text or model")
-            data = parse_strict_json_object(
-                raw, required_keys=required_keys, allowed_keys=allowed_keys
+            result = await self._client.complete(
+                messages, validator=validate, trace_id=trace_id, span_name="vlm.call"
             )
-            result = VlmJsonResult(
-                data, raw, response.model, reason, (perf_counter() - start) * 1000, usage
+            ok = True
+            return VlmJsonResult(
+                data,
+                result.text,
+                result.model,
+                result.finish_reason,
+                (perf_counter() - start) * 1000,
+                result.usage,
             )
-            return result
-        except VlmError as exc:
+        except LlmCallError as exc:
             attrs["error_code"] = exc.code
-            if exc.code == "schema_error":
-                attrs["schema_issue"] = exc.schema_issue or "bad_envelope"
+            if exc.schema_issue:
+                attrs["schema_issue"] = exc.schema_issue
             if exc.status_code is not None:
                 attrs["status_code"] = exc.status_code
-            raise
-        except (AttributeError, TypeError, KeyError, IndexError):
-            attrs.update(error_code="schema_error", schema_issue="bad_envelope")
-            raise VlmError("schema_error", "Malformed VLM completion") from None
+            if isinstance(exc.__cause__, VlmError):
+                raise exc.__cause__ from None
+            raise _vlm_error(exc) from None
         finally:
-            if self._telemetry is not None:
-                ok = result is not None
-                duration = result.dur_ms if result is not None else (perf_counter() - start) * 1000
-                self._telemetry.record(
-                    "vlm.call", dur_ms=duration, ok=ok, trace_id=trace_id, attrs=attrs
+            if self._legacy_telemetry:
+                self._legacy_telemetry.record(
+                    "vlm.call",
+                    dur_ms=(perf_counter() - start) * 1000,
+                    ok=ok,
+                    trace_id=trace_id,
+                    attrs=attrs,
                 )
 
     async def close(self) -> None:

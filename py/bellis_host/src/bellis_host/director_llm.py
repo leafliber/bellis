@@ -2,16 +2,13 @@
 
 import asyncio
 import json
-import os
 import re
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Protocol, cast
+from typing import Protocol
 
-from bellis_common import cred
-from openai import APIConnectionError, AsyncOpenAI
-from openai.types.chat import ChatCompletionMessageParam
+from bellis_common.llm import LlmMessage, RoutedLlmClient
+from bellis_common.telemetry import current_trace_id
 
 from .audience import DanmakuCandidate, VoteSnapshot
 
@@ -36,16 +33,6 @@ class DirectorConfig:
     batch_window_s: float = 1.0
     max_voice_defer_s: float = 10.0
     max_speak_chars: int = 200
-
-
-def resolve_llm_api_key(config: DirectorConfig, explicit: str | None = None) -> str:
-    if key := explicit or os.getenv(config.api_key_env):
-        return key
-    for target in config.cred_targets:
-        with suppress(cred.CredError):
-            if key := cred.read_secret_text(target):
-                return key
-    return ""
 
 
 class IntentScanner:
@@ -154,49 +141,17 @@ class LlmStreamer(Protocol):
     ) -> AsyncIterator[str]: ...
 
 
-class OpenAiLlmClient:
-    def __init__(self, config: DirectorConfig = DirectorConfig(), *, api_key: str | None = None):
-        self.config = config
+class RoutedDirectorLlm:
+    def __init__(self, client: RoutedLlmClient) -> None:
+        self.client = client
 
-        async def current_key() -> str:
-            return resolve_llm_api_key(config, api_key)
-
-        self._client = AsyncOpenAI(
-            api_key=current_key, base_url=config.base_url, timeout=config.timeout_s, max_retries=0
-        )
-
-    async def stream_chat(
+    def stream_chat(
         self, messages: Sequence[dict[str, str]], *, cancel: asyncio.Event | None = None
-    ) -> AsyncIterator[str]:
-        if cancel and cancel.is_set():
-            return
-        cfg = self.config
-        stream = await self._client.chat.completions.create(
-            model=cfg.model, messages=cast(Sequence[ChatCompletionMessageParam], messages),
-            temperature=cfg.temperature, max_tokens=cfg.max_tokens,
-            stream=True, response_format={"type": "json_object"},
-            extra_body={"reasoning_effort": cfg.reasoning_effort},
-        )  # fmt: skip
-
-        async def stop(event: asyncio.Event) -> None:
-            await event.wait()
-            await stream.close()
-
-        async with stream:
-            watcher = asyncio.create_task(stop(cancel)) if cancel else None
-            try:
-                async for part in stream:
-                    if cancel and cancel.is_set():
-                        break
-                    if part.choices and (delta := part.choices[0].delta.content):
-                        yield delta
-            except APIConnectionError:
-                if not cancel or not cancel.is_set():
-                    raise
-            finally:
-                if watcher:
-                    watcher.cancel()
-                    await asyncio.gather(watcher, return_exceptions=True)
-
-    async def close(self) -> None:
-        await self._client.close()
+    ) -> AsyncGenerator[str]:
+        converted: list[LlmMessage] = []
+        for message in messages:
+            role = message["role"]
+            if role not in ("system", "user", "assistant"):
+                raise ValueError("invalid message role")
+            converted.append(LlmMessage(role, message["content"]))
+        return self.client.stream_chat(converted, cancel=cancel, trace_id=current_trace_id.get())

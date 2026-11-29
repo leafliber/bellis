@@ -14,6 +14,7 @@ from uuid import uuid4
 from bellis_common import agent_events as ev
 from bellis_common.agent_events import DEFAULT_GAME_LINK_TARGET, GAME_AGENT_ROLE
 from bellis_common.cred import DEFAULT_CORE_TARGET, DEFAULT_SESSION_TARGET
+from bellis_common.llm import LlmConfigStore, ResolvedRoute
 from bellis_common.telemetry import JsonlTelemetry
 
 from bellis_game.io import AudioRing, CoreClient, CoreClientOptions, FrameRing, find_core_executable
@@ -52,6 +53,7 @@ def _runtime_parser() -> argparse.ArgumentParser:
     parser.add_argument("--core-cred", default=DEFAULT_CORE_TARGET)
     parser.add_argument("--base-url")
     parser.add_argument("--model")
+    parser.add_argument("--llm-config", type=Path)
     parser.add_argument("--vad-model", type=Path)
     parser.add_argument("--no-audio", action="store_true")
     parser.add_argument("--max-width", type=int, default=3840)
@@ -94,12 +96,25 @@ def core_options(args: argparse.Namespace) -> CoreClientOptions:
     )
 
 
-def vlm_config(profile: GameProfile, base_url: str | None, model: str | None) -> VlmConfig:
-    config = VlmConfig.from_profile(profile.vlm)
+def vlm_route(profile: GameProfile, args: argparse.Namespace) -> ResolvedRoute:
+    store = LlmConfigStore(args.llm_config)
+    legacy = VlmConfig.from_profile(profile.vlm)
+    route = store.load().resolve_slot("fast_vlm") if store.exists() else legacy.to_route()
+    if args.base_url is None and args.model is None:
+        return route
+    if route.primary_issue is None:
+        primary, *fallbacks = route.candidates
+    else:
+        primary = legacy.to_route().candidates[0]
+        fallbacks = [c for c in route.candidates if c.model.id != primary.model.id]
+    if args.base_url is not None:
+        primary = replace(primary, provider=replace(primary.provider, base_url=args.base_url))
+    if args.model is not None:
+        primary = replace(
+            primary, model=replace(primary.model, model=args.model, display_name=args.model)
+        )
     return replace(
-        config,
-        base_url=config.base_url if base_url is None else base_url,
-        model=config.model if model is None else model,
+        route, primary_ref=primary.model.id, primary_issue=None, candidates=(primary, *fallbacks)
     )
 
 
@@ -220,9 +235,7 @@ async def _resources(
     profile: GameProfile,
 ) -> tuple[JsonlTelemetry | None, VlmClient, FrameRing, AudioRing | None]:
     telemetry = stack.enter_context(JsonlTelemetry(args.telemetry)) if args.telemetry else None
-    vlm = await stack.enter_async_context(
-        VlmClient(vlm_config(profile, args.base_url, args.model), telemetry=telemetry)
-    )
+    vlm = await stack.enter_async_context(VlmClient(vlm_route(profile, args), telemetry=telemetry))
     ring = stack.enter_context(FrameRing.create(args.max_width, args.max_height))
     audio_ring = (
         None
@@ -269,6 +282,7 @@ async def _serve(args: argparse.Namespace) -> int:
         )
         session = GameSession(
             core, ring, vlm, profile, config, telemetry=telemetry, voice=voice,
+            lock_vlm_route=args.base_url is not None or args.model is not None,
             on_connected=lambda: print(
                 f"[game-agent] connected host ({args.link_cred})", flush=True
             ),

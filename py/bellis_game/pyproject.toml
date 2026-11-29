@@ -10,7 +10,6 @@ dependencies = [
     "bellis-common",
     "numpy>=2.5.5",
     "onnxruntime>=1.32.0",
-    "openai>=3.59.0",
     "pillow>=13.0.0",
 ]
 

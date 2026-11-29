@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, cast
 
-import httpx2
+from bellis_common.llm import LlmConfigError, checked_llm_base_url
 
 from bellis_game.io.protocol import InputPolicy, NormRect, WindowTargetParams
 
@@ -21,18 +21,9 @@ class ProfileError(ValueError):
 
 def checked_base_url(base_url: str) -> str:
     try:
-        url = httpx2.URL(base_url)
-    except (TypeError, ValueError, httpx2.InvalidURL):
-        raise ProfileError("invalid VLM URL") from None
-    local = url.scheme == "http" and url.host in {"127.0.0.1", "localhost"}
-    plain_host = url.host and not any(c in url.host for c in ("%", "\\"))
-    if not plain_host or url.userinfo or url.query or url.fragment:
-        raise ProfileError("invalid VLM endpoint")
-    if not (local or url.scheme == "https"):
-        raise ProfileError("invalid VLM endpoint")
-    if url.port is not None and not 1 <= url.port <= 65535:
-        raise ProfileError("invalid VLM port")
-    return base_url
+        return checked_llm_base_url(base_url, allow_lan_http=True)
+    except LlmConfigError:
+        raise ProfileError("invalid VLM endpoint") from None
 
 
 def timeout_seconds(value: object) -> float:

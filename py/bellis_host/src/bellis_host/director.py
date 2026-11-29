@@ -38,13 +38,10 @@ from .director_llm import (
     LlmStreamer as LlmStreamer,
 )
 from .director_llm import (
-    OpenAiLlmClient as OpenAiLlmClient,
+    RoutedDirectorLlm as RoutedDirectorLlm,
 )
 from .director_llm import (
     build_messages as build_messages,
-)
-from .director_llm import (
-    resolve_llm_api_key as resolve_llm_api_key,
 )
 from .game_control import GameController, parse_game_directive
 from .safety import HostMode, SafetyCore, SafetyError
@@ -248,7 +245,7 @@ class SlowDirector:
         queue = asyncio.Queue[str | None]()
 
         async def chunks() -> AsyncIterator[str]:
-            while (part := await queue.get()) is not None:
+            while not cancel.is_set() and (part := await queue.get()) is not None:
                 yield part
 
         playback = reply = None
@@ -276,9 +273,9 @@ class SlowDirector:
                         playback = asyncio.create_task(self.speech.speak(req))
                     queue.put_nowait(text)
                     sent += len(text)
-            obj: dict[str, object] = json.loads(scanner.raw)
             if cancel.is_set():
                 return DirectorResult("interrupted")
+            obj: dict[str, object] = json.loads(scanner.raw)
             fields = obj.keys()
             if playback and fields <= {"action", "replyTo", "text", "game"}:
                 if reply != scanner.reply_to or obj.get("text") != scanner.text:
@@ -288,7 +285,7 @@ class SlowDirector:
                     game_task = asyncio.create_task(
                         self._dispatch_game(obj["game"], pending, trace_id)
                     )
-                outcome = await playback
+                outcome = await asyncio.shield(playback)
                 if cancel.is_set():
                     return DirectorResult("interrupted")
                 game_ack = await game_task if game_task else None
@@ -312,9 +309,12 @@ class SlowDirector:
                 return DirectorResult("interrupted" if cancel.is_set() else "vote", opening)
             raise ValueError("invalid intent")
         finally:
+            queue.put_nowait(None)
             for task in (game_task, playback):
                 if task and not task.done():
-                    task.cancel()
+                    # interrupt() already stopped speech; let it finish releasing its lease.
+                    if task is not playback or not cancel.is_set():
+                        task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
             if isinstance(stream, AsyncGenerator):
                 await stream.aclose()

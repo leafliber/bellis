@@ -6,13 +6,23 @@
   <title>贝莉 · 直播与游戏操作台</title>
   <link rel="stylesheet" href="/console.css">
   <script defer src="/console.js"></script>
+  <script defer src="/game.js"></script>
+  <script defer src="/llm.js"></script>
+  <script defer src="/tts.js"></script>
 </head>
 <body>
   <header>
     <div class="brand"><span aria-hidden="true">✳</span> BELLIS <small>操作台</small></div>
+    <nav role="tablist" aria-label="工作区">
+      <button id="tab-live" role="tab" aria-selected="true" aria-controls="live-panel">直播与游戏</button>
+      <button id="tab-settings" role="tab" aria-selected="false" aria-controls="settings-panel" tabindex="-1">LLM 供应商</button>
+      <button id="tab-tts" role="tab" aria-selected="false" aria-controls="tts-panel" tabindex="-1">TTS 供应商</button>
+    </nav>
     <button id="logout" type="button" disabled>退出登录</button>
   </header>
   <main>
+    <p id="feedback" role="status" aria-live="polite" data-tone="info"></p>
+    <div id="live-panel" role="tabpanel" aria-labelledby="tab-live">
     <section class="transport" aria-label="全局直播总控">
       <div class="transport-head">
         <div class="mode-wrap">
@@ -41,6 +51,7 @@
           <button id="unmute-stage" type="button" hidden disabled>取消 Stage 静音</button>
         </div>
         <ul id="preflight-failures" aria-live="polite"></ul>
+        <ul id="preflight-warnings" aria-live="polite"></ul>
       </div>
     </section>
 
@@ -50,7 +61,33 @@
       <ol id="unknown-intents-list" class="intent-list"></ol>
     </section>
 
-    <p id="feedback" role="status" aria-live="polite" data-tone="info"></p>
+    <section id="llm-routes" aria-labelledby="routes-heading">
+      <div class="card-head">
+        <h2 id="routes-heading">模型与语音选择（备用路由）</h2>
+        <div class="controls">
+          <button type="button" id="manage-models">管理 LLM 供应商 →</button>
+          <button type="button" id="manage-tts">管理 TTS 供应商 →</button>
+        </div>
+      </div>
+      <p id="route-loading" class="muted">正在读取模型路由…</p>
+      <div class="route-grid">
+        <div id="route-slots"></div>
+        <form class="route-slot" id="tts-route" inert>
+          <h3>语音合成（TTS）</h3>
+          <div class="controls"><span class="pill" id="tts-health">正在读取…</span>
+            <button id="tts-reset" type="button" hidden>恢复主音色</button></div>
+          <label>主音色<select name="primary"></select></label>
+          <div><h4>备用音色链</h4><ol class="chain" id="tts-chain"></ol></div>
+          <div class="append-model"><select name="fallback" aria-label="备选音色"></select>
+            <button id="tts-add-fallback" type="button">添加备用</button></div>
+          <div class="field-grid">
+            <label>冷却时长(秒)<input name="cooldown_s" type="number" min="5" max="600" step="any" required></label>
+            <label>连续失败阈值(次)<input name="failure_threshold" type="number" min="1" max="10" required></label>
+          </div>
+          <div><button class="primary" type="submit">保存语音选择</button></div>
+        </form>
+      </div>
+    </section>
 
     <section class="hero-game" aria-label="游戏操控与实时进度">
       <div class="game-col">
@@ -180,6 +217,171 @@
         <button id="btn-danmaku" type="submit" disabled>发送测试弹幕</button>
       </form>
     </details>
+    </div>
+    <div id="settings-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <section aria-labelledby="providers-heading">
+        <div class="card-head">
+          <h2 id="providers-heading">供应商列表</h2>
+          <button type="button" id="new-provider">+ 新增供应商</button>
+        </div>
+        <div class="item-list" id="provider-list"></div>
+        <form id="provider-form" class="editor">
+          <h3 id="provider-heading">新增供应商</h3>
+          <div class="field-grid">
+            <label>供应商 ID<input name="id" required pattern="[a-z0-9][a-z0-9._\-]{0,63}" maxlength="64"></label>
+            <label>显示名称<input name="name" required></label>
+          </div>
+          <label>协议<select name="protocol">
+            <option value="openai_chat">OpenAI Chat Completions</option>
+            <option value="openai_responses">OpenAI Responses</option>
+            <option value="anthropic">Anthropic Messages</option>
+            <option value="gemini">Google Gemini</option>
+          </select></label>
+          <label>Base URL<input type="url" name="base_url" required aria-describedby="url-hint"></label>
+          <small id="url-hint" class="muted">支持 HTTPS，以及本机和局域网 HTTP 地址。</small>
+          <label>鉴权方式<select name="auth_mode">
+            <option value="cred">API Key（凭据管理器）</option><option value="none">免密钥（本地服务）</option>
+          </select></label>
+          <label>API Key<input name="api_key" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <label class="inline-row"><input type="checkbox" name="clear_api_key">清除已存密钥</label>
+          <label>自定义凭据名（可选）<input name="cred_target" placeholder="例如 ark.bellis" spellcheck="false"></label>
+          <label class="inline-row"><input type="checkbox" name="enabled" checked>启用供应商</label>
+          <div class="controls">
+            <button class="primary" type="submit">保存供应商</button>
+            <button id="test-provider" type="button">测试连通性</button>
+            <button id="fetch-models" type="button">拉取 /models</button>
+            <button class="danger-link" id="delete-provider" type="button">删除供应商</button>
+          </div>
+        </form>
+        <p id="probe-result" role="status" class="probe-result"></p>
+        <div id="import-panel" class="editor" hidden>
+          <div class="card-head"><h3>导入供应商模型</h3><button type="button" id="close-import">收起</button></div>
+          <label>筛选模型<input type="search" id="model-filter" placeholder="按模型 ID 筛选"></label>
+          <div class="controls">
+            <button id="select-models" type="button">全选</button>
+            <button id="invert-models" type="button">反选</button>
+            <span id="import-count" class="muted"></span>
+          </div>
+          <div id="import-list" class="import-list"></div>
+          <label class="inline-row"><input id="import-vision" type="checkbox">导入为支持视觉的模型</label>
+          <button id="import-models" class="primary" type="button">导入选中模型</button>
+        </div>
+      </section>
+      <section aria-labelledby="models-heading">
+        <div class="card-head">
+          <h2 id="models-heading">模型配置</h2>
+          <button type="button" id="new-model">+ 手动添加模型</button>
+        </div>
+        <div id="model-list" class="item-list"></div>
+        <form id="model-form" class="editor" hidden>
+          <h3 id="model-heading">添加模型</h3>
+          <label>模型 ID（API 名称）<input name="model" required placeholder="deepseek-v4.1-flash"></label>
+          <div class="field-grid">
+            <label>显示别名<input name="display_name"></label>
+            <label>内部条目 ID<input name="id" maxlength="128" placeholder="留空自动生成"></label>
+          </div>
+          <div class="controls">
+            <label class="inline-row"><input type="checkbox" name="supports_vision">支持视觉输入 (VLM)</label>
+            <label class="inline-row"><input type="checkbox" name="response_format_json" checked>JSON 输出模式</label>
+            <label class="inline-row"><input type="checkbox" name="enabled" checked>启用</label>
+          </div>
+          <label>推理强度 (reasoning_effort)<select name="reasoning_effort">
+            <option value="">不传（推荐非推理模型）</option><option>none</option><option>low</option>
+            <option>medium</option><option>high</option>
+          </select></label>
+          <div class="field-grid">
+            <label>最大输出 Tokens<input type="number" name="max_tokens" min="1" max="131072" value="2048" required></label>
+            <label>Temperature（留空默认）<input type="number" name="temperature" min="0" max="2" step="any"></label>
+            <label>超时(秒)<input type="number" name="timeout_s" min="1" max="300" step="any" value="30" required></label>
+          </div>
+          <div class="controls"><button class="primary" type="submit">保存模型</button><button id="cancel-model" type="button">取消</button></div>
+        </form>
+      </section>
+    </div>
+    <div id="tts-panel" role="tabpanel" aria-labelledby="tab-tts" hidden inert>
+      <section aria-labelledby="tts-providers-heading">
+        <div class="card-head"><h2 id="tts-providers-heading">TTS 供应商列表</h2>
+          <button type="button" id="tts-new-provider">+ 新增供应商</button></div>
+        <div class="item-list" id="tts-provider-list"></div>
+        <form id="tts-provider-form" class="editor">
+          <h3 id="tts-provider-heading">新增供应商</h3>
+          <div class="field-grid">
+            <label>供应商 ID<input name="id" required pattern="[a-z0-9][a-z0-9._\-]{0,63}" maxlength="64"></label>
+            <label>显示名称<input name="name" required></label>
+          </div>
+          <label>协议<select name="protocol"><option value="minimax">MiniMax WebSocket</option>
+            <option value="openai_pcm">HTTP 流式 PCM（CosyVoice v3 / OpenAI 兼容）</option></select></label>
+          <label>Endpoint / Base URL<input type="url" name="endpoint" aria-describedby="tts-endpoint-hint" required></label>
+          <small class="muted" id="tts-endpoint-hint">MiniMax 使用 wss:// 地址。局域网 CosyVoice 示例为 http://192.168.1.50:5081/v1。</small>
+          <label>鉴权方式<select name="auth_mode"><option value="cred">API Key（凭据管理器）</option>
+            <option value="none">免密钥（本地服务）</option></select></label>
+          <label>API Key<input name="api_key" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <label class="inline-row"><input type="checkbox" name="clear_api_key">清除已存密钥</label>
+          <label>自定义凭据名（可选）<input name="cred_target" placeholder="例如 minimax.bellis" spellcheck="false"></label>
+          <label class="inline-row"><input type="checkbox" name="enabled" checked>启用供应商</label>
+          <div class="controls">
+            <button class="primary" type="submit">保存供应商</button>
+            <button id="tts-test" type="button">测试连通性</button>
+            <button id="tts-fetch" type="button" aria-describedby="tts-fetch-hint">拉取自定义音色</button>
+            <button class="danger-link" id="tts-delete-provider" type="button">删除供应商</button>
+          </div>
+          <small class="muted" id="tts-fetch-hint">仅 HTTP 流式 PCM 支持拉取自定义音色。</small>
+        </form>
+        <p id="tts-probe-result" role="status" class="probe-result"></p>
+        <div id="tts-import-panel" class="editor" hidden>
+          <div class="card-head"><h3>导入自定义音色</h3><button id="tts-close-import" type="button">收起</button></div>
+          <label>导入模型名<input id="tts-import-model" value="cosyvoice-v3" required></label>
+          <label>筛选音色<input id="tts-filter" type="search"></label>
+          <div class="controls"><button type="button" id="tts-select">全选</button>
+            <button type="button" id="tts-invert">反选</button><small id="tts-count" class="muted"></small></div>
+          <div id="tts-import-list" class="import-list"></div>
+          <button type="button" class="primary" id="tts-import">导入选中音色</button>
+        </div>
+      </section>
+      <section aria-labelledby="tts-voices-heading">
+        <div class="card-head"><h2 id="tts-voices-heading">音色配置</h2>
+          <button type="button" id="tts-new-voice">+ 手动添加音色</button></div>
+        <div class="item-list" id="tts-voice-list"></div>
+        <form id="tts-voice-form" class="editor" hidden>
+          <h3 id="tts-voice-heading">添加音色</h3>
+          <label>模型 ID<input name="model" placeholder="cosyvoice-v3 或 speech-2.8-turbo" required></label>
+          <label>音色 ID<input name="voice_id" placeholder="CosyVoice 注册 ID 或 female-tianmei" required></label>
+          <div class="field-grid"><label>显示名称<input name="display_name"></label>
+            <label>内部条目 ID<input name="id" placeholder="留空自动生成" maxlength="128"></label></div>
+          <div class="field-grid">
+            <label>采样率 (Hz)<input type="number" name="sample_rate" min="8000" max="96000" value="24000" required></label>
+            <label>语速<input type="number" name="speed" min="0.5" max="2" step="any" value="1.0" required></label>
+            <label>超时(秒)<input type="number" name="timeout_s" min="1" max="120" step="any" value="15" required></label>
+          </div>
+          <fieldset id="tts-minimax-fields" class="field-grid"><legend>MiniMax 高级参数</legend>
+            <label>音量 (vol)<input type="number" name="vol" min="0.1" max="10" step="any" value="1" required></label>
+            <label>音调 (pitch)<input type="number" name="pitch" min="-12" max="12" value="0" required></label>
+            <label>情绪 (emotion)<input name="emotion"></label>
+            <label>语言增强 (language_boost)<input name="language_boost" value="Chinese"></label>
+          </fieldset>
+          <label class="inline-row"><input type="checkbox" name="enabled" checked>启用</label>
+          <div class="controls"><button type="submit" class="primary">保存音色</button>
+            <button type="button" id="tts-cancel-voice">取消</button></div>
+        </form>
+      </section>
+    </div>
   </main>
+  <template id="route-template">
+    <form class="route-slot">
+      <div class="card-head"><h3></h3><span class="badge sync-state"></span></div>
+      <div class="controls"><span class="pill route-state"></span><button class="reset-health" type="button" hidden>恢复主模型</button></div>
+      <label>主模型<select name="primary"></select></label>
+      <label class="inline-row vision-filter"><input type="checkbox" name="vision" checked>仅显示视觉模型</label>
+      <div><h4>备用模型链</h4><ol class="chain"></ol></div>
+      <div class="append-model">
+        <select name="fallback" aria-label="备选模型"></select><button type="button" class="add-fallback">添加备用</button>
+      </div>
+      <div class="field-grid">
+        <label>冷却时长(秒)<input name="cooldown_s" type="number" min="5" max="600" step="any" required></label>
+        <label>连续失败阈值(次)<input name="failure_threshold" type="number" min="1" max="10" required></label>
+      </div>
+      <div><button class="primary" type="submit">保存此槽位选择</button></div>
+    </form>
+  </template>
 </body>
 </html>

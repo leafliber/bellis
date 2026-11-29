@@ -3,16 +3,16 @@
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from bellis_common.cred import CredError
+from bellis_common.llm import LlmSlot
 
-from .director_llm import DirectorConfig, resolve_llm_api_key
 from .game_control import GameController
 from .game_permit import HostGamePermit
+from .llm_manager import HostLlmManager
 from .obs import ObsClient, ObsError
 from .safety import SafetyCore
 from .stage import StageServer
 from .store import StoreError
-from .tts import MinimaxConfig, resolve_minimax_api_key
+from .tts_manager import HostTtsManager
 from .watchdog import WatchdogLink
 
 type Scope = Literal["live", "game"]
@@ -33,10 +33,13 @@ class PreflightReport:
     game_ok: bool
     items: tuple[PreflightItem, ...]
 
+    warnings: tuple[PreflightItem, ...] = ()
+
     def to_dict(self) -> dict[str, object]:
         return {
             "live_ok": self.live_ok,
             "game_ok": self.game_ok,
+            "warnings": [asdict(w) for w in self.warnings],
             "items": [asdict(item) for item in self.items],
         }
 
@@ -56,8 +59,10 @@ class HostPreflight:
         obs: ObsClient | None = None,
         stage: StageServer | None = None,
         watchdog: WatchdogLink | None = None,
-        director_config: DirectorConfig | None = None,
-        tts_config: MinimaxConfig | None = None,
+        llm_manager: HostLlmManager | None = None,
+        check_llm: bool = True,
+        tts_manager: HostTtsManager | None = None,
+        check_tts: bool = True,
         game_permit: HostGamePermit | None = None,
         game: GameController | None = None,
     ):
@@ -65,8 +70,9 @@ class HostPreflight:
         self.obs = obs
         self.stage = stage
         self.watchdog = watchdog
-        self.director_config = director_config
-        self.tts_config = tts_config
+        self.llm_manager = llm_manager
+        self.check_llm = check_llm
+        self.tts_manager, self.check_tts = tts_manager, check_tts
         self.game_permit = game_permit
         self.game = game
 
@@ -93,33 +99,26 @@ class HostPreflight:
             return _item("obs", "live", False, "obs_preflight_failed", f"OBS 检查失败（{exc}）")
         return _item("obs", "live", not muted, "obs_stage_muted", "OBS 的 Stage 音源已静音")
 
-    def _credentials(self) -> list[PreflightItem]:
-        items: list[PreflightItem] = []
-        if self.director_config is not None:
-            items.append(
-                _item(
-                    "llm_credential",
-                    "live",
-                    bool(resolve_llm_api_key(self.director_config)),
-                    "llm_credential_missing",
-                    "缺少语言模型凭据",
+    def _llm_item(self, slot: LlmSlot, warnings: list[PreflightItem]) -> PreflightItem:
+        assert self.llm_manager is not None
+        scope: Scope = "live" if slot == "slow_director" else "game"
+        prefix, label = ("llm", "主播语言") if scope == "live" else ("vlm", "游戏视觉")
+        name = prefix + "_credential"
+        readiness = self.llm_manager.slot_readiness(slot)
+        if readiness.degraded:
+            model = next(
+                m for m in self.llm_manager.config.models if m.id == readiness.available_ref
+            )
+            warnings.append(
+                PreflightItem(
+                    name,
+                    scope,
+                    True,
+                    prefix + "_using_fallback",
+                    f"将使用备用模型 {model.display_name}（{model.id}）",
                 )
             )
-        if self.tts_config is not None:
-            try:
-                available = bool(resolve_minimax_api_key(self.tts_config))
-            except CredError:
-                available = False
-            items.append(
-                _item(
-                    "tts_credential",
-                    "live",
-                    available,
-                    "tts_credential_missing",
-                    "缺少语音合成凭据",
-                )
-            )
-        return items
+        return _item(name, scope, readiness.ready, name + "_missing", f"缺少可用的{label}模型凭据")
 
     def _game_items(self) -> list[PreflightItem]:
         permit = self.game_permit
@@ -180,8 +179,36 @@ class HostPreflight:
                     "看门狗未连接",
                 )
             )
-        items.extend(self._credentials())
+        warnings: list[PreflightItem] = []
+        if self.check_llm and self.llm_manager:
+            items.append(self._llm_item("slow_director", warnings))
+        if self.check_tts and self.tts_manager:
+            ready = self.tts_manager.readiness()
+            items.append(
+                _item(
+                    "tts_credential",
+                    "live",
+                    ready.ready,
+                    "tts_credential_missing",
+                    "缺少可用的语音合成凭据",
+                )
+            )
+            if ready.degraded:
+                voice = next(
+                    v for v in self.tts_manager.config.voices if v.id == ready.available_ref
+                )
+                warnings.append(
+                    PreflightItem(
+                        "tts_credential",
+                        "live",
+                        True,
+                        "tts_using_fallback",
+                        f"将使用备用语音 {voice.display_name}（{voice.id}）",
+                    )
+                )
         live_ok = all(item.ok for item in items)
         game = self._game_items()
+        if game and self.check_llm and self.llm_manager:
+            game.append(self._llm_item("fast_vlm", warnings))
         game_ok = unknown.ok and all(item.ok for item in game) if game else live_ok
-        return PreflightReport(live_ok, game_ok, tuple(items + game))
+        return PreflightReport(live_ok, game_ok, tuple(items + game), tuple(warnings))

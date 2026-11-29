@@ -9,6 +9,7 @@ from bellis_common import agent_events as ev
 from bellis_common import channel as ch
 from bellis_common.agent_events import AgentLinkMethods as Methods
 from bellis_common.cred import CredError, read_session_info
+from bellis_common.llm import LlmConfigError, ResolvedRoute
 from bellis_common.permit_messages import Empty, InputReleasedParams, Producer
 from bellis_common.telemetry import JsonlTelemetry
 from bellis_common.wire_codec import ProtocolError
@@ -78,6 +79,7 @@ class GameSession:
         profile: GameProfile,
         config: GameSessionConfig = GameSessionConfig(),
         *,
+        lock_vlm_route: bool = False,
         telemetry: JsonlTelemetry | None = None,
         voice: VoiceMonitor | None = None,
         on_step: Callable[[ActionRecord], None] | None = None,
@@ -88,6 +90,7 @@ class GameSession:
     ) -> None:
         self._core, self._frames, self._vlm, self._profile = core, frames, vlm, profile
         self._config, self._telemetry, self._voice = config, telemetry, voice
+        self._lock_vlm_route = lock_vlm_route
         self._on_step = on_step
         self._on_disconnected = on_disconnected
         self._last_voice: ev.GameVoiceChanged | None = None
@@ -179,6 +182,11 @@ class GameSession:
             self._goals = await stack.enter_async_context(asyncio.TaskGroup())
             stack.callback(self._cancel_goal)
             stack.callback(peer.handle(Methods.HOST_COMMAND, self._handle_command))
+            stack.callback(peer.handle(Methods.LLM_ROUTE_SET, self._handle_llm_route))
+            stack.callback(peer.handle(Methods.LLM_HEALTH_RESET, self._handle_llm_reset))
+            if setter := getattr(self._vlm, "set_status_callback", None):
+                setter(self._send_llm_status)
+                stack.callback(setter, None)
             hello = ev.AgentHelloParams(self._profile.game_id, self._profile.display_name)
             try:
                 Empty.from_dict(await peer.request(Methods.AGENT_HELLO, hello.to_dict()))
@@ -188,12 +196,48 @@ class GameSession:
                 if self._closed:
                     return
                 self._hello_done = True
+                self._report_llm_status()
                 if self._last_voice:
                     self._send_event(self._last_voice)
                 _observe(self._on_connected)
                 await asyncio.shield(peer.closed)
                 return
         raise handshake_error
+
+    def _send_llm_status(self, status: dict[str, object]) -> None:
+        if self._hello_done and self._peer and self._peer.connection.is_open:
+            with suppress(ch.ChannelError):
+                self._peer.notify(Methods.LLM_STATUS, status)
+
+    def _report_llm_status(self) -> None:
+        if snapshot := getattr(self._vlm, "status_snapshot", None):
+            self._send_llm_status(snapshot())
+
+    def _handle_llm_route(self, raw: object) -> dict[str, object]:
+        if self._lock_vlm_route:
+            return ev.CommandAck(False, "cli_override_locked").to_dict()
+        if not (update := getattr(self._vlm, "update_route", None)):
+            return ev.CommandAck(False, "unsupported").to_dict()
+        try:
+            route = ResolvedRoute.from_dict(raw)
+            if route.slot != "fast_vlm":
+                raise LlmConfigError("invalid slot")
+            update(route)
+        except LlmConfigError:
+            return ev.CommandAck(False, "invalid_route").to_dict()
+        if not getattr(self._vlm, "set_status_callback", None):
+            self._report_llm_status()
+        return ev.CommandAck(True).to_dict()
+
+    def _handle_llm_reset(self, raw: object) -> dict[str, object]:
+        if raw != {}:
+            return ev.CommandAck(False, "invalid_params").to_dict()
+        if not (reset := getattr(self._vlm, "reset_health", None)):
+            return ev.CommandAck(False, "unsupported").to_dict()
+        reset()
+        if not getattr(self._vlm, "set_status_callback", None):
+            self._report_llm_status()
+        return ev.CommandAck(True).to_dict()
 
     def _cancel_goal(self) -> None:
         self._peer = self._goals = None

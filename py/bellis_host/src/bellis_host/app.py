@@ -11,7 +11,7 @@ import tempfile
 import tomllib
 from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Self
@@ -23,22 +23,27 @@ from bellis_common.cred import (
     delete_session_info,
     read_session_info,
 )
+from bellis_common.launcher import python_command, wait_or_kill
+from bellis_common.llm import LlmConfigStore, seed_llm_config
 from bellis_common.telemetry import JsonlTelemetry
 
 from . import watchdog
 from .audience import AudienceHub
 from .console import ConsoleConfig, ConsoleServer
-from .director import DirectorConfig, LlmStreamer, OpenAiLlmClient, SlowDirector
+from .director import DirectorConfig, LlmStreamer, SlowDirector
 from .game_control import GameController
 from .game_link import GameLinkConfig, HostGameLink
 from .game_permit import GamePermitConfig, HostGamePermit
+from .llm_manager import HostLlmManager
 from .obs import ObsClient, ObsConfig, ObsError, resolve_obs_password
 from .preflight import HostPreflight
 from .safety import EmergencySummary, HostMode, SafetyConfig, SafetyCore
 from .speech import SpeechArbiter, TtsSynthesizer
 from .stage import StageConfig, StageServer
 from .store import HostStore
-from .tts import MinimaxConfig, MiniMaxTtsClient
+from .tts import MinimaxConfig
+from .tts_config import TtsConfigStore, seed_tts_config
+from .tts_manager import HostTtsManager
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,13 @@ class HostConfig:
     enable_watchdog: bool = True
     permit: GamePermitConfig = GamePermitConfig()
     game_link: GameLinkConfig = GameLinkConfig()
+    llm_config_path: Path | None = None
+    tts_config_path: Path | None = None
+
+    def registry_path(self, explicit: Path | None, filename: str) -> Path | None:
+        return explicit or (
+            self.db_path.parent / filename if str(self.db_path) != ":memory:" else None
+        )
 
     @classmethod
     def from_toml(
@@ -70,16 +82,14 @@ class HostConfig:
         with path.open("rb") as stream:
             values = tomllib.load(stream)
         defaults = cls()
-        for section, fallback in (
-            ("permit", default_permit_cred),
-            ("game_link", default_link_cred),
-        ):
+        targets = (("permit", default_permit_cred), ("game_link", default_link_cred))
+        for section, fallback in targets:
             options = values.pop(section, {})
             target = options.pop("cred_target", fallback)
             values[section] = replace(
                 getattr(defaults, section), cred_target=None if target == "" else target, **options
             )
-        for key in ("db_path", "telemetry_path"):
+        for key in ("db_path", "telemetry_path", "llm_config_path", "tts_config_path"):
             if key in values:
                 values[key] = path.parent / values[key]
         for key in ("obs", "stage", "console", "tts", "director"):
@@ -140,9 +150,9 @@ class HostApp:
     def _wire(self) -> None:
         cfg, stack = self.config, self._stack
         self.store = stack.enter_context(HostStore(cfg.db_path))
-        telemetry = None
-        if cfg.telemetry_path:
-            telemetry = stack.enter_context(JsonlTelemetry(cfg.telemetry_path))
+        telemetry = (
+            stack.enter_context(JsonlTelemetry(cfg.telemetry_path)) if cfg.telemetry_path else None
+        )
         ttls = {**SafetyConfig().lease_ttl_s, "game.input": cfg.permit.lease_ttl_s}
         self.safety = _HostSafety(
             self.store, config=SafetyConfig(lease_ttl_s=ttls), telemetry=telemetry
@@ -172,25 +182,39 @@ class HostApp:
                     loop.call_soon_threadsafe(self._schedule_emergency)
 
             stack.callback(self.safety.on_emergency(emergency))
-        voice = self._tts
-        if voice is None:
-            voice = MiniMaxTtsClient(cfg.tts, telemetry=telemetry)
-        if close := getattr(voice, "close", None):
+        path = cfg.registry_path(cfg.tts_config_path, "tts_config.json")
+        self.tts_manager = HostTtsManager(
+            TtsConfigStore(path) if path else None, seed=seed_tts_config(cfg.tts),
+            minimax=cfg.tts, telemetry=telemetry,
+        )  # fmt: skip
+        stack.push_async_callback(self.tts_manager.close)
+        voice = self.tts_manager.client if self._tts is None else self._tts
+        if close := getattr(self._tts, "close", None):
             stack.push_async_callback(close)
         self.stage = StageServer(self.safety, cfg.stage, on_reauth_needed=self._reauth)
         stack.push_async_callback(self.stage.close)
         self.speech = SpeechArbiter(self.safety, self.store, self.stage, voice, telemetry=telemetry)
         stack.push_async_callback(self.speech.close)
         self.audience = AudienceHub(self.safety, self.store)
-        model = self._llm
-        if model is None:
-            model = OpenAiLlmClient(cfg.director)
-            stack.push_async_callback(model.close)
+        path = cfg.registry_path(cfg.llm_config_path, "llm_config.json")
+        self.llm_manager = HostLlmManager(
+            LlmConfigStore(path) if path else None,
+            seed=seed_llm_config(director=asdict(cfg.director)),
+            telemetry=telemetry,
+        )
+        stack.push_async_callback(self.llm_manager.close)
+        model = self._llm if self._llm is not None else self.llm_manager.slow_streamer
         self.game_permit = HostGamePermit(
             self.safety, cfg.permit, on_auto_resumed=self._on_permit_auto_resumed
         )
         stack.push_async_callback(self.game_permit.close)
-        self.game_link = HostGameLink(cfg.game_link, on_event=self._on_game_event)
+        self.game_link = HostGameLink(
+            cfg.game_link,
+            on_event=self._on_game_event,
+            on_llm_status=self.llm_manager.on_llm_status,
+            fast_route_provider=partial(self.llm_manager.resolve_slot, "fast_vlm"),
+        )
+        self.llm_manager.game_link = self.game_link
         stack.push_async_callback(self.game_link.close)
         self.game = GameController(
             self.safety, self.store, self.game_link, permit_armed=lambda: self.game_permit.armed,
@@ -203,25 +227,18 @@ class HostApp:
         )  # fmt: skip
         stack.push_async_callback(self.director.close)
         self.preflight = HostPreflight(
-            safety=self.safety,
-            obs=self.obs,
-            stage=self.stage,
-            watchdog=self.watchdog,
-            director_config=cfg.director if self._llm is None else None,
-            tts_config=cfg.tts if self._tts is None else None,
-            game_permit=self.game_permit,
-            game=self.game,
-        )
+            safety=self.safety, obs=self.obs, stage=self.stage, watchdog=self.watchdog,
+            llm_manager=self.llm_manager, check_llm=self._llm is None,
+            tts_manager=self.tts_manager, check_tts=self._tts is None,
+            game_permit=self.game_permit, game=self.game,
+        )  # fmt: skip
         self.console = ConsoleServer(
-            self.safety,
-            director=self.director,
-            game_permit=self.game_permit,
-            game=self.game,
-            config=cfg.console,
+            self.safety, director=self.director, game_permit=self.game_permit, game=self.game,
+            config=cfg.console, llm_manager=self.llm_manager, tts_manager=self.tts_manager,
             on_emergency_obs=self._console_emergency if self.obs else None,
             preflight=self.preflight,
             on_unmute_stage=partial(self.obs.set_stage_muted, False) if self.obs else None,
-        )
+        )  # fmt: skip
         stack.push_async_callback(self._drain_obs)
         stack.push_async_callback(self.console.close)
 
@@ -358,25 +375,15 @@ async def _serve(cfg: HostConfig) -> int:
     return 0
 
 
-def _finish(proc: subprocess.Popen[bytes], timeout: float) -> int:
-    try:
-        return proc.wait(timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        return proc.wait()
-
-
-def _cleanup_host_cred(target: str, host_pid: int) -> None:
+def _cleanup_host_cred(target: str | None, host_pid: int) -> None:
     with suppress(CredError):
-        info = read_session_info(target)
-        if info is not None and info.launcher_pid == host_pid:
+        if target and (info := read_session_info(target)) and info.launcher_pid == host_pid:
             delete_session_info(target)
 
 
 def _live(cfg: HostConfig, args: argparse.Namespace) -> int:
     cred = watchdog.new_credentials()
-    env = os.environ.copy()
-    env.update(BELLIS_CHANNEL_PATH=cred.path, BELLIS_CHANNEL_KEY=cred.encoded_key)
+    channel_env = dict(BELLIS_CHANNEL_PATH=cred.path, BELLIS_CHANNEL_KEY=cred.encoded_key)
     obs = cfg.obs
     command = [
         str(watchdog.find_watchdog_executable()), "--obs-url", obs.url,
@@ -391,29 +398,22 @@ def _live(cfg: HostConfig, args: argparse.Namespace) -> int:
     options.append(f"--permit-cred={target}" if target else "--no-permit-cred")
     link_target = cfg.game_link.cred_target
     options.append(f"--link-cred={link_target}" if link_target else "--no-link-cred")
-    if args.config:
-        options.append(f"--config={args.config}")
-    if cfg.telemetry_path:
-        options.append(f"--telemetry={cfg.telemetry_path}")
+    for flag, path in (("llm-config", cfg.llm_config_path), ("tts-config", cfg.tts_config_path),
+                       ("config", args.config), ("telemetry", cfg.telemetry_path)):  # fmt: skip
+        if path:
+            options.append(f"--{flag}={path}")
     if not cfg.enable_obs:
         options.append("--no-obs")
     group = subprocess.CREATE_NEW_PROCESS_GROUP
-    wd_env = {**env, watchdog.ENV_OBS_PASSWORD: resolve_obs_password(obs)}
+    wd_env = {**os.environ, **channel_env, watchdog.ENV_OBS_PASSWORD: resolve_obs_password(obs)}
     wd = subprocess.Popen(command, env=wd_env, creationflags=group)
     try:
-        # Use CPython's Windows venv handoff so the Host PID owns the interpreter,
-        # even when bellis-host live is itself launched via __PYVENV_LAUNCHER__.
-        base_py = Path(sys.base_prefix) / "python.exe"
-        host_exe = (
-            str(base_py)
-            if sys.platform == "win32" and base_py.is_file()
-            else getattr(sys, "_base_executable", sys.executable)
-        )
+        host_cmd, executable, host_env = python_command("bellis_host.app", ["serve", *options])
         host = subprocess.Popen(
-            [sys.executable, "-m", "bellis_host.app", "serve", *options],
-            executable=host_exe,
+            host_cmd,
+            executable=executable,
             stdin=subprocess.PIPE,
-            env={**env, "__PYVENV_LAUNCHER__": sys.executable, "BELLIS_LAUNCHER_STDIN": "1"},
+            env={**host_env, **channel_env, "BELLIS_LAUNCHER_STDIN": "1"},
             creationflags=group,
         )
         try:
@@ -424,14 +424,12 @@ def _live(cfg: HostConfig, args: argparse.Namespace) -> int:
         finally:
             assert host.stdin
             host.stdin.close()
-            status = _finish(host, 10)
-            if target:
-                _cleanup_host_cred(target, host.pid)
-            if link_target:
-                _cleanup_host_cred(link_target, host.pid)
+            status = wait_or_kill(host, 10)
+            _cleanup_host_cred(target, host.pid)
+            _cleanup_host_cred(link_target, host.pid)
         return status or wd.returncode
     finally:
-        _finish(wd, 15)  # Allow the Rust peer to finish its OBS batch after Host loss.
+        wait_or_kill(wd, 15)  # Allow the Rust peer to finish its OBS batch after Host loss.
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -439,13 +437,12 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("serve", "live"):
         sub = commands.add_parser(name)
-        sub.add_argument("--config", type=Path)
+        for flag in ("--config", "--llm-config", "--tts-config", "--db", "--telemetry"):
+            sub.add_argument(flag, type=Path)
         sub.add_argument("--permit-cred")
         sub.add_argument("--no-permit-cred", action="store_true")
         sub.add_argument("--link-cred")
         sub.add_argument("--no-link-cred", action="store_true")
-        sub.add_argument("--db", type=Path)
-        sub.add_argument("--telemetry", type=Path)
         sub.add_argument("--no-obs", action="store_true")
         sub.add_argument("--console-port", type=int)
         sub.add_argument("--stage-port", type=int)
@@ -476,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = replace(
             cfg, db_path=args.db or cfg.db_path, enable_obs=cfg.enable_obs and not args.no_obs,
             telemetry_path=args.telemetry or cfg.telemetry_path,
+            llm_config_path=args.llm_config or cfg.llm_config_path,
+            tts_config_path=args.tts_config or cfg.tts_config_path,
         )  # fmt: skip
         if args.console_port is not None:
             cfg = replace(cfg, console=replace(cfg.console, port=args.console_port))
