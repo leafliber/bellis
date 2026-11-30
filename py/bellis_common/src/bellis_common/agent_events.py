@@ -2,13 +2,14 @@
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Final, cast
+from typing import Annotated, Final, cast
 
 from .permit_messages import ReleaseReason, ReleaseVerification
-from .wire_codec import ProtocolError, TaggedModel, WireModel, decode_tagged
+from .wire_codec import IntRange, ProtocolError, TaggedModel, WireModel, decode_tagged
 
 GAME_AGENT_ROLE: Final = "game-agent"
 DEFAULT_GAME_LINK_TARGET: Final = "game-link.bellis"
+MAX_SNAPSHOT_BASE64: Final = 524288
 
 
 class AgentLinkMethods:
@@ -18,6 +19,7 @@ class AgentLinkMethods:
     AGENT_HELLO: Final = "agent.hello"
     HOST_COMMAND: Final = "host.command"
     GAME_EVENT: Final = "game.event"
+    FRAME_SNAPSHOT: Final = "game.frame_snapshot"
 
 
 def positive_count(value: object) -> bool:
@@ -59,6 +61,33 @@ class CommandAck(WireModel):
 
 
 @dataclass(frozen=True, slots=True)
+class FrameSnapshotParams(WireModel):
+    max_long_edge: Annotated[int, IntRange(128, 1280)] = 768
+    jpeg_quality: Annotated[int, IntRange(30, 95)] = 78
+
+
+@dataclass(frozen=True, slots=True)
+class FrameSnapshotResult(WireModel):
+    available: bool
+    frame_number: int = 0
+    width: int = 0
+    height: int = 0
+    media_type: str = ""
+    base64_data: str = ""
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if type(self.available) is not bool or type(self.reason) is not str:
+            raise ProtocolError("invalid snapshot status")
+        for count in (self.frame_number, self.width, self.height):
+            _count(count)
+        if self.media_type not in ("", "image/jpeg", "image/png"):
+            raise ProtocolError("invalid snapshot media type")
+        if type(self.base64_data) is not str or len(self.base64_data) > MAX_SNAPSHOT_BASE64:
+            raise ProtocolError("invalid snapshot payload")
+
+
+@dataclass(frozen=True, slots=True)
 class GoalSet(TaggedModel):
     TAG = "goal_set"
     goal_id: str
@@ -66,10 +95,22 @@ class GoalSet(TaggedModel):
     max_steps: int = 8
     timeout_s: float = 90.0
     trace_id: str | None = None
+    hints: tuple[str, ...] = ()
+    avoid: tuple[str, ...] = ()
+    replace_active: bool = False
 
     def __post_init__(self) -> None:
         _text(self.goal_id)
         _text(self.description)
+        if type(self.replace_active) is not bool:
+            raise ProtocolError("replace_active must be boolean")
+        for constraints in (self.hints, self.avoid):
+            if type(constraints) is not tuple or len(constraints) > 8:
+                raise ProtocolError("expected at most 8 goal constraints")
+            for item in constraints:
+                _text(item)
+                if len(item) > 160 or item != item.strip():
+                    raise ProtocolError("expected a stripped goal constraint of at most 160 chars")
         if self.trace_id is not None:
             _text(self.trace_id)
         if not positive_count(self.max_steps):
@@ -287,8 +328,8 @@ type FastEvent = (
 def parse_slow_command(raw: object) -> SlowCommand:
     if isinstance(raw, dict):
         raw = cast(dict[str, object], raw)
-        if raw.get("type") == GoalSet.TAG and "trace_id" not in raw:
-            raw = {**raw, "trace_id": None}
+        if raw.get("type") == GoalSet.TAG:
+            raw = {"trace_id": None, "hints": [], "avoid": [], "replace_active": False, **raw}
     return decode_tagged(
         raw, (GoalSet, GoalCancel, PacingPause, PacingResume, DecisionResolved), "host.command"
     )

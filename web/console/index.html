@@ -150,6 +150,15 @@
             <button id="btn-task-stop" type="button" disabled>停止任务</button>
           </div>
         </form>
+
+        <form id="game-hint-form" class="pair">
+          <label for="game-hint-text">实时纠偏提示
+            <input id="game-hint-text" type="text" maxlength="160" required>
+          </label>
+          <button id="btn-hint-send" type="submit" disabled>发送纠偏</button>
+          <button id="btn-hint-clear" type="button" disabled>清空提示</button>
+        </form>
+        <ul id="game-hints-list" class="step-list" aria-label="当前纠偏提示" hidden></ul>
       </div>
 
       <div class="game-col live-col">

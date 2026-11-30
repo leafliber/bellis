@@ -160,6 +160,16 @@
     }
 
     const hasTask = Boolean(game.active_goal_id || queued || obj);
+    const hints = s.game_operator_hints || [];
+    setDisabled("btn-hint-send", !game.connected);
+    setDisabled("btn-hint-clear", !hints.length);
+    const hintList = el("game-hints-list");
+    hintList.hidden = !hints.length;
+    hintList.replaceChildren(...hints.map(text => {
+      const item = document.createElement("li");
+      item.textContent = text;
+      return item;
+    }));
     setDisabled("btn-task-start", !live || !game.connected);
     setDisabled("btn-task-stop", !hasTask);
 
@@ -302,6 +312,21 @@
         ? "目标已排队，请切回游戏窗口并松开键鼠（约 2 秒后自动执行）"
         : "目标已下发，正在执行…";
     });
+  });
+
+  el("game-hint-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const input = el("game-hint-text");
+    const original = input.value;
+    if (!original.trim()) return;
+    const result = await runAction(el("btn-hint-send"), () => api("game/hint", {
+      text: original.trim(),
+    }), "已发送纠偏提示");
+    if (result?.ok && input.value === original) input.value = "";
+  });
+
+  el("btn-hint-clear").addEventListener("click", () => {
+    runAction(el("btn-hint-clear"), () => api("game/hint", {clear: true}), "已清空纠偏提示");
   });
 
   el("btn-task-stop").addEventListener("click", () => {

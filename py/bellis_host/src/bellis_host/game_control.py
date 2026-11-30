@@ -1,6 +1,7 @@
 """Authorize and journal game directives from the director and operator."""
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
@@ -52,7 +53,22 @@ def parse_game_directive(
     for value in fields.values():
         if isinstance(value, str):
             value.encode("utf-8")
-    if command == "set_goal":
+    if command in ("set_goal", "replace_goal"):
+        if "replace_active" in fields:
+            raise ValueError("use replace_goal to replace an active goal")
+        fields["replace_active"] = command == "replace_goal"
+        for key in ("hints", "avoid"):
+            items = fields.get(key, [])
+            if not isinstance(items, list):
+                raise ValueError(f"{key} must be an array of strings")
+            cleaned: list[str] = []
+            for item in cast(list[object], items):
+                if not isinstance(item, str):
+                    raise ValueError(f"{key} must contain strings")
+                item.encode("utf-8")
+                if text := item.strip()[:160].rstrip():
+                    cleaned.append(text)
+            fields[key] = cleaned[:8]
         timeout = fields.get("timeout_s", 90.0)
         if not isinstance(timeout, int | float) or not 5 <= timeout <= 180:
             raise ValueError("timeout_s must be between 5 and 180")
@@ -109,6 +125,8 @@ class GameController:
         self._cancel_task: asyncio.Task[None] | None = None
         self._admission = asyncio.Lock()
         self._objective: SessionObjective | None = None
+        self._operator_hints: deque[str] = deque(maxlen=6)
+        self._last_dispatch: dict[str, object] | None = None
         self._paused_for_takeover = False
         self._queued_goal: ev.GoalSet | None = None
         self._queued_tasks: set[asyncio.Task[None]] = set()
@@ -137,8 +155,8 @@ class GameController:
         holder: str = "director",
     ) -> ev.CommandAck:
         start = perf_counter()
-        tid = command.trace_id if isinstance(command, ev.GoalSet) else current_trace_id.get()
-        tid = tid or new_trace_id()
+        tid = command.trace_id if isinstance(command, ev.GoalSet) else None
+        tid = tid or current_trace_id.get() or new_trace_id()
         if isinstance(command, ev.GoalSet) and command.trace_id is None:
             command = replace(command, trace_id=tid)
         accepted, reason = False, ""
@@ -150,18 +168,22 @@ class GameController:
             reason = str(exc) if isinstance(exc, SafetyError) else type(exc).__name__
             raise
         finally:
+            self._last_dispatch = {
+                "command": command.TAG,
+                "accepted": accepted,
+                "reason": reason,
+            }
+            goal_id = getattr(command, "goal_id", None)
+            if goal_id is not None:
+                self._last_dispatch["goal_id"] = goal_id
             if self._telemetry:
-                goal_id = getattr(command, "goal_id", None)
                 self._telemetry.record_elapsed(
                     "game.dispatch",
                     start,
                     tid,
                     ok=accepted,
-                    command=command.TAG,
                     source=source.value,
-                    accepted=accepted,
-                    reason=reason,
-                    **({"goal_id": goal_id} if goal_id else {}),
+                    **self._last_dispatch,
                 )
 
     async def _dispatch(
@@ -172,6 +194,13 @@ class GameController:
                 raise ch.ChannelError("closed", "game-agent is not connected")
             if self._closed:
                 raise SafetyError("closed")
+            if isinstance(command, ev.GoalSet) and self._operator_hints:
+                merged = dict.fromkeys((*command.hints, *self._operator_hints))
+                # Preserve order, reserving room for every distinct operator correction.
+                optional = [text for text in merged if text not in self._operator_hints]
+                for text in optional[8 - len(set(self._operator_hints)) :]:
+                    del merged[text]
+                command = replace(command, hints=tuple(merged))
             stopping = isinstance(command, ev.GoalCancel | ev.PacingPause)
             caps = frozenset({"game.stop" if stopping else "game.control"})
             request = IntentRequest(
@@ -205,6 +234,29 @@ class GameController:
                 self._paused_for_takeover = False
                 self.halt_auto_continue()
             return ack
+
+    async def dispatch_directive(
+        self, raw_game: object, observed: ev.DecisionNeeded | None
+    ) -> ev.CommandAck | None:
+        if raw_game is None:
+            return None
+        if not isinstance(raw_game, dict):
+            return ev.CommandAck(False, "invalid_game_directive")
+        fields = cast(dict[str, object], raw_game)
+        try:
+            if fields.get("command") == "resolve_decision":
+                pending = self.link.pending_decision
+                if pending is None:
+                    return ev.CommandAck(False, "no_pending_decision")
+                if pending != observed:
+                    return ev.CommandAck(False, "decision_mismatch")
+            command = parse_game_directive(fields, pending_decision=observed)
+        except ValueError:
+            return ev.CommandAck(False, "invalid_game_directive")
+        try:
+            return await self.dispatch(command, source=IntentSource.AGENT, holder="director")
+        except (SafetyError, ch.ChannelError, ch.RpcError, ProtocolError) as exc:
+            return ev.CommandAck(False, str(exc) or type(exc).__name__)
 
     async def resolve_decision(
         self,
@@ -247,9 +299,24 @@ class GameController:
         return self._objective
 
     def clear_objective(self) -> None:
+        self.clear_operator_hints()
         self._paused_for_takeover = False
         self._objective = None
         self._queued_goal = None
+
+    def add_operator_hint(self, text: str) -> tuple[str, ...]:
+        hint = text.strip()[:160].rstrip()
+        if not hint:
+            raise ValueError("operator hint must be non-empty")
+        hint.encode("utf-8")
+        self._operator_hints.append(hint)
+        return self.operator_hints()
+
+    def clear_operator_hints(self) -> None:
+        self._operator_hints.clear()
+
+    def operator_hints(self) -> tuple[str, ...]:
+        return tuple(self._operator_hints)
 
     def queue_goal(self, goal: ev.GoalSet) -> ev.GoalSet:
         if not self.link.connected:
@@ -319,6 +386,8 @@ class GameController:
             self._paused_for_takeover = recoverable
             self.halt_auto_continue()
         elif isinstance(event, ev.GoalStuck):
+            if event.reason == "cancelled" and event.detail == "replaced":
+                return
             self._paused_for_takeover = False
             self.halt_auto_continue()
 
@@ -345,6 +414,8 @@ class GameController:
             "permit_armed": bool(self._permit_armed and self._permit_armed()),
             "objective": self.objective_snapshot(),
             "events": [event.to_dict() for event in events],
+            **({"operator_hints": list(self._operator_hints)} if self._operator_hints else {}),
+            **({"last_dispatch": self._last_dispatch} if self._last_dispatch else {}),
         }
 
     async def close(self) -> None:

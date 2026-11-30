@@ -14,8 +14,9 @@ from bellis_common.permit_messages import Empty, InputReleasedParams, Producer
 from bellis_common.telemetry import JsonlTelemetry
 from bellis_common.wire_codec import ProtocolError
 
+from bellis_game.io import FrameRingTornError, RingFrame
 from bellis_game.io.protocol import ActionReceiptParams
-from bellis_game.perception import GameProfile
+from bellis_game.perception import GameProfile, encode_frame
 from bellis_game.skills import ActionExecutor, FrameReader
 
 from .agent import FastLoop, LoopConfig, LoopControl, LoopCore, VisionModel, VoiceMonitor
@@ -100,6 +101,7 @@ class GameSession:
         self._guards = SessionGuards()
         self._executor: ActionExecutor | None = None
         self._control: LoopControl | None = None
+        self._active_task: asyncio.Task[None] | None = None
         self._goal_id: str | None = None
         self._peer: ch.RpcPeer | None = None
         self._hello_done = False
@@ -185,6 +187,7 @@ class GameSession:
             self._goals = await stack.enter_async_context(asyncio.TaskGroup())
             stack.callback(self._cancel_goal)
             stack.callback(peer.handle(Methods.HOST_COMMAND, self._handle_command))
+            stack.callback(peer.handle(Methods.FRAME_SNAPSHOT, self._handle_frame_snapshot))
             stack.callback(peer.handle(Methods.LLM_ROUTE_SET, self._handle_llm_route))
             stack.callback(peer.handle(Methods.LLM_HEALTH_RESET, self._handle_llm_reset))
             if setter := getattr(self._vlm, "set_status_callback", None):
@@ -248,21 +251,72 @@ class GameSession:
         if self._control:
             self._control.cancel("host_disconnected")
 
-    def _handle_command(self, raw: object) -> dict[str, object]:
+    async def _handle_frame_snapshot(self, raw: object) -> dict[str, object]:
+        try:
+            params = ev.FrameSnapshotParams.from_dict(raw)
+        except ProtocolError as exc:
+            raise ch.RpcError(ch.RpcErrorCode.INVALID_PARAMS, str(exc)) from exc
+        try:
+            frame = self._frames.read_latest()
+        except FrameRingTornError:
+            return ev.FrameSnapshotResult(False, reason="torn_frame").to_dict()
+        if frame is None:
+            return ev.FrameSnapshotResult(False, reason="no_frame").to_dict()
+        # Encode the copied pixels off the heartbeat loop.
+        result = await asyncio.to_thread(self._encode_snapshot, frame, params)
+        return result.to_dict()
+
+    @staticmethod
+    def _encode_snapshot(
+        frame: RingFrame, params: ev.FrameSnapshotParams
+    ) -> ev.FrameSnapshotResult:
+        for edge, quality in (
+            (params.max_long_edge, params.jpeg_quality),
+            (min(640, params.max_long_edge), 55),
+        ):
+            image = encode_frame(
+                frame,
+                max_long_edge=edge,
+                image_format="jpeg",
+                jpeg_quality=quality,
+                overlay_grid=False,
+            )
+            if len(image.base64_data) <= ev.MAX_SNAPSHOT_BASE64:
+                return ev.FrameSnapshotResult(
+                    True,
+                    frame.frame_number,
+                    image.transform.encoded_width,
+                    image.transform.encoded_height,
+                    image.media_type,
+                    image.base64_data,
+                )
+        return ev.FrameSnapshotResult(False, reason="oversized")
+
+    async def _handle_command(self, raw: object) -> dict[str, object]:
         try:
             cmd = ev.parse_slow_command(raw)
         except ProtocolError as exc:
             raise ch.RpcError(ch.RpcErrorCode.INVALID_PARAMS, str(exc)) from exc
-        ack = self._apply_command(cmd)
+        ack = await self._apply_command(cmd)
         _observe(self._on_command, cmd, ack)
         return ack.to_dict()
 
-    def _apply_command(self, cmd: ev.SlowCommand) -> ev.CommandAck:
-        if self._closed or self._goals is None:
+    async def _apply_command(self, cmd: ev.SlowCommand) -> ev.CommandAck:
+        goals = self._goals
+        if self._closed or goals is None:
             return ev.CommandAck(False, "closed")
         if isinstance(cmd, ev.GoalSet):
             if self._control:
-                return ev.CommandAck(False, "busy")
+                if not cmd.replace_active or self._control.cancelled:
+                    return ev.CommandAck(False, "busy")
+                assert self._active_task is not None
+                control = self._control
+                control.cancel("replaced")
+                _, pending = await asyncio.wait((self._active_task,), timeout=1.5)
+                if pending or self._control or control.cancel_reason != "replaced":
+                    return ev.CommandAck(False, "busy")
+                if self._closed or self._goals is not goals:
+                    return ev.CommandAck(False, "closed")
             producer = self._next_producer()
             self._executor = ActionExecutor(self._core, self._frames, self._profile, producer)
             loop = FastLoop(
@@ -277,7 +331,7 @@ class GameSession:
             if self._paused:
                 self._control.pause()
             self._goal_id = cmd.goal_id
-            self._goals.create_task(self._run_goal(cmd, loop, self._control))
+            self._active_task = goals.create_task(self._run_goal(cmd, loop, self._control))
         elif isinstance(cmd, ev.GoalCancel | ev.DecisionResolved):
             if self._control is None:
                 return ev.CommandAck(False, "idle")
@@ -302,7 +356,8 @@ class GameSession:
         except Exception as exc:
             outcome = ev.GoalStuck(goal.goal_id, "loop_error", type(exc).__name__, 0, None)
         finally:
-            self._control = self._executor = self._goal_id = None
+            if self._goal_id == goal.goal_id:
+                self._control = self._executor = self._goal_id = self._active_task = None
         self._emit_event(outcome)
 
     def _send_event(self, event: ev.StepProgress | ev.FastEvent) -> None:

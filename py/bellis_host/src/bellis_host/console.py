@@ -8,11 +8,9 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from bellis_common.agent_events import GoalSet
-from bellis_common.channel import ChannelError
-
 from .audience import AudienceHub, VoteSnapshot
 from .bilibili import BilibiliDanmakuClient
+from .console_game import GameConsoleApi
 from .console_http import (
     ASSETS,
     ConsoleSessionAuth,
@@ -26,7 +24,7 @@ from .console_http import ConsoleConfig as ConsoleConfig
 from .console_llm import handle_llm_api
 from .console_tts import handle_tts_api
 from .director import SlowDirector
-from .game_control import GameController, parse_game_directive
+from .game_control import GameController
 from .game_permit import HostGamePermit
 from .llm_manager import HostLlmManager
 from .memory import PublicMemoryService, handle_memory_api
@@ -80,6 +78,7 @@ class ConsoleServer:
             bilibili=bilibili,
             vts=vts,
         )
+        self._game_api = GameConsoleApi(game, game_permit, director, safety, self.preflight)
         self._unmute_stage = on_unmute_stage
         self.audience = audience or (director and director.audience)
         self._obs, self.config = on_emergency_obs, config
@@ -168,6 +167,27 @@ class ConsoleServer:
             },
         }
 
+    def _status(self) -> Data:
+        vote = self.audience and self.audience.active_vote()
+        return {
+            **asdict(self.safety.snapshot()),
+            "llm_status": self.llm_manager.status_summary() if self.llm_manager else None,
+            "tts_status": self.tts_manager.status_summary() if self.tts_manager else None,
+            "unknown_intents": self._unknown_intents_payload(),
+            "game_permit": asdict(self.game_permit.snapshot()) if self.game_permit else None,
+            "game_operator_hints": list(self.game.operator_hints()) if self.game else [],
+            "game_link": asdict(self.game.link.snapshot()) if self.game else None,
+            "game_objective": self.game.objective_snapshot() if self.game else None,
+            "game_queued_goal": self.game.queued_goal_snapshot() if self.game else None,
+            "stage_connected": bool(self.stage and self.stage.connected),
+            "bilibili": asdict(self.bilibili.snapshot()) if self.bilibili else None,
+            "vts": asdict(self.vts.snapshot()) if self.vts else None,
+            "obs_connected": self.preflight.obs.connected if self.preflight.obs else None,
+            "pending_danmaku": self.audience.pending_count() if self.audience else 0,
+            "active_vote": vote and asdict(vote),
+            "recent_heard": self.speech.recent_heard() if self.speech else (),
+        }
+
     async def _api(self, method: str, path: str, data: Data) -> Data:
         if path in {"/api/memories", "/api/memories/delete"}:
             return handle_memory_api(self.memory, method, path, data)
@@ -178,24 +198,7 @@ class ConsoleServer:
         if method == "GET" and path == "/api/preflight":
             return (await self.preflight.check()).to_dict()
         if method == "GET" and path == "/api/status":
-            vote = self.audience and self.audience.active_vote()
-            return {
-                **asdict(self.safety.snapshot()),
-                "llm_status": self.llm_manager.status_summary() if self.llm_manager else None,
-                "tts_status": self.tts_manager.status_summary() if self.tts_manager else None,
-                "unknown_intents": self._unknown_intents_payload(),
-                "game_permit": asdict(self.game_permit.snapshot()) if self.game_permit else None,
-                "game_link": asdict(self.game.link.snapshot()) if self.game else None,
-                "game_objective": self.game.objective_snapshot() if self.game else None,
-                "game_queued_goal": self.game.queued_goal_snapshot() if self.game else None,
-                "stage_connected": bool(self.stage and self.stage.connected),
-                "bilibili": asdict(self.bilibili.snapshot()) if self.bilibili else None,
-                "vts": asdict(self.vts.snapshot()) if self.vts else None,
-                "obs_connected": self.preflight.obs.connected if self.preflight.obs else None,
-                "pending_danmaku": self.audience.pending_count() if self.audience else 0,
-                "active_vote": vote and asdict(vote),
-                "recent_heard": self.speech.recent_heard() if self.speech else (),
-            }
+            return self._status()
         if method != "POST":
             raise HttpError(405)
         controls = self.director or self.speech
@@ -211,16 +214,8 @@ class ConsoleServer:
             return {"ok": True, "muted": False}
         if path == "/api/intents/resolve":
             return self._resolve_intent_api(data)
-        if path in {"/api/game/arm", "/api/game/disarm"}:
-            return await self._game_permit_api(path, data)
-        if path == "/api/game/auto-resume":
-            return self._game_auto_resume_api(data)
-        if path == "/api/game/decision":
-            return await self._game_decision_api(data)
-        if path in {"/api/game/goal", "/api/game/cancel", "/api/game/pause", "/api/game/resume"}:
-            return await self._game_command(path.rsplit("/", 1)[1], data)
-        if path == "/api/game/objective":
-            return await self._game_objective_api(data)
+        if path.startswith("/api/game/"):
+            return await self._game_api.handle(path, data)
         if path == "/api/control/live":
             report = await self.preflight.check()
             if not report.live_ok:
@@ -286,164 +281,6 @@ class ConsoleServer:
         else:
             raise HttpError(404)
         return {"ok": True}
-
-    async def _game_permit_api(self, path: str, data: Data) -> Data:
-        if self.game_permit is None:
-            raise HttpError(503)
-        if path == "/api/game/arm":
-            if not self.game_permit.connected:
-                raise HttpError(503)
-            if data.keys() - {"wait_for_focus", "settle_s"}:
-                raise HttpError(400)
-            wait_focus = data.get("wait_for_focus", False)
-            raw_settle = data.get("settle_s", 2.0)
-            if type(wait_focus) is not bool or not (
-                type(raw_settle) is int or type(raw_settle) is float
-            ):
-                raise HttpError(400)
-            if self.safety.snapshot().mode != HostMode.LIVE:
-                raise HttpError(409, "arming game input requires LIVE")
-            report = await self.preflight.check()
-            if not self.game_permit.connected:
-                raise HttpError(503)
-            if any(i.code == "unresolved_unknown_intents" for i in report.failed("live")):
-                raise HttpError(409, "unresolved_unknown_intents")
-            if not report.game_ok:
-                raise HttpError(409, "preflight_failed", {"preflight": report.to_dict()})
-            try:
-                status, token = await self.game_permit.request_arm(
-                    actor="operator", wait_for_focus=wait_focus, settle_s=float(raw_settle)
-                )
-            except ChannelError:
-                raise HttpError(503) from None
-            if status == "armed" and wait_focus and self.game is not None:
-                if (queued := self.game.take_queued_goal()) is not None:
-                    self.game.dispatch_queued(queued)
-                elif self.director is not None and self.game.resume_objective_after_takeover():
-                    self.director.notify_objective_resumed()
-            if wait_focus:
-                return {"ok": True, "status": status, "token": token}
-            return {"ok": True, "token": token}
-        if self.game is not None:
-            self.game.clear_queued_goal()
-        token = await self.game_permit.disarm_input(
-            reason=require_text(data, "reason", "operator_disarm")
-        )
-        return {"ok": True, "token": token}
-
-    def _game_auto_resume_api(self, data: Data) -> Data:
-        if self.game_permit is None:
-            raise HttpError(503)
-        if data.keys() - {"enabled", "idle_s"}:
-            raise HttpError(400)
-        enabled = data.get("enabled")
-        raw_idle = data.get("idle_s")
-        if type(enabled) is not bool:
-            raise HttpError(400)
-        idle_s: float | None = None
-        if raw_idle is not None:
-            if type(raw_idle) is int or type(raw_idle) is float:
-                idle_s = float(raw_idle)
-            else:
-                raise HttpError(400)
-        active, wait_s = self.game_permit.set_auto_resume(enabled, idle_s=idle_s)
-        return {"ok": True, "auto_resume": active, "auto_resume_idle_s": wait_s}
-
-    async def _game_decision_api(self, data: Data) -> Data:
-        if self.game is None:
-            raise HttpError(503)
-        index, reason = data.get("chosen_index"), data.get("reason", "")
-        if (
-            data.keys() - {"chosen_index", "decision_id", "reason"}
-            or type(index) is not int
-            or not isinstance(reason, str)
-        ):
-            raise HttpError(400)
-        decision_id = require_text(data, "decision_id") if "decision_id" in data else None
-        reason.encode("utf-8")
-        try:
-            ack = await self.game.resolve_decision(
-                index,
-                decision_id=decision_id,
-                reason=reason,
-                source=IntentSource.OPERATOR,
-                holder="operator",
-            )
-        except ChannelError:
-            raise HttpError(503) from None
-        return {"ok": ack.accepted, "reason": ack.reason}
-
-    async def _game_objective_api(self, data: Data) -> Data:
-        if self.game is None:
-            raise HttpError(503)
-        allowed = {"description", "auto_continue", "max_auto_steps", "clear", "cancel_active"}
-        if data.keys() - allowed:
-            raise HttpError(400)
-        desc = data.get("description", "")
-        if data.get("clear") is True or (isinstance(desc, str) and not desc.strip()):
-            self.game.clear_objective()
-            if data.get("cancel_active") is True:
-                await self.game.cancel_for_stop("operator_stop")
-            return {"ok": True, "objective": None}
-        auto_continue = data.get("auto_continue", True)
-        max_auto = data.get("max_auto_steps", 12)
-        if type(auto_continue) is not bool or type(max_auto) is not int:
-            raise HttpError(400)
-        self.game.clear_queued_goal()
-        obj = self.game.set_objective(
-            require_text(data, "description"),
-            auto_continue=auto_continue,
-            max_auto_steps=max_auto,
-        )
-        if (
-            obj.auto_continue
-            and self.director is not None
-            and self.game_permit is not None
-            and self.game_permit.armed
-            and self.game.link.connected
-            and self.game.link.snapshot().active_goal_id is None
-        ):
-            self.director.notify_objective_resumed()
-        return {"ok": True, "objective": asdict(obj)}
-
-    async def _game_command(self, action: str, data: Data) -> Data:
-        if self.game is None:
-            raise HttpError(503)
-        if action == "goal":
-            if data.keys() - {"description", "max_steps", "timeout_s", "wait_for_arm"}:
-                raise HttpError(400)
-            wait_for_arm = data.get("wait_for_arm", False)
-            if type(wait_for_arm) is not bool:
-                raise HttpError(400)
-            fields = {k: v for k, v in data.items() if k != "wait_for_arm"}
-            command = parse_game_directive({"command": "set_goal", **fields})
-            if (
-                wait_for_arm
-                and isinstance(command, GoalSet)
-                and self.game_permit is not None
-                and not self.game_permit.armed
-                and self.game_permit.snapshot().arm_pending
-            ):
-                try:
-                    self.game.queue_goal(command)
-                except ChannelError:
-                    raise HttpError(503) from None
-                return {"ok": True, "goal_id": command.goal_id, "queued": True}
-        else:
-            if data.keys() - {"reason"}:
-                raise HttpError(400)
-            name = {"cancel": "cancel_goal", "pause": "pause_pacing", "resume": "resume_pacing"}
-            command = parse_game_directive(
-                {"command": name[action], "reason": data.get("reason", f"operator_{action}")}
-            )
-        try:
-            ack = await self.game.dispatch(command, source=IntentSource.OPERATOR, holder="operator")
-        except ChannelError:
-            raise HttpError(503) from None
-        result: Data = {"ok": ack.accepted, "reason": ack.reason}
-        if isinstance(command, GoalSet):
-            result["goal_id"] = command.goal_id
-        return result
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()

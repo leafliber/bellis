@@ -86,6 +86,7 @@ class HostGameLink:
         self._current_step = 0
         self._max_steps = 0
         self._recent_steps: deque[dict[str, object]] = deque(maxlen=8)
+        self._progress_goal: ev.GoalSet | None = None
         self.last_event: ev.FastEvent | None = None
         self._paused = self._closed = False
         self._on_llm_status = on_llm_status
@@ -248,6 +249,28 @@ class HostGameLink:
         async with self._llm_lock:
             return await self._llm_request(Methods.LLM_HEALTH_RESET, {})
 
+    async def request_frame_snapshot(
+        self, *, max_long_edge: int = 768, jpeg_quality: int = 78
+    ) -> ev.FrameSnapshotResult | None:
+        peer = self._peer
+        if peer is None or not self.connected:
+            return None
+        try:
+            params = ev.FrameSnapshotParams(max_long_edge, jpeg_quality)
+            raw = await peer.request(Methods.FRAME_SNAPSHOT, params.to_dict())
+            result = ev.FrameSnapshotResult.from_dict(raw)
+            return result if result.available and self._peer is peer else None
+        except (ch.ChannelError, ch.RpcError, ProtocolError, TimeoutError):
+            return None
+
+    def _start_progress(self, goal: ev.GoalSet) -> None:
+        if self._progress_goal is not goal:
+            self._progress_goal = goal
+            self._phase = "starting"
+            self._current_step = 0
+            self._max_steps = goal.max_steps
+            self._recent_steps.clear()
+
     def _receive_event(self, raw: object) -> None:
         if not self.connected:
             return
@@ -256,9 +279,10 @@ class HostGameLink:
         except ProtocolError:
             return
         if isinstance(event, ev.StepProgress):
-            active = self._goal and self._goal.goal_id == event.goal_id
-            starting = self._pending_goal and self._pending_goal.goal_id == event.goal_id
-            if active or starting:
+            for goal in (self._goal, self._pending_goal):
+                if goal is None or goal.goal_id != event.goal_id:
+                    continue
+                self._start_progress(goal)
                 self._phase = event.phase
                 self._current_step = event.step
                 self._max_steps = event.max_steps
@@ -272,6 +296,7 @@ class HostGameLink:
                             "observation": event.observation[:140],
                         }
                     )
+                break
             return
         self.last_event = event
         if isinstance(event, ev.GameVoiceChanged):
@@ -283,15 +308,21 @@ class HostGameLink:
         starting = self._pending_goal and self._pending_goal.goal_id == event.goal_id
         if isinstance(event, ev.GoalCompleted | ev.GoalStuck | ev.ControlReleased):
             self._last_outcome = event
-            self._phase = "idle"
+            if active or starting:
+                self._phase = "idle"
+                self._progress_goal = None
             if active:
                 self._goal = None
-            if starting:
+            if starting and not (
+                active and self._pending_goal and self._pending_goal.replace_active
+            ):
                 self._pending_goal = None
             if self._pending_decision and self._pending_decision.goal_id == event.goal_id:
                 self._pending_decision = None
         elif active or starting:
             if isinstance(event, ev.DecisionNeeded):
+                if starting and self._pending_goal and not active:
+                    self._start_progress(self._pending_goal)
                 self._pending_decision = event
                 self._phase = "decision_wait"
             elif isinstance(event, ev.SceneObserved):
@@ -315,6 +346,7 @@ class HostGameLink:
         self._phase = "idle"
         self._current_step = self._max_steps = 0
         self._recent_steps.clear()
+        self._progress_goal = None
         self._paused = False
         self.llm_status = self.synced_route = None
         if self._on_llm_status:
@@ -330,6 +362,7 @@ class HostGameLink:
             self._pending_goal = command if isinstance(command, ev.GoalSet) else None
             if self._pending_goal and self._goal is None:
                 self._pending_decision = None
+            previous_decision = self._pending_decision
             try:
                 reply = await peer.request(Methods.HOST_COMMAND, command.to_dict())
                 ack = ev.CommandAck.from_dict(reply)
@@ -349,10 +382,12 @@ class HostGameLink:
                 if ack.accepted:
                     if self._pending_goal:
                         self._goal = self._pending_goal
-                        self._phase = "starting"
-                        self._current_step = 0
-                        self._max_steps = self._pending_goal.max_steps
-                        self._recent_steps.clear()
+                        self._start_progress(self._goal)
+                        if pending and (
+                            pending.goal_id != self._goal.goal_id
+                            or (self._goal.replace_active and pending is previous_decision)
+                        ):
+                            self._pending_decision = None
                     elif isinstance(command, (ev.PacingPause, ev.PacingResume)):
                         self._paused = isinstance(command, ev.PacingPause)
                 return ack
