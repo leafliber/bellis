@@ -28,8 +28,9 @@ from .director_llm import IntentScanner as IntentScanner
 from .director_llm import LlmStreamer as LlmStreamer
 from .director_llm import RoutedDirectorLlm as RoutedDirectorLlm
 from .director_llm import build_messages as build_messages
-from .director_llm import read_intent, should_attach_vision
+from .director_llm import extract_game_tip, read_intent, should_attach_vision
 from .game_control import GameController
+from .game_knowledge import GameKnowledgeService
 from .memory import PublicMemoryService
 from .safety import HostMode, SafetyCore
 from .speech import SpeechArbiter, SpeechRequest
@@ -55,6 +56,7 @@ class SlowDirector:
         llm: LlmStreamer, *, config: DirectorConfig = _DEFAULT_CONFIG,
         game: GameController | None = None,
         memory: PublicMemoryService | None = None,
+        knowledge: GameKnowledgeService | None = None,
         vts: VtsClient | None = None,
         telemetry: JsonlTelemetry | None = None,
     ):  # fmt: skip
@@ -62,9 +64,9 @@ class SlowDirector:
         self.safety, self.audience, self.speech = safety, audience, speech
         self.llm, self.config = llm, config
         self.game = game
-        self.memory = memory
+        self.memory, self.knowledge = memory, knowledge
         self.vts = vts
-        self._game_events: deque[FastEvent] = deque(maxlen=8)
+        self._game_events: deque[tuple[str | None, FastEvent]] = deque(maxlen=8)
         self._events_lock = Lock()
         self._vote_ended = False
         self._objective_resumed = self._operator_hint = False
@@ -103,7 +105,8 @@ class SlowDirector:
         if isinstance(event, SceneObserved | StepProgress):
             return True
         with self._events_lock:
-            self._game_events.append(event)
+            gid = self.game.link.snapshot().game_id if self.game else None
+            self._game_events.append((gid, event))
         self._idle_streak = 0
         self._wake_if_live()
         return True
@@ -113,7 +116,7 @@ class SlowDirector:
             return True
         with self._events_lock:
             return any(
-                isinstance(event, DecisionNeeded | ControlReleased) for event in self._game_events
+                isinstance(e, DecisionNeeded | ControlReleased) for _, e in self._game_events
             )
 
     def notify_vote_ended(self) -> None:
@@ -250,7 +253,8 @@ class SlowDirector:
         start, trace_id = time.perf_counter(), new_trace_id()
         candidates = self.audience.drain_candidates()
         with self._events_lock:
-            events = tuple(self._game_events)
+            gid = self.game.link.snapshot().game_id if self.game else None
+            events = tuple(e for game_id, e in self._game_events if gid is None or game_id == gid)
             self._game_events.clear()
         token = current_trace_id.set(trace_id)
         try:
@@ -322,8 +326,14 @@ class SlowDirector:
                     for item in recalled
                 ]
         viewers = {c.candidate_id: c.viewer_name for c in candidates}
+        gid = self.game.grounded_game_id(trigger, events, bool(candidates)) if self.game else None
 
         def remember(obj: dict[str, object], reply_to: str | None = None) -> None:
+            if gid and self.knowledge and self.game and (tip := extract_game_tip(obj)):
+                snap = self.game.link.snapshot()
+                if snap.connected and snap.game_id == gid:
+                    with suppress(StoreError, ValueError):
+                        self.knowledge.learn(gid, tip[0], kind=tip[1], source="director")
             value = obj.get("memory")
             if self.memory and isinstance(value, str) and value.strip():
                 # Playback is already complete even if the optional journal write fails.
@@ -382,7 +392,7 @@ class SlowDirector:
                     if image is None:
                         break
                     continue
-                action_fields = obj.keys() - {"game", "memory", "emotion"}
+                action_fields = obj.keys() - {"game", "memory", "emotion", "game_tip"}
                 if playback and action_fields <= {"action", "replyTo", "text"}:
                     if reply != scanner.reply_to or obj.get("text") != scanner.text:
                         raise ValueError("inconsistent speech intent")

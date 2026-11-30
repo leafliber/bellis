@@ -15,9 +15,15 @@ from bellis_common.permit import FATAL_VERIFICATIONS, ReleaseReason
 from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_id
 from bellis_common.wire_codec import ProtocolError
 
-from .game_link import HostGameLink
+from .game_knowledge import (
+    GameKnowledge,
+    GameKnowledgeService,
+    WorkingBlackboard,
+    merge_goal_knowledge,
+)
+from .game_link import GameLinkSnapshot, HostGameLink
 from .safety import EmergencySummary, HostMode, IntentRequest, SafetyCore, SafetyError
-from .store import HostStore, IntentSource, IntentState
+from .store import HostStore, IntentSource, IntentState, StoreError
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +122,7 @@ class GameController:
         *,
         permit_armed: Callable[[], bool] | None = None,
         telemetry: JsonlTelemetry | None = None,
+        knowledge: GameKnowledgeService | None = None,
     ):
         self._telemetry = telemetry
         self._safety, self._store, self.link = safety, store, link
@@ -125,6 +132,9 @@ class GameController:
         self._cancel_task: asyncio.Task[None] | None = None
         self._admission = asyncio.Lock()
         self._objective: SessionObjective | None = None
+        self._knowledge = knowledge
+        self._blackboard = WorkingBlackboard()
+        self._working_game_id: str | None = None
         self._operator_hints: deque[str] = deque(maxlen=6)
         self._last_dispatch: dict[str, object] | None = None
         self._paused_for_takeover = False
@@ -194,13 +204,9 @@ class GameController:
                 raise ch.ChannelError("closed", "game-agent is not connected")
             if self._closed:
                 raise SafetyError("closed")
-            if isinstance(command, ev.GoalSet) and self._operator_hints:
-                merged = dict.fromkeys((*command.hints, *self._operator_hints))
-                # Preserve order, reserving room for every distinct operator correction.
-                optional = [text for text in merged if text not in self._operator_hints]
-                for text in optional[8 - len(set(self._operator_hints)) :]:
-                    del merged[text]
-                command = replace(command, hints=tuple(merged))
+            if isinstance(command, ev.GoalSet):
+                entries = self._recall(self._game_snapshot(), [command.description, *command.hints])
+                command = merge_goal_knowledge(command, self._operator_hints, entries)
             stopping = isinstance(command, ev.GoalCancel | ev.PacingPause)
             caps = frozenset({"game.stop" if stopping else "game.control"})
             request = IntentRequest(
@@ -229,6 +235,8 @@ class GameController:
                 result=ack.to_dict(),
                 error=None if ack.accepted else ack.reason,
             )
+            if ack.accepted and isinstance(command, ev.GoalSet):
+                self._blackboard.on_goal_dispatched(command.description)
             if isinstance(command, ev.GoalCancel) and source == IntentSource.OPERATOR:
                 self._queued_goal = None
                 self._paused_for_takeover = False
@@ -296,9 +304,11 @@ class GameController:
         self._objective = SessionObjective(
             description.strip(), auto_continue=auto_continue, max_auto_steps=max_auto_steps
         )
+        self._blackboard.clear()
         return self._objective
 
     def clear_objective(self) -> None:
+        self._blackboard.clear()
         self.clear_operator_hints()
         self._paused_for_takeover = False
         self._objective = None
@@ -366,6 +376,10 @@ class GameController:
         return obj.auto_continue and self.link.snapshot().active_goal_id is None
 
     def on_game_event(self, event: ev.FastEvent) -> None:
+        if isinstance(event, ev.GoalCompleted | ev.GoalStuck):
+            snap = self._game_snapshot()
+            desc = snap.active_goal_description if snap.active_goal_id == event.goal_id else None
+            self._blackboard.on_event(event, desc)
         obj = self._objective
         if obj is None:
             return
@@ -408,12 +422,55 @@ class GameController:
     def voice_busy(self) -> bool:
         return self.link.voice_busy
 
+    def _game_snapshot(self) -> GameLinkSnapshot:
+        snap = self.link.snapshot()
+        if snap.game_id and snap.game_id != self._working_game_id:
+            self._working_game_id = snap.game_id
+            self._blackboard.clear()
+        return snap
+
+    def _recall(self, snap: GameLinkSnapshot, texts: Sequence[str]) -> tuple[GameKnowledge, ...]:
+        if self._knowledge and snap.game_id:
+            queries = [
+                self._objective.description if self._objective else "",
+                snap.active_goal_description or "",
+                *texts,
+                *snap.recent_narrative,
+            ]
+            with suppress(StoreError):
+                return self._knowledge.recall(snap.game_id, query_texts=queries)
+        return ()
+
+    def grounded_game_id(
+        self, trigger: str, events: Sequence[ev.FastEvent], has_viewers: bool
+    ) -> str | None:
+        snap = self._game_snapshot()
+        if trigger == "idle" or not snap.connected:
+            return None
+        playing = self._objective or snap.active_goal_id or self._blackboard.last_stuck
+        if (
+            trigger == "operator_hint"
+            or (has_viewers and playing)
+            or any(isinstance(event, ev.GoalCompleted | ev.GoalStuck) for event in events)
+        ):
+            return snap.game_id
+        return None
+
     def director_context(self, events: Sequence[ev.FastEvent]) -> dict[str, object]:
+        snap = self._game_snapshot()
+        observations = [event.to_dict() for event in events]
+        texts = [v for event in observations for v in event.values() if isinstance(v, str)]
+        knowledge = [
+            {"content": k.content, "kind": k.kind, "source": k.source}
+            for k in self._recall(snap, texts)
+        ]
         return {
-            "snapshot": asdict(self.link.snapshot()),
+            "snapshot": asdict(snap),
             "permit_armed": bool(self._permit_armed and self._permit_armed()),
             "objective": self.objective_snapshot(),
-            "events": [event.to_dict() for event in events],
+            "events": observations,
+            **({"working_state": bb} if (bb := self._blackboard.snapshot()) else {}),
+            **({"knowledge": knowledge} if knowledge else {}),
             **({"operator_hints": list(self._operator_hints)} if self._operator_hints else {}),
             **({"last_dispatch": self._last_dispatch} if self._last_dispatch else {}),
         }

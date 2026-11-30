@@ -156,9 +156,23 @@
             <input id="game-hint-text" type="text" maxlength="160" required>
           </label>
           <button id="btn-hint-send" type="submit" disabled>发送纠偏</button>
+          <label><input type="checkbox" id="game-hint-save-long"><span>同时记为本游戏长期经验</span></label>
           <button id="btn-hint-clear" type="button" disabled>清空提示</button>
         </form>
         <ul id="game-hints-list" class="step-list" aria-label="当前纠偏提示" hidden></ul>
+        <details class="debug-drawer" id="game-knowledge">
+          <summary>游戏长期经验</summary>
+          <form id="game-knowledge-form" class="pair">
+            <label>游戏 ID<input id="knowledge-game-id" required maxlength="64"></label>
+            <label>类型<select id="knowledge-kind">
+              <option value="tip">提示</option><option value="avoid">避开</option>
+            </select></label>
+            <label>经验内容<input id="knowledge-content" required maxlength="120"></label>
+            <button type="submit" id="add-game-knowledge">添加经验</button>
+          </form>
+          <button type="button" id="refresh-game-knowledge">刷新</button>
+          <ul id="game-knowledge-list" aria-live="polite"></ul>
+        </details>
       </div>
 
       <div class="game-col live-col">

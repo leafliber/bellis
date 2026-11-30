@@ -39,6 +39,26 @@ def clean_memory_text(text: str, max_chars: int) -> str:
     return sanitize_text(text, max_chars)
 
 
+_TRANSIENT = re.compile(
+    r"按钮.{0,8}(?:无响应|没反应|点不动)|(?:正在|还在)(?:加载|转圈)|操作权限(?:开放|恢复|未开放)"
+    r"|(?:准备|打算|待会儿).{0,10}(?:点击|退出|重设|下发|改走|去打|推进|去星轨航图)"
+    r"|已取消当前目标|暂回主界面|战斗已开始|传送加载完成|战斗结算完成|目前\d+/\d+"
+)
+
+
+def is_transient_gameplay_log(text: str) -> bool:
+    compact = "".join(clean_memory_text(text, sys.maxsize).split())
+    return _TRANSIENT.search(compact) is not None
+
+
+def recall_terms(texts: Sequence[str]) -> set[str]:
+    # Word tokens for Latin text, adjacent pairs for unsegmented Chinese narrative.
+    queries = [clean_memory_text(text, sys.maxsize).casefold() for text in texts]
+    terms = {word for query in queries for word in re.findall(r"\w+", query)}
+    terms.update(pair for query in queries for pair in re.findall(r"(?=([一-鿿]{2}))", query))
+    return terms
+
+
 _PATTERNS = {
     "location": re.compile(
         r"老家|家乡|坐标|现居|住址|地址|家住|住在|住的地方|定位在|我的学校|我的城市|就读于|我家在"
@@ -128,6 +148,10 @@ class PublicMemoryService:
             source=source,
         )
         public, blocked = _screen_fields(fields, self.config.max_chars)
+        if public["source"] == "director" and (
+            is_transient_gameplay_log(content) or is_transient_gameplay_log(public["content"])
+        ):
+            blocked.append("transient_state")
         if blocked:
             self.store.append_event(
                 "memory.blocked", {"categories": blocked, "source": public["source"]}
@@ -150,10 +174,7 @@ class PublicMemoryService:
         limit: int | None = None,
     ) -> tuple[PublicMemory, ...]:
         names = {clean_memory_text(name, sys.maxsize).casefold() for name in viewer_names}
-        # Word tokens for Latin text, adjacent pairs for unsegmented Chinese narrative.
-        queries = [clean_memory_text(text, sys.maxsize).casefold() for text in query_texts]
-        terms = {word for query in queries for word in re.findall(r"\w+", query)}
-        terms.update(pair for query in queries for pair in re.findall(r"(?=([一-鿿]{2}))", query))
+        terms = recall_terms(query_texts)
 
         def relevance(item: PublicMemory) -> tuple[bool, int]:
             body = (item.content + " " + item.topic).casefold()
@@ -162,7 +183,13 @@ class PublicMemoryService:
             )
 
         recent = self.list_recent(self.config.max_entries)
-        ranked = sorted(recent, key=relevance, reverse=True)  # Stable recency tie-break.
+        # Keep legacy director logs available for operator cleanup, out of future prompts.
+        eligible = (
+            item
+            for item in recent
+            if item.source != "director" or not is_transient_gameplay_log(item.content)
+        )
+        ranked = sorted(eligible, key=relevance, reverse=True)  # Stable recency tie-break.
         recalled = tuple(ranked[: self.config.recall_limit if limit is None else max(0, limit)])
         self.store.touch_public_memories(tuple(item.id for item in recalled))
         return recalled

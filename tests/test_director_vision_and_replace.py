@@ -449,7 +449,7 @@ async def test_operator_priority_capacity_clear_and_directorless_cancel(studio: 
             assert app.game.operator_hints() == tuple("123456")
             assert (await app.game.dispatch(replace(GOAL, hints=tuple("abcdefgh")))).accepted
             await fast.called.wait()
-            assert json.loads(fast.prompts[0])["hints"] == list("ab123456")
+            assert json.loads(fast.prompts[0])["hints"] == list("123456ab")
             assert (await browser.api("/api/game/hint", {"text": "wait"}))[0] == 200
             assert app.game_link.snapshot().active_goal_id == GOAL.goal_id
             assert (await browser.api("/api/game/hint", {"text": "stop", "replace_active": True}))[

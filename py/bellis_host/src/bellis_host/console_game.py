@@ -1,5 +1,6 @@
 """Game controls for the authenticated loopback operator console."""
 
+import sys
 from dataclasses import asdict, dataclass
 
 from bellis_common.agent_events import CommandAck, GoalCancel, GoalSet, SlowCommand
@@ -8,6 +9,7 @@ from bellis_common.channel import ChannelError
 from .console_http import Data, HttpError, require_text
 from .director import SlowDirector
 from .game_control import GameController, parse_game_directive
+from .game_knowledge import GameKnowledgeService
 from .game_permit import HostGamePermit
 from .preflight import HostPreflight
 from .safety import HostMode, SafetyCore
@@ -21,6 +23,7 @@ class GameConsoleApi:
     director: SlowDirector | None
     safety: SafetyCore
     preflight: HostPreflight
+    knowledge: GameKnowledgeService | None = None
 
     async def handle(self, path: str, data: Data) -> Data:
         if path in {"/api/game/arm", "/api/game/disarm"}:
@@ -40,18 +43,62 @@ class GameConsoleApi:
     async def _hint(self, data: Data) -> Data:
         if self.game is None:
             raise HttpError(503)
+        result: Data = {"ok": True}
         if data.keys() == {"clear"} and data["clear"] is True:
             self.game.clear_operator_hints()
         else:
             replace_active = data.get("replace_active", False)
-            if data.keys() - {"text", "replace_active"} or type(replace_active) is not bool:
+            save = data.get("save_long_term", False)
+            if (
+                data.keys() - {"text", "replace_active", "save_long_term"}
+                or type(replace_active) is not bool
+                or type(save) is not bool
+            ):
                 raise HttpError(400)
-            self.game.add_operator_hint(require_text(data, "text"))
+            text = require_text(data, "text")
+            self.game.add_operator_hint(text)
+            if save:
+                snap = self.game.link.snapshot()
+                result["saved_long_term"] = bool(
+                    self.knowledge
+                    and snap.connected
+                    and snap.game_id
+                    and self.knowledge.learn(snap.game_id, text, source="operator")
+                )
             if self.director:
                 self.director.notify_operator_hint()
             elif replace_active and (goal_id := self.game.link.snapshot().active_goal_id):
                 await self._dispatch(GoalCancel(goal_id, "operator_hint"))
-        return {"ok": True, "hints": list(self.game.operator_hints())}
+        return {**result, "hints": list(self.game.operator_hints())}
+
+    def handle_knowledge(self, method: str, path: str, data: Data) -> Data:
+        if self.knowledge is None:
+            raise HttpError(503, "game_knowledge_unavailable")
+        if path == "/api/game/knowledge":
+            if method == "GET":
+                entries = self.knowledge.list_recent(limit=sys.maxsize)
+                return {"entries": [asdict(item) for item in entries]}
+            if method == "POST":
+                kind = data.get("kind", "tip")
+                if data.keys() - {"game_id", "content", "kind"} or kind not in ("tip", "avoid"):
+                    raise HttpError(400)
+                entry = self.knowledge.learn(
+                    require_text(data, "game_id"),
+                    require_text(data, "content"),
+                    kind=kind,
+                    source="operator",
+                )
+                if not entry:
+                    raise HttpError(400, "blocked")
+                return {"ok": True, "entry": asdict(entry)}
+        if path == "/api/game/knowledge/delete" and method == "POST":
+            entry_id = data.get("id")
+            if data.keys() != {"id"} or type(entry_id) is not int or entry_id < 1:
+                raise HttpError(400)
+            if not self.knowledge.delete(entry_id):
+                raise HttpError(404)
+            return {"ok": True, "deleted": True}
+        raise HttpError(405)
 
     async def _game_permit_api(self, path: str, data: Data) -> Data:
         if self.game_permit is None:

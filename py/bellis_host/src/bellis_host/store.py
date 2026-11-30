@@ -97,6 +97,15 @@ CREATE TABLE IF NOT EXISTS public_memories(
     created_at_ms INTEGER NOT NULL, last_used_at_ms INTEGER NOT NULL) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS memory_content ON public_memories(lower(replace(content,' ','')));
 CREATE INDEX IF NOT EXISTS memory_recent ON public_memories(last_used_at_ms DESC, id DESC);
+CREATE TABLE IF NOT EXISTS game_knowledge(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, game_id TEXT NOT NULL, content TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'tip' CHECK (kind IN ('tip','avoid')),
+    source TEXT NOT NULL DEFAULT 'director',
+    created_at_ms INTEGER NOT NULL, last_used_at_ms INTEGER NOT NULL) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS game_knowledge_entry
+    ON game_knowledge(game_id, lower(replace(content,' ','')));
+CREATE INDEX IF NOT EXISTS game_knowledge_recent
+    ON game_knowledge(game_id, last_used_at_ms DESC, id DESC);
 CREATE TABLE IF NOT EXISTS lease_tokens(
     resource TEXT PRIMARY KEY, token INTEGER NOT NULL CHECK (token > 0)) STRICT, WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS token_increases BEFORE UPDATE ON lease_tokens
@@ -195,9 +204,11 @@ class HostStore:
                 for seq, kind, src, occurred, recorded, data in rows
             ]
 
-    def _memory_time(self, db: sqlite3.Connection) -> int:
+    def _memory_time(
+        self, db: sqlite3.Connection, table: Literal["public_memories", "game_knowledge"]
+    ) -> int:
         # Preserve LRU order even for multiple operations in one clock tick.
-        latest = db.execute("SELECT max(last_used_at_ms) FROM public_memories").fetchone()[0]
+        latest = db.execute(f"SELECT max(last_used_at_ms) FROM {table}").fetchone()[0]
         return max(self._now(), latest + 1) if latest is not None else self._now()
 
     def upsert_public_memory(
@@ -211,7 +222,7 @@ class HostStore:
         max_entries: int,
     ) -> sqlite3.Row:
         with self._access() as db:
-            now = self._memory_time(db)
+            now = self._memory_time(db, "public_memories")
             row = db.execute(
                 "INSERT INTO public_memories(content, viewer_id, viewer_name, topic, source,"
                 " created_at_ms, last_used_at_ms) VALUES(?,?,?,?,?,?,?)"
@@ -235,7 +246,7 @@ class HostStore:
     def touch_public_memories(self, ids: Collection[int]) -> None:
         if ids:
             with self._access() as db:
-                now = self._memory_time(db)
+                now = self._memory_time(db, "public_memories")
                 db.executemany(
                     "UPDATE public_memories SET last_used_at_ms=? WHERE id=?",
                     ((now, memory_id) for memory_id in ids),
@@ -251,6 +262,52 @@ class HostStore:
     def count_public_memories(self) -> int:
         with self._access() as db:
             return db.execute("SELECT count(*) FROM public_memories").fetchone()[0]
+
+    def upsert_game_knowledge(
+        self, *, game_id: str, content: str, kind: str, source: str, max_entries: int
+    ) -> sqlite3.Row:
+        with self._access() as db:
+            now = self._memory_time(db, "game_knowledge")
+            row = db.execute(
+                "INSERT INTO game_knowledge(game_id, content, kind, source, created_at_ms,"
+                " last_used_at_ms) VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET"
+                " kind=excluded.kind, source=excluded.source,"
+                " last_used_at_ms=excluded.last_used_at_ms RETURNING *",
+                (game_id, content, kind, source, now, now),
+            ).fetchone()
+            db.execute(
+                "DELETE FROM game_knowledge WHERE id IN (SELECT id FROM game_knowledge"
+                " WHERE game_id=? ORDER BY last_used_at_ms DESC, id DESC LIMIT -1 OFFSET ?)",
+                (game_id, max_entries),
+            )
+            return row
+
+    def list_game_knowledge(
+        self, game_id: str | None = None, *, limit: int = 100
+    ) -> tuple[sqlite3.Row, ...]:
+        where = "" if game_id is None else " WHERE game_id=?"
+        params = (limit,) if game_id is None else (game_id, limit)
+        with self._access() as db:
+            return tuple(
+                db.execute(
+                    f"SELECT * FROM game_knowledge{where}"
+                    " ORDER BY last_used_at_ms DESC, id DESC LIMIT ?",
+                    params,
+                )
+            )
+
+    def touch_game_knowledge(self, ids: Collection[int]) -> None:
+        if ids:
+            with self._access() as db:
+                now = self._memory_time(db, "game_knowledge")
+                db.executemany(
+                    "UPDATE game_knowledge SET last_used_at_ms=? WHERE id=?",
+                    ((now, entry_id) for entry_id in ids),
+                )
+
+    def delete_game_knowledge(self, entry_id: int) -> bool:
+        with self._access() as db:
+            return bool(db.execute("DELETE FROM game_knowledge WHERE id=?", (entry_id,)).rowcount)
 
     def next_lease_token(self, resource: str) -> int:
         with self._access() as db:

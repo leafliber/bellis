@@ -2,7 +2,7 @@
 (() => {
   const {
     el, api, runAction, setFeedback, setPill, setDisabled, tReason,
-    getStatus, onStatus, isSessionEnded,
+    getStatus, onStatus, isSessionEnded, onSessionEnded,
   } = window.BellisConsole;
 
   const PHASES = {
@@ -163,6 +163,7 @@
     const hints = s.game_operator_hints || [];
     setDisabled("btn-hint-send", !game.connected);
     setDisabled("btn-hint-clear", !hints.length);
+    setDisabled("add-game-knowledge", false);
     const hintList = el("game-hints-list");
     hintList.hidden = !hints.length;
     hintList.replaceChildren(...hints.map(text => {
@@ -319,11 +320,73 @@
     const input = el("game-hint-text");
     const original = input.value;
     if (!original.trim()) return;
+    const save = el("game-hint-save-long").checked;
     const result = await runAction(el("btn-hint-send"), () => api("game/hint", {
-      text: original.trim(),
-    }), "已发送纠偏提示");
+      text: original.trim(), save_long_term: save,
+    }), res => !save ? "已发送纠偏提示" : res.saved_long_term
+      ? "已发送提示并保存长期经验" : "已发送提示，长期经验未保存");
     if (result?.ok && input.value === original) input.value = "";
+    if (result?.saved_long_term && el("game-knowledge").open) loadKnowledge();
   });
+
+  let knowledgeRequest = 0;
+  async function loadKnowledge() {
+    const request = ++knowledgeRequest;
+    if (isSessionEnded()) return;
+    try {
+      const {entries} = await api("game/knowledge");
+      if (isSessionEnded() || request !== knowledgeRequest) return;
+      const items = entries.map(entry => {
+        const row = document.createElement("li");
+        const label = document.createElement("span");
+        label.textContent = `[${entry.game_id} · ${entry.kind} · ${entry.source}] ${entry.content} `;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "删除";
+        remove.setAttribute("aria-label", "删除经验 · " + entry.content);
+        remove.addEventListener("click", async () => {
+          remove.disabled = true;
+          try {
+            await api("game/knowledge/delete", {id: entry.id});
+            row.remove();
+            await loadKnowledge();
+          } catch (error) { setFeedback(error.message, "err"); }
+          finally { remove.disabled = isSessionEnded(); }
+        });
+        row.append(label, remove);
+        return row;
+      });
+      if (!items.length) {
+        const empty = document.createElement("li");
+        empty.textContent = "暂无游戏长期经验";
+        items.push(empty);
+      }
+      el("game-knowledge-list").replaceChildren(...items);
+    } catch (error) { setFeedback(error.message, "err"); }
+  }
+
+  el("refresh-game-knowledge").addEventListener("click", loadKnowledge);
+  el("game-knowledge").addEventListener("toggle", () => {
+    if (el("game-knowledge").open) {
+      const gameId = el("knowledge-game-id");
+      if (!gameId.value) gameId.value = getStatus()?.game_link?.game_id || "";
+      loadKnowledge();
+    }
+  });
+  el("game-knowledge-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const input = el("knowledge-content");
+    const original = input.value;
+    const result = await runAction(el("add-game-knowledge"), () => api("game/knowledge", {
+      game_id: el("knowledge-game-id").value.trim(),
+      kind: el("knowledge-kind").value, content: original.trim(),
+    }), "已保存游戏长期经验");
+    if (result?.ok) {
+      if (input.value === original) input.value = "";
+      await loadKnowledge();
+    }
+  });
+  onSessionEnded(() => el("game-knowledge-list").replaceChildren());
 
   el("btn-hint-clear").addEventListener("click", () => {
     runAction(el("btn-hint-clear"), () => api("game/hint", {clear: true}), "已清空纠偏提示");

@@ -24,6 +24,7 @@ from .bilibili_proto import BilibiliDanmaku
 from .console import ConsoleConfig, ConsoleServer
 from .director import DirectorConfig, LlmStreamer, SlowDirector
 from .game_control import GameController
+from .game_knowledge import GameKnowledgeService
 from .game_link import GameLinkConfig, HostGameLink
 from .game_permit import GamePermitConfig, HostGamePermit
 from .llm_manager import HostLlmManager
@@ -225,6 +226,7 @@ class HostApp:
 
             stack.callback(self.safety.on_lease_update(close_on_revoke))
         self.memory = PublicMemoryService(self.store, cfg.memory)
+        self.game_knowledge = GameKnowledgeService(self.store)
         self.audience = AudienceHub(self.safety, self.store)
         path = cfg.registry_path(cfg.llm_config_path, "llm_config.json")
         self.llm_manager = HostLlmManager(
@@ -248,12 +250,12 @@ class HostApp:
         stack.push_async_callback(self.game_link.close)
         self.game = GameController(
             self.safety, self.store, self.game_link, permit_armed=lambda: self.game_permit.armed,
-            telemetry=telemetry,
+            telemetry=telemetry, knowledge=self.game_knowledge,
         )  # fmt: skip
         stack.push_async_callback(self.game.close)
         self.director = SlowDirector(
             self.safety, self.audience, self.speech, model, config=cfg.director, game=self.game,
-            memory=self.memory, vts=self.vts, telemetry=telemetry,
+            memory=self.memory, knowledge=self.game_knowledge, vts=self.vts, telemetry=telemetry,
         )  # fmt: skip
         stack.push_async_callback(self.director.close)
         self.bilibili = None
@@ -273,6 +275,7 @@ class HostApp:
         )  # fmt: skip
         self.console = ConsoleServer(
             self.safety, director=self.director, game_permit=self.game_permit, game=self.game,
+            game_knowledge=self.game_knowledge,
             config=cfg.console, llm_manager=self.llm_manager, tts_manager=self.tts_manager,
             on_emergency_obs=self._console_emergency if self.obs else None,
             preflight=self.preflight, memory=self.memory, bilibili=self.bilibili, vts=self.vts,

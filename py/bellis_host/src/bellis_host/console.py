@@ -25,6 +25,7 @@ from .console_llm import handle_llm_api
 from .console_tts import handle_tts_api
 from .director import SlowDirector
 from .game_control import GameController
+from .game_knowledge import GameKnowledgeService
 from .game_permit import HostGamePermit
 from .llm_manager import HostLlmManager
 from .memory import PublicMemoryService, handle_memory_api
@@ -56,6 +57,7 @@ class ConsoleServer:
         llm_manager: HostLlmManager | None = None,
         tts_manager: HostTtsManager | None = None,
         memory: PublicMemoryService | None = None,
+        game_knowledge: GameKnowledgeService | None = None,
         bilibili: BilibiliDanmakuClient | None = None,
         vts: VtsClient | None = None,
         config: ConsoleConfig = _DEFAULT_CONFIG,
@@ -78,7 +80,9 @@ class ConsoleServer:
             bilibili=bilibili,
             vts=vts,
         )
-        self._game_api = GameConsoleApi(game, game_permit, director, safety, self.preflight)
+        self._game_api = GameConsoleApi(
+            game, game_permit, director, safety, self.preflight, knowledge=game_knowledge
+        )
         self._unmute_stage = on_unmute_stage
         self.audience = audience or (director and director.audience)
         self._obs, self.config = on_emergency_obs, config
@@ -189,6 +193,8 @@ class ConsoleServer:
         }
 
     async def _api(self, method: str, path: str, data: Data) -> Data:
+        if path in {"/api/game/knowledge", "/api/game/knowledge/delete"}:
+            return self._game_api.handle_knowledge(method, path, data)
         if path in {"/api/memories", "/api/memories/delete"}:
             return handle_memory_api(self.memory, method, path, data)
         if path.startswith("/api/tts/"):
