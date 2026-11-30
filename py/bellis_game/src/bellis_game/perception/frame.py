@@ -2,6 +2,7 @@
 
 import base64
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Literal
@@ -96,6 +97,51 @@ def ring_frame_to_rgb(frame: RingFrame) -> Image.Image:
     return Image.frombytes("RGB", (w, h), frame.pixels, "raw", "BGRX", stride, 1)
 
 
+def frame_signature(frame: RingFrame, *, grid: int = 16) -> bytes:
+    if not _positive(grid):
+        raise ValueError("signature grid must be a positive integer")
+    gray = ring_frame_to_rgb(frame).convert("L")
+    return gray.resize((grid, grid), Image.Resampling.BOX).tobytes()
+
+
+def signature_distance(first: bytes, second: bytes) -> float:
+    if not first or len(first) != len(second):
+        raise ValueError("signatures must have equal, nonzero length")
+    return sum(abs(a - b) for a, b in zip(first, second, strict=True)) / (255.0 * len(first))
+
+
+@dataclass(frozen=True, slots=True)
+class FrameMarker:
+    nx: float
+    ny: float
+    kind: Literal["last_click", "dead_point"]
+    label: str = ""
+
+    def __post_init__(self) -> None:
+        if not (_unit(self.nx) and _unit(self.ny) and self.kind in ("last_click", "dead_point")):
+            raise ValueError("invalid frame marker")
+
+
+def _draw_markers(image: Image.Image, markers: Sequence[FrameMarker]) -> None:
+    draw = ImageDraw.Draw(image)
+    w, h = image.size
+    dead_radius = max(7, min(w, h) // 55)
+    for marker in markers:
+        x, y = min(w - 1, int(marker.nx * w)), min(h - 1, int(marker.ny * h))
+        radius = dead_radius + 4 if marker.kind == "last_click" else dead_radius
+        bounds = (x - radius, y - radius, x + radius, y + radius)
+        if marker.kind == "last_click":
+            draw.ellipse(bounds, outline="white", width=4)
+            draw.ellipse(bounds, outline="red", width=2)
+            draw.line((x - radius, y, x + radius, y), fill="red", width=2)
+            draw.line((x, y - radius, x, y + radius), fill="red", width=2)
+        else:
+            draw.ellipse(bounds, fill="orangered", outline="black", width=2)
+            arm = radius // 2
+            draw.line((x - arm, y - arm, x + arm, y + arm), fill="white", width=2)
+            draw.line((x - arm, y + arm, x + arm, y - arm), fill="white", width=2)
+
+
 def _region(
     frame: RingFrame, roi: NormRect | None, edge: int | None = None
 ) -> tuple[Image.Image, PixelRect]:
@@ -163,6 +209,7 @@ def encode_frame(
     image_format: Literal["jpeg", "png"] = "jpeg",
     jpeg_quality: int = 85,
     overlay_grid: bool = False,
+    markers: Sequence[FrameMarker] = (),
 ) -> EncodedFrame:
     valid_quality = type(jpeg_quality) is int and 1 <= jpeg_quality <= 100
     if image_format not in ("jpeg", "png") or not valid_quality:
@@ -170,6 +217,8 @@ def encode_frame(
     image, pixels = _region(frame, crop, max_long_edge)
     if overlay_grid and min(image.size) >= 64:
         image = _draw_grid(image)
+    if markers and min(image.size) >= 64:
+        _draw_markers(image, markers)
     buf = BytesIO()
     options = {"quality": jpeg_quality} if image_format == "jpeg" else {}
     image.save(buf, format=image_format, **options)

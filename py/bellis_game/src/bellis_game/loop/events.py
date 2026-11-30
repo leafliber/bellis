@@ -2,9 +2,10 @@
 
 import asyncio
 import json
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from bellis_common.agent_events import (
     ControlReleased,
@@ -24,6 +25,7 @@ from bellis_common.agent_events import (
 )
 
 from bellis_game.perception import GameProfile
+from bellis_game.skills import AgentDecision
 
 __all__ = [
     "ActionRecord", "ControlReleased", "DecisionNeeded", "DecisionResolved", "FastEvent",
@@ -62,6 +64,12 @@ class LoopConfig:
         counts = (self.max_no_change, self.max_vlm_errors, self.history_limit)
         if not all(map(positive_count, counts)):
             raise ValueError("loop limits must be positive integers")
+
+
+class VoiceMonitor(Protocol):
+    @property
+    def busy(self) -> bool: ...
+    async def wait_not_busy(self, timeout_s: float) -> bool: ...
 
 
 class LoopControl:
@@ -145,6 +153,52 @@ class LoopControl:
             await asyncio.gather(work, paused, return_exceptions=True)
         return None if self._pause_requested or self.paused else work.result()
 
+    async def wait_voice[T](
+        self,
+        voice: VoiceMonitor,
+        timeout_s: float,
+        release: asyncio.Future[T],
+    ) -> None:
+        if timeout_s <= 0 or not voice.busy:
+            return
+        idle = asyncio.create_task(voice.wait_not_busy(timeout_s))
+        paused = asyncio.create_task(self.paused_event.wait())
+        cancelled = asyncio.create_task(self.cancel_event.wait())
+        try:
+            await asyncio.wait(
+                (idle, paused, cancelled, release), return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for task in (idle, paused, cancelled):
+                task.cancel()
+            await asyncio.gather(idle, paused, cancelled, return_exceptions=True)
+
+
+type DecisionEvent = DecisionNeeded | HighlightObserved | SceneObserved
+
+
+class SceneUpdates:
+    """Publish changed scene descriptions and throttle adjacent highlights within a goal."""
+
+    def __init__(self, emit: Callable[[DecisionEvent], None] | None) -> None:
+        self._emit = emit
+        self._scene: tuple[str, str] | None = None
+        self._highlight, self._highlight_step = "", -1
+
+    def observe(self, goal_id: str, decision: AgentDecision, step: int, number: int) -> None:
+        if self._emit is None:
+            return
+        scene = (decision.screen_kind or "unknown", decision.dialogue_line)
+        if (decision.screen_kind or decision.dialogue_line) and scene != self._scene:
+            with suppress(Exception):
+                self._emit(SceneObserved(goal_id, *scene, step, number))
+                self._scene = scene
+        highlight = decision.highlight[:160]
+        if highlight and highlight != self._highlight and step - self._highlight_step >= 2:
+            with suppress(Exception):
+                self._emit(HighlightObserved(goal_id, highlight, step, number))
+                self._highlight, self._highlight_step = highlight, step
+
 
 @dataclass(frozen=True, slots=True)
 class ActionRecord:
@@ -155,12 +209,20 @@ class ActionRecord:
     summary: str
     status: str
     diff_ratio: float | None = None
+    expected_effect: str = ""
+    change_level: str = ""
+    prev_succeeded: bool | None = None
 
     def to_prompt_dict(self) -> dict[str, object]:
         data = asdict(self)
-        data.update(observation=self.observation[:256], summary=self.summary[:256])
-        if self.diff_ratio is None:
-            del data["diff_ratio"]
+        data.update(
+            observation=self.observation[:256],
+            summary=self.summary[:256],
+            expected_effect=self.expected_effect[:160],
+        )
+        for key in ("diff_ratio", "expected_effect", "change_level", "prev_succeeded"):
+            if data[key] is None or data[key] == "":
+                del data[key]
         return data
 
 
@@ -194,6 +256,10 @@ Include observation (nonempty visible evidence) and one action:
 {" | ".join(actions)}.
 Omit unused fields. NO nested objects and NO extra keys (x, y, confidence, thought, etc.).
 Use the visible coordinate grid to click the exact center of the target icon or button.
+After step 1, compare the current frame and any red ring marking the previous click with the
+previous expected_effect. Optionally include "prev_succeeded": true or false in your decision.
+Points marked X or listed in dead_points are verified non-interactive on this screen. NEVER click
+them again. Choose a different UI control, a hotkey, ask_decision, or stop.
 If a transition animation is still playing and menu icons are not visible yet, use wait instead \
 of clicking background; never repeat a click that returned to the previous screen or failed to \
 open the target panel (prefer a key_press hotkey when available).{hint_block}
@@ -223,12 +289,18 @@ def build_user_prompt(
     frame_height: int,
     step_index: int,
     history: Sequence[ActionRecord],
+    dead_points: Sequence[dict[str, object]] = (),
+    last_click: dict[str, object] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, object] = {
         "goal": goal.description,
         "step": step_index,
         "max_steps": goal.max_steps,
         "frame": {"width": frame_width, "height": frame_height},
         "history": [record.to_prompt_dict() for record in history],
     }
+    if dead_points:
+        payload["dead_points"] = list(dead_points)
+    if last_click:
+        payload["last_click"] = last_click
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))

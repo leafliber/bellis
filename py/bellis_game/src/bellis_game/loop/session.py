@@ -20,6 +20,7 @@ from bellis_game.skills import ActionExecutor, FrameReader
 
 from .agent import FastLoop, LoopConfig, LoopControl, LoopCore, VisionModel, VoiceMonitor
 from .events import ActionRecord
+from .guards import SessionGuards
 
 
 def _observe[**P](callback: Callable[P, None] | None, *args: P.args, **kwargs: P.kwargs) -> None:
@@ -96,6 +97,7 @@ class GameSession:
         self._last_voice: ev.GameVoiceChanged | None = None
         self._on_connected, self._on_command, self._on_event = on_connected, on_command, on_event
         self._generation = 0
+        self._guards = SessionGuards()
         self._executor: ActionExecutor | None = None
         self._control: LoopControl | None = None
         self._goal_id: str | None = None
@@ -179,6 +181,7 @@ class GameSession:
             if self._closed:
                 return
             self._peer = peer
+            stack.callback(self._guards.clear)
             self._goals = await stack.enter_async_context(asyncio.TaskGroup())
             stack.callback(self._cancel_goal)
             stack.callback(peer.handle(Methods.HOST_COMMAND, self._handle_command))
@@ -265,6 +268,7 @@ class GameSession:
             loop = FastLoop(
                 self._core, self._frames, self._vlm, self._executor, self._profile, producer,
                 config=self._config.loop_config, telemetry=self._telemetry, voice=self._voice,
+                guards=self._guards,
                 on_step=lambda record: _observe(self._on_step, record),
                 on_event=self._emit_event,
                 on_progress=self._send_event,

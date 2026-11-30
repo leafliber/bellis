@@ -16,6 +16,7 @@ import bellis_game.skills as skills
 from bellis_game.io import FrameRingTornError, RingFrame, frame_age_ns
 from bellis_game.io.protocol import Producer, ProducerRevokeResult
 from bellis_game.skills import ExecutionStatus as Status
+from bellis_game.skills.actions import describe_input
 
 from . import events
 from .events import (
@@ -32,8 +33,12 @@ from .events import (
 from .events import (
     LoopControl as LoopControl,
 )
+from .events import VoiceMonitor as VoiceMonitor
 from .events import build_system_prompt as build_system_prompt
 from .events import build_user_prompt as build_user_prompt
+from .guards import PendingClick, SessionGuards, StateLoopTracker, after_signature
+
+_EXECUTED = (Status.VERIFIED_CHANGED, Status.NO_VISUAL_CHANGE, Status.NO_NEW_FRAME)
 
 
 class LoopCore(skills.ActionCore, Protocol):
@@ -49,28 +54,21 @@ class VisionModel(Protocol):
     ) -> vision.VlmJsonResult: ...  # fmt: skip
 
 
-class VoiceMonitor(Protocol):
-    @property
-    def busy(self) -> bool: ...
-    async def wait_not_busy(self, timeout_s: float) -> bool: ...
-
-
 class FastLoop:
     def __init__(
         self, core: LoopCore, frames: skills.FrameReader, vlm: VisionModel,
         executor: skills.ActionExecutor, profile: vision.GameProfile, producer: Producer, *,
         config: LoopConfig | None = None, telemetry: JsonlTelemetry | None = None,
-        voice: VoiceMonitor | None = None,
+        voice: VoiceMonitor | None = None, guards: SessionGuards | None = None,
         on_step: Callable[[ActionRecord], None] | None = None,
-        on_event: Callable[
-            [events.DecisionNeeded | events.HighlightObserved | events.SceneObserved], None
-        ]
-        | None = None,
+        on_event: Callable[[events.DecisionEvent], None] | None = None,
         on_progress: Callable[[events.StepProgress], None] | None = None,
     ) -> None:  # fmt: skip
         self._core, self._frames, self._vlm = core, frames, vlm
         self._executor, self._profile, self._producer = executor, profile, producer
         self._config, self._voice = config or LoopConfig(), voice
+        self._guards = guards if guards is not None else SessionGuards()
+        self._pending: PendingClick | None = None
         self._on_event, self._on_progress = on_event, on_progress
         self._telemetry, self._on_step = telemetry, on_step
         self._heartbeat: asyncio.Task[None] | None = None
@@ -244,49 +242,30 @@ class FastLoop:
 
     async def _observe(
         self, goal: GoalSet, step: int, history: deque[ActionRecord], system: str
-    ) -> tuple[RingFrame, vision.EncodedFrame, vision.VlmJsonResult] | GoalStuck:
+    ) -> tuple[RingFrame, bytes, vision.EncodedFrame, vision.VlmJsonResult] | GoalStuck:
         frame = await self._stable_frame()
         if frame is None:
             return self._stuck(goal, "no_fresh_frame", "no fresh capture")
         self._steps, self._last_frame = step, frame.frame_number
         cfg = self._profile.vlm
+        sig = vision.frame_signature(frame)
         image = await asyncio.to_thread(
             vision.encode_frame, frame, max_long_edge=cfg.max_long_edge,
             image_format=cfg.image_format, jpeg_quality=cfg.jpeg_quality,
             overlay_grid=self._config.overlay_grid,
+            markers=self._guards.markers_for(sig, self._pending),
         )  # fmt: skip
         prompt = build_user_prompt(
             goal, frame_width=frame.width, frame_height=frame.height,
             step_index=step, history=list(history),
+            dead_points=self._guards.prompt_dead_points(sig),
+            last_click=self._pending.to_prompt_dict() if self._pending else None,
         )  # fmt: skip
         result = await self._vlm.complete_json(
             system_prompt=system, user_text=prompt, image=image, trace_id=self._trace,
             required_keys=skills.DECISION_REQUIRED_KEYS, allowed_keys=skills.DECISION_ALLOWED_KEYS,
         )  # fmt: skip
-        return frame, image, result
-
-    async def _wait_voice(self, control: LoopControl, budget: asyncio.Timeout) -> None:
-        if self._voice is None or not self._voice.busy:
-            return
-        deadline = budget.when()
-        assert deadline is not None
-        remaining = min(
-            self._config.max_voice_wait_s, max(0.0, deadline - asyncio.get_running_loop().time())
-        )
-        if remaining <= 0:
-            return
-        idle = asyncio.create_task(self._voice.wait_not_busy(remaining))
-        paused = asyncio.create_task(control.paused_event.wait())
-        cancelled = asyncio.create_task(control.cancel_event.wait())
-        try:
-            await asyncio.wait(
-                (idle, paused, cancelled, self._executor.release_signal()),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            for task in (idle, paused, cancelled):
-                task.cancel()
-            await asyncio.gather(idle, paused, cancelled, return_exceptions=True)
+        return frame, sig, image, result
 
     async def _drive(
         self,
@@ -297,11 +276,11 @@ class FastLoop:
         goal_start: float,
     ) -> LoopOutcome | None:
         history: deque[ActionRecord] = deque(maxlen=self._config.history_limit)
-        errors = no_change = 0
+        errors = no_change = dead_blocks = 0
+        tracker = StateLoopTracker(same_screen_threshold=self._guards.same_screen_threshold)
         voice_waited = False
         first_input = True
-        last_highlight, highlight_step = "", -1
-        last_scene: tuple[str, str] | None = None
+        scenes = events.SceneUpdates(self._on_event)
         system = build_system_prompt(self._profile)
         clock = asyncio.get_running_loop().time
         while self._steps < goal.max_steps:
@@ -317,6 +296,8 @@ class FastLoop:
             step, start = self._steps + 1, perf_counter()
             action, status = "none", "interrupted"
             ratio = number = None
+            attrs: dict[str, object] = {}
+            change_level = expected_effect = ""
             try:
                 self._progress(goal, step, "thinking")
                 try:
@@ -328,7 +309,7 @@ class FastLoop:
                     if isinstance(observed, GoalStuck):
                         status = observed.reason
                         return observed
-                    frame, image, result = observed
+                    frame, sig, image, result = observed
                     number = frame.frame_number
                     decision = skills.parse_agent_decision(result.data)
                 except (vision.VlmError, skills.ProposalError) as exc:
@@ -336,17 +317,20 @@ class FastLoop:
                     assert number is not None
                     errors += 1
                     status = "vlm_error" if isinstance(exc, vision.VlmError) else "proposal_error"
-                    detail = "invalid decision"
                     if isinstance(exc, vision.VlmError):
                         detail = f"vlm:{exc.code}"
                         if exc.schema_issue is not None:
                             detail += f":{exc.schema_issue}"
                         if exc.status_code is not None:
                             detail += f" (status={exc.status_code})"
-                    elif errors >= self._config.max_vlm_errors:
-                        detail = "consecutive invalid decisions"
+                    else:
+                        detail = f"proposal:{str(exc)[:80]}"
+                        attrs["error_detail"] = detail
+                    record = ActionRecord(step, number, "", "none", detail, status)
+                    if isinstance(exc, skills.ProposalError):
+                        history.append(record)
                     if self._on_step:
-                        self._on_step(ActionRecord(step, number, "", "none", detail, status))
+                        self._on_step(record)
                     self._progress(
                         goal, step, "step_done", action="none", summary=detail, status=status
                     )
@@ -356,23 +340,9 @@ class FastLoop:
                 errors = 0
                 if self._executor.control_released or control.cancelled or clock() >= deadline:
                     return None
-                if self._on_event and (decision.screen_kind or decision.dialogue_line):
-                    scene_kind = decision.screen_kind or "unknown"
-                    scene_key = (scene_kind, decision.dialogue_line)
-                    if scene_key != last_scene:
-                        scene_event = events.SceneObserved(
-                            goal.goal_id, scene_kind, decision.dialogue_line, step, number
-                        )
-                        with suppress(Exception):
-                            self._on_event(scene_event)
-                            last_scene = scene_key
-                highlight = decision.highlight[:160]
-                new_highlight = highlight and highlight != last_highlight
-                if self._on_event and new_highlight and step - highlight_step >= 2:
-                    event = events.HighlightObserved(goal.goal_id, highlight, step, number)
-                    with suppress(Exception):  # Commentary delivery cannot interrupt an action.
-                        self._on_event(event)
-                        last_highlight, highlight_step = highlight, step
+                scenes.observe(goal.goal_id, decision, step, number)
+                self._guards.review_click(self._pending, decision.prev_succeeded)
+                self._pending = None
                 proposal = decision.proposal
                 terminal: GoalCompleted | GoalStuck | None = None
                 if isinstance(proposal, skills.AskDecisionProposal):
@@ -407,6 +377,19 @@ class FastLoop:
                     summary = proposal.reason
                     terminal = self._stuck(goal, summary, proposal.detail)
                     self._model_stop = terminal
+                elif isinstance(proposal, skills.ClickProposal) and (
+                    blocked := self._guards.find_dead_click(sig, proposal.nx, proposal.ny)
+                ):
+                    action, summary = describe_input(proposal)
+                    summary += f" [dead:{blocked.reason}]"
+                    status = "dead_point_blocked"
+                    dead_blocks += 1
+                    if dead_blocks >= 2:
+                        terminal = self._stuck(
+                            goal,
+                            "dead_point_loop",
+                            f"repeated click on non-interactive {blocked.target}",
+                        )
                 else:
                     if isinstance(proposal, skills.WaitProposal):
                         action, summary = "wait", f"{proposal.duration_ms} ms"
@@ -414,7 +397,10 @@ class FastLoop:
                     else:
                         if not voice_waited and self._voice is not None and self._voice.busy:
                             self._progress(goal, step, "voice_wait")
-                            await self._wait_voice(control, budget)
+                            remaining = min(self._config.max_voice_wait_s, deadline - clock())
+                            await control.wait_voice(
+                                self._voice, remaining, self._executor.release_signal()
+                            )
                             voice_waited = True
                             if (
                                 self._executor.control_released
@@ -426,28 +412,14 @@ class FastLoop:
                             status = "paused" if control.paused else "voice_wait"
                             continue
                         voice_waited = False
-                        if isinstance(proposal, skills.ClickProposal):
-                            action = "click"
-                            summary = f"{proposal.target} ({proposal.nx}, {proposal.ny})"
-                        elif isinstance(proposal, skills.ScrollProposal):
-                            action = "scroll"
-                            coords = f"{proposal.nx}, {proposal.ny}, {proposal.notches:+d}"
-                            summary = f"{proposal.target} ({coords})"
-                        elif isinstance(proposal, skills.HoldKeyProposal):
-                            action = "hold_key"
-                            summary = f"{proposal.key} ({proposal.duration_ms} ms)"
-                        else:
-                            action, summary = "key_press", proposal.key
+                        action, summary = describe_input(proposal)
+                        expected_effect = proposal.expected_effect
                         self._progress(goal, step, "acting", action=action, summary=summary)
                         execution = await self._executor.execute_input(
                             proposal, before_frame=frame, transform=image.transform
                         )
                         status = execution.status
-                        if first_input and status in (
-                            Status.VERIFIED_CHANGED,
-                            Status.NO_VISUAL_CHANGE,
-                            Status.NO_NEW_FRAME,
-                        ):
+                        if first_input and status in _EXECUTED:
                             self._span(
                                 "game.first_action", goal_start, status == Status.VERIFIED_CHANGED,
                                 goal_id=goal.goal_id, step=step, action=action, status=str(status),
@@ -463,17 +435,35 @@ class FastLoop:
                         rel = execution.release or self._executor.last_release
                         assert rel is not None
                         return ControlReleased(goal.goal_id, rel.reason, rel.verification, step)
+                    if status in _EXECUTED:
+                        change_level = execution.change_level
+                        attrs["change_level"] = change_level
+                        after_sig = after_signature(execution, self._frames, sig)
+                        if isinstance(proposal, skills.ClickProposal):
+                            self._pending = self._guards.record_click_attempt(
+                                sig, after_sig, proposal.nx, proposal.ny, proposal.target,
+                                status=status, change_level=change_level,
+                                expected_effect=expected_effect,
+                            )  # fmt: skip
+                        if reason := tracker.observe_transition(
+                            sig, after_sig, action=action, status=status, change_level=change_level
+                        ):
+                            terminal = self._stuck(goal, reason, summary)
                     if status == Status.VERIFIED_CHANGED:
                         no_change = 0
                     elif status in (Status.NO_NEW_FRAME, Status.NO_VISUAL_CHANGE):
                         no_change += 1
-                        if no_change >= self._config.max_no_change:
+                        if no_change >= self._config.max_no_change and terminal is None:
                             terminal = self._stuck(goal, status.value, execution.detail)
                     elif status != Status.WAITED:
                         terminal = self._stuck(goal, status.value, execution.detail)
+                if status == "resolved" or change_level == "major":
+                    dead_blocks = 0
                 record = ActionRecord(
-                    step, number, decision.observation, action, summary, status, ratio
-                )
+                    step, number, decision.observation, action, summary, status, ratio,
+                    expected_effect=expected_effect, change_level=change_level,
+                    prev_succeeded=decision.prev_succeeded,
+                )  # fmt: skip
                 history.append(record)
                 if self._on_step:
                     self._on_step(record)
@@ -488,7 +478,7 @@ class FastLoop:
                     status = Status.CONTROL_RELEASED
                 elif (deadline := budget.when()) is not None and clock() >= deadline:
                     status = "goal_timeout"
-                attrs = dict(
+                attrs.update(
                     step=step, frame_number=number, action=action, status=status, diff_ratio=ratio
                 )
                 ok = status in ("done", "resolved", Status.VERIFIED_CHANGED, Status.WAITED)

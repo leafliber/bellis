@@ -5,7 +5,7 @@ from contextlib import suppress
 from dataclasses import astuple, dataclass, replace
 from enum import StrEnum, auto
 from math import isfinite
-from typing import Protocol, Self
+from typing import Literal, Protocol, Self
 
 import bellis_game.perception as perception
 from bellis_game.io import FrameRingTornError, RingFrame
@@ -55,6 +55,9 @@ class ExecutionConfig:
     settle_window_s: float = 0.25
     settle_max_changed_ratio: float = 0.03
     settle_timeout_s: float = 1.6
+    minor_change_max_ratio: float = 0.025
+    major_signature_diff: float = 0.035
+    baseline_noise_factor: float = 2.0
 
     def __post_init__(self) -> None:
         if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in astuple(self)):
@@ -72,6 +75,9 @@ class ExecutionOutcome:
     diff: perception.FrameDiff | None = None
     release: rpc.InputReleasedParams | None = None
     receipt: rpc.ActionReceiptParams | None = None
+    change_level: Literal["none", "minor", "major"] = "none"
+    baseline_ratio: float = 0.0
+    signature_diff: float = 0.0
 
     def with_release(self, rel: rpc.InputReleasedParams) -> Self:
         return replace(
@@ -203,6 +209,8 @@ class ActionExecutor:
         min_capture_ns: int,
         verify_roi: rpc.NormRect | None,
         signal: asyncio.Future[rpc.InputReleasedParams],
+        baseline_ratio: float = 0.0,
+        baseline_mean: float = 0.0,
     ) -> ExecutionOutcome:
         cfg = self._cfg
         loop = asyncio.get_running_loop()
@@ -215,17 +223,27 @@ class ActionExecutor:
             frame = self._read_frame()
             if frame and frame.frame_number > base and frame.capture_ns >= min_capture_ns:
                 diff = perception.frame_diff(before_frame, frame, roi=verify_roi)
-                changed = (
-                    diff.changed_ratio >= cfg.min_changed_ratio
-                    or diff.mean_abs_diff >= cfg.min_mean_abs_diff
+                sig_diff = perception.signature_distance(
+                    perception.frame_signature(before_frame), perception.frame_signature(frame)
                 )
-                status = (
-                    ExecutionStatus.VERIFIED_CHANGED
-                    if changed
-                    else ExecutionStatus.NO_VISUAL_CHANGE
-                )
+                eff_ratio = max(cfg.min_changed_ratio, baseline_ratio * cfg.baseline_noise_factor)
+                eff_mean = max(cfg.min_mean_abs_diff, baseline_mean * cfg.baseline_noise_factor)
+                changed = diff.changed_ratio >= eff_ratio or diff.mean_abs_diff >= eff_mean
+                level: Literal["none", "minor", "major"] = "none"
+                status = ExecutionStatus.NO_VISUAL_CHANGE
+                if changed:
+                    status = ExecutionStatus.VERIFIED_CHANGED
+                    major = diff.changed_ratio >= cfg.minor_change_max_ratio
+                    level = "major" if major or sig_diff >= cfg.major_signature_diff else "minor"
                 return replace(
-                    outcome, status=status, detail=status.value, after_frame=frame, diff=diff
+                    outcome,
+                    status=status,
+                    detail=status.value,
+                    after_frame=frame,
+                    diff=diff,
+                    change_level=level,
+                    signature_diff=sig_diff,
+                    baseline_ratio=baseline_ratio,
                 )
             await asyncio.wait((signal,), timeout=min(cfg.poll_interval_s, remaining))
         return outcome.with_release(signal.result())
@@ -269,8 +287,20 @@ class ActionExecutor:
         except actions.ActionPolicyError as exc:
             return ExecutionOutcome(ExecutionStatus.POLICY_BLOCKED, exc.reason, base)
         self._seq = seq
+        latest = self._read_frame()
+        baseline_ratio = baseline_mean = 0.0
+        if latest is not None and latest.frame_number > base:
+            baseline_diff = perception.frame_diff(before_frame, latest, roi=verify_roi)
+            baseline_ratio = baseline_diff.changed_ratio
+            baseline_mean = baseline_diff.mean_abs_diff
         if isinstance(proposal, actions.HoldKeyProposal):
-            outcome = ExecutionOutcome(ExecutionStatus.NO_NEW_FRAME, "no new frame", base, seq)
+            outcome = ExecutionOutcome(
+                ExecutionStatus.NO_NEW_FRAME,
+                "no new frame",
+                base,
+                seq,
+                baseline_ratio=baseline_ratio,
+            )
             submission = asyncio.create_task(self._core.submit_action_block(block))
             try:
                 await asyncio.wait((submission, signal), return_when=asyncio.FIRST_COMPLETED)
@@ -292,12 +322,19 @@ class ActionExecutor:
                 min_capture_ns=before_frame.capture_ns + 1,
                 verify_roi=verify_roi,
                 signal=signal,
+                baseline_ratio=baseline_ratio,
+                baseline_mean=baseline_mean,
             )
         loop = asyncio.get_running_loop()
         receipt: asyncio.Future[rpc.ActionReceiptParams] = loop.create_future()
         self._receipts[seq] = receipt
         outcome = ExecutionOutcome(
-            ExecutionStatus.RECEIPT_TIMEOUT, "receipt timeout", base, seq, seq
+            ExecutionStatus.RECEIPT_TIMEOUT,
+            "receipt timeout",
+            base,
+            seq,
+            seq,
+            baseline_ratio=baseline_ratio,
         )
 
         async def submit_and_wait() -> rpc.Rejected | rpc.ActionReceiptParams | None:
@@ -338,6 +375,8 @@ class ActionExecutor:
             min_capture_ns=event.at_ns,
             verify_roi=verify_roi,
             signal=signal,
+            baseline_ratio=baseline_ratio,
+            baseline_mean=baseline_mean,
         )
 
     async def execute_wait(

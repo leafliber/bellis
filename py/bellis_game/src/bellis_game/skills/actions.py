@@ -115,6 +115,18 @@ class AskDecisionProposal:
 
 
 type InputProposal = ClickProposal | KeyProposal | ScrollProposal | HoldKeyProposal
+
+
+def describe_input(proposal: InputProposal) -> tuple[str, str]:
+    if isinstance(proposal, ClickProposal):
+        return "click", f"{proposal.target} ({proposal.nx}, {proposal.ny})"
+    if isinstance(proposal, ScrollProposal):
+        return "scroll", f"{proposal.target} ({proposal.nx}, {proposal.ny}, {proposal.notches:+d})"
+    if isinstance(proposal, HoldKeyProposal):
+        return "hold_key", f"{proposal.key} ({proposal.duration_ms} ms)"
+    return "key_press", proposal.key
+
+
 type ActionProposal = (
     InputProposal | WaitProposal | DoneProposal | StopProposal | AskDecisionProposal
 )
@@ -127,8 +139,11 @@ class AgentDecision:
     highlight: str = ""
     screen_kind: str = ""
     dialogue_line: str = ""
+    prev_succeeded: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.prev_succeeded is not None and type(self.prev_succeeded) is not bool:
+            raise ProposalError("invalid prev_succeeded")
         _text(self.observation, "observation")
         object.__setattr__(
             self, "highlight", _text(self.highlight, "highlight", optional=True).strip()
@@ -155,7 +170,12 @@ _ACTION_FIELDS = {
     "done": {"evidence"},
     "stop": {"reason", "detail"},
 }
-_COMMON_KEYS = DECISION_REQUIRED_KEYS | {"highlight", "screen_kind", "dialogue_line"}
+_COMMON_KEYS = DECISION_REQUIRED_KEYS | {
+    "highlight",
+    "screen_kind",
+    "dialogue_line",
+    "prev_succeeded",
+}
 DECISION_ALLOWED_KEYS = _COMMON_KEYS.union(*_ACTION_FIELDS.values())
 _NULLABLE_KEYS = DECISION_ALLOWED_KEYS - DECISION_REQUIRED_KEYS
 
@@ -231,6 +251,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
         optional("highlight"),
         optional("screen_kind"),
         optional("dialogue_line"),
+        cast(bool | None, raw.get("prev_succeeded")),  # Validated by AgentDecision.
     )
 
 

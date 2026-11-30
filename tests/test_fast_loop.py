@@ -236,6 +236,7 @@ async def test_completion_history_heartbeat_and_redaction(tmp_path: Path) -> Non
             action=record.action,
             status=record.status,
             diff_ratio=record.diff_ratio,
+            **({"change_level": "major"} if record.action != "done" else {}),
         )
     assert rows[-1]["attrs"] == {"outcome": "GoalCompleted", "reason": "done", "steps": 3}
 
@@ -382,7 +383,7 @@ async def test_verified_change_resets_streak_and_history_is_bounded() -> None:
             "vlm_error",
             "vlm:schema_error:unexpected_keys",
         ),
-        (INVALID, "proposal_error", "invalid decision"),
+        (INVALID, "proposal_error", "proposal:unknown action or unexpected action fields"),
     ],
 )
 async def test_transient_decision_errors_recover(bad: Answer, status: str, detail: str) -> None:
@@ -393,10 +394,7 @@ async def test_transient_decision_errors_recover(bad: Answer, status: str, detai
     assert third == ActionRecord(3, 2, "", "none", detail, status)
     assert len(s.blocks) == 1 and (key.action, done.action) == ("key_press", "done")
     assert [json.loads(prompt)["history"] for prompt in s.model.prompts] == [
-        [],
-        [],
-        [key.to_prompt_dict()],
-        [key.to_prompt_dict()],
+        [r.to_prompt_dict() for r in s.records[:i] if r.status != "vlm_error"] for i in range(4)
     ]
 
 
@@ -409,7 +407,7 @@ async def test_transient_decision_errors_recover(bad: Answer, status: str, detai
             "vlm_error",
             "vlm:http_error (status=429)",
         ),
-        (INVALID, "proposal_error", "consecutive invalid decisions"),
+        (INVALID, "proposal_error", "proposal:unknown action or unexpected action fields"),
     ],
 )
 async def test_consecutive_decision_errors(

@@ -18,7 +18,7 @@ from bellis_game.io import RingFrame
 from bellis_game.loop import GoalCompleted, SceneObserved
 from bellis_game.perception import detect_transition, frame_luma
 from bellis_game.skills import ProposalError, parse_agent_decision
-from bellis_host import DirectorConfig, HostApp, HostConfig
+from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, StageConfig
 from bellis_host.speech import TtsSynthesizer
 from test_console_and_slow_agent import Browser
 from test_fast_loop import CONFIG, DONE, GOAL, WAIT, Session
@@ -124,6 +124,8 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         db_path=tmp_path / "host.sqlite3",
         enable_obs=False,
         enable_watchdog=False,
+        stage=StageConfig(port=0),
+        console=ConsoleConfig(port=0),
         director=DirectorConfig(batch_window_s=0.02),
     )
     llm = _ContinuationLlm()

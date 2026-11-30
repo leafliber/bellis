@@ -28,7 +28,7 @@ from bellis_game.perception import (
     load_default_vad_model,
     verify_vad_model,
 )
-from bellis_host import DirectorConfig, HostApp, HostConfig
+from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, StageConfig
 from bellis_host.speech import TtsSynthesizer
 from numpy.typing import NDArray
 from test_fast_loop import CONFIG, DONE, GOAL, KEY, PRODUCER, PROFILE, RELEASE, WAIT, Session
@@ -322,6 +322,8 @@ async def test_director_defers_danmaku_during_voice_busy_but_not_urgent_decision
         db_path=tmp_path / "host.sqlite3",
         enable_obs=False,
         enable_watchdog=False,
+        stage=StageConfig(port=0),
+        console=ConsoleConfig(port=0),
         director=DirectorConfig(batch_window_s=0.02, max_voice_defer_s=2.0),
     )
     llm = _SingleReplyLlm()

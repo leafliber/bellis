@@ -206,7 +206,9 @@ def test_action_specific_fields() -> None:
         dict(action="ask_decision", question="?", options=["a", "b"], reason=""),
     ]
     assert (
-        DECISION_REQUIRED_KEYS.union({"highlight", "screen_kind", "dialogue_line"}, *payloads)
+        DECISION_REQUIRED_KEYS.union(
+            {"highlight", "screen_kind", "dialogue_line", "prev_succeeded"}, *payloads
+        )
         == DECISION_ALLOWED_KEYS
     )
     for payload in payloads:
@@ -337,7 +339,7 @@ def release(reason: rpc.ReleaseReason) -> rpc.InputReleasedParams:
 
 
 async def test_atomic_inputs() -> None:
-    executor, core, frames = setup_executor(BEFORE, AFTER)
+    executor, core, frames = setup_executor(BEFORE, AFTER, BEFORE, AFTER)
     executor.on_released(release(rpc.ReleaseReason.CORE_START))
     assert not executor.control_released and executor.last_release is None
     for proposal in (CLICK, KEY):
@@ -363,11 +365,11 @@ async def test_atomic_inputs() -> None:
         assert action == expected
     first, second = core.blocks
     assert first.seq < second.seq and first.steps[0].actions[0].id < second.steps[0].actions[0].id
-    assert frames.reads == 3
+    assert frames.reads == 4  # One baseline and one verification capture per input.
 
 
 async def test_scroll_and_hold_key_execution() -> None:
-    executor, core, _ = setup_executor(BEFORE, AFTER)
+    executor, core, _ = setup_executor(BEFORE, AFTER, BEFORE, AFTER)
     scroll_out = await executor.execute_input(SCROLL, before_frame=BEFORE, transform=TRANSFORM)
     assert scroll_out.status == ExecutionStatus.VERIFIED_CHANGED
     assert core.blocks[-1].steps[0].actions == (rpc.Scroll(1, 2, 1, -3),)
@@ -431,7 +433,7 @@ async def test_roi_verification() -> None:
 
 
 async def test_mean_diff_verification() -> None:
-    executor, _, _ = setup_executor(replace(AFTER, pixels=bytes([2]) * 32))
+    executor, _, _ = setup_executor(BEFORE, replace(AFTER, pixels=bytes([2]) * 32))
     result = await executor.execute_input(KEY, before_frame=BEFORE, transform=TRANSFORM)
     assert (
         result.status == ExecutionStatus.VERIFIED_CHANGED
@@ -456,7 +458,7 @@ async def test_policy_and_rejection() -> None:
     core.result = rpc.Rejected(rpc.RejectReason.EXPIRED, "late")
     result = await executor.execute_input(KEY, before_frame=BEFORE, transform=TRANSFORM)
     assert result.status == ExecutionStatus.REJECTED and result.detail == "expired"
-    assert len(core.blocks) == 1 and frames.reads == 0
+    assert len(core.blocks) == 1 and frames.reads == 1
 
 
 @pytest.mark.parametrize(
@@ -471,7 +473,7 @@ async def test_nonexecuted_receipt(event: rpc.ActionOutcome, status: ExecutionSt
     rec = rpc.ActionReceiptParams(PRODUCER, 1, (event,))
     core.respond = lambda _: executor.on_receipt(rec)
     result = await executor.execute_input(KEY, before_frame=BEFORE, transform=TRANSFORM)
-    assert result.status == status and result.receipt == rec and frames.reads == 0
+    assert result.status == status and result.receipt == rec and frames.reads == 1
 
 
 async def test_receipt_correlation_and_late_duplicate() -> None:
@@ -487,7 +489,7 @@ async def test_receipt_correlation_and_late_duplicate() -> None:
     core.respond = unrelated
     for _ in range(2):
         result = await executor.execute_input(KEY, before_frame=BEFORE, transform=TRANSFORM)
-        assert result.status == ExecutionStatus.RECEIPT_TIMEOUT and frames.reads == 0
+        assert result.status == ExecutionStatus.RECEIPT_TIMEOUT and frames.reads == len(core.blocks)
         executor.on_receipt(executed(core.blocks[-1]))
 
 
@@ -531,6 +533,7 @@ async def test_release_during_input(
         )
         await core.submitted.wait()
         if phase == "verification":
+            frames.read.clear()  # The baseline capture already set the event before submission.
             await frames.read.wait()
         elif phase == "delay":
             while not any(
@@ -542,13 +545,13 @@ async def test_release_during_input(
         outcome = await task
     assert outcome.status == ExecutionStatus.CONTROL_RELEASED and outcome.release == rel
     if phase == "delay":
-        assert outcome.receipt == executed(core.blocks[0]) and not frames.reads
+        assert outcome.receipt == executed(core.blocks[0]) and frames.reads == 1
 
 
 async def test_out_of_order_receipts_and_torn_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     executor, core, frames = setup_executor(AFTER, config=replace(FAST, receipt_timeout_s=5))
     core.respond = None
-    reader = Mock(side_effect=[FrameRingTornError(), AFTER])
+    reader = Mock(side_effect=[BEFORE, BEFORE, FrameRingTornError(), AFTER])
     monkeypatch.setattr(frames, "read_latest", reader)
     async with asyncio.timeout(1):
         first = asyncio.create_task(
@@ -566,7 +569,7 @@ async def test_out_of_order_receipts_and_torn_frame(monkeypatch: pytest.MonkeyPa
         assert (await second).status == ExecutionStatus.DROPPED and not first.done()
         executor.on_receipt(executed(a))
         assert (await first).status == ExecutionStatus.VERIFIED_CHANGED
-    assert reader.call_count == 2
+    assert reader.call_count == 4
 
 
 async def test_release_beats_rejection() -> None:
@@ -601,7 +604,7 @@ async def test_deadline_release_preserves_wait_and_settle() -> None:
 async def test_input_waits_for_deadline_verification(
     verification: rpc.ReleaseVerification, id_offset: int
 ) -> None:
-    executor, core, _ = setup_executor(AFTER, config=replace(FAST, receipt_timeout_s=1))
+    executor, core, _ = setup_executor(BEFORE, AFTER, config=replace(FAST, receipt_timeout_s=1))
     rel = release(rpc.ReleaseReason.DEADLINE_EXPIRED)
     executor.on_released(replace(rel, verification=rpc.ReleaseVerification.UNVERIFIED))
     executor.on_released(replace(rel, release_id=rel.release_id - 1))
