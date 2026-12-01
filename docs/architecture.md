@@ -70,22 +70,22 @@ bellis/
 4. **不可信数据隔离（Rule of Two）**：弹幕、观众信息、游戏画面、OCR 与模型输出一律视为不可信数据，不接触凭据，不授予越权能力。
 5. **副作用先落盘、重启不重做**：关键副作用经 SQLite WAL 先记意图再执行；重启只恢复状态，永不重放有时效的发声或键鼠操作。
 
-## 四、快慢双主 Agent 事件流与通用交互
+## 四、单循环自主游玩、云端按需会诊与只读主播旁路
 
-智能层摒弃 V1 的三级 LLM 串行接力与重型插件内核，收拢为快慢两个主循环，且**均可按真实运行需求持续微调，不提前定死**：
+智能层摒弃 V1 的三级 LLM 串行接力与重型插件内核，将自主游玩收拢到游戏端单控制循环，宿主慢循环退居安全底座、观众互动与只读旁观解说，且**均可按真实运行需求持续微调，不提前定死**：
 
-- **慢主 Agent（System 2，自主游玩与直播高层大脑）**：
-  - 消费合并后的弹幕事件、投票事件、播放游标结果、操作员实时纠偏提示与游戏离散事件；当慢模型支持视觉且游戏端已连接时，按需经 `game.frame_snapshot` RPC 拉取单张轻量 JPEG 快照（卡点/拆解/纠偏/游戏中弹幕与游玩期 `idle` 自动附带，并允许静默 `inspect` 主动看图一次），绝不将视频流排入队列。
-  - **独立游玩闭环**：开启代打且未指定人工目标时自动启动自主游玩；可恢复子目标卡点保留连续 3 次换路重试预算（达到上限或人工/安全停止时 Fail-Closed 停机），并在空闲期以有界短节拍自动续推；运行中目标的纯 `highlight` 仅做解说不抢占或替换目标；无观众弹幕时优先静默推进目标，减少不必要口播阻塞。
-  - 弹幕采用时间窗合并与有界丢旧；高优打断直接取消当前在途推理。
-  - 向独立时钟的高频媒体管线按需输出简短口播文本流，并向快循环下发/原子替换/取消带 `hints`/`avoid` 约束的高层目标。
-- **快主 Agent（System 1，通用游戏交互循环）**：
+- **游戏端单循环自主 Agent（`bellis_game`，游玩主体）**：
   - 画面走共享内存**最新值覆盖（按需拉取）**，绝不将视频帧排入事件队列；仅离散控制/目标事件走有界队列。
-  - 内部严格单向分层：`io`（帧/音频读端与实时核提交）→ `perception`（无状态算子与视觉指纹/标记叠加）→ `skills`（基础动作原语、带上限的基线降噪分级新帧核验与旧代号延迟释放过滤）→ `loop`（薄调度循环、VLM `prev_succeeded` 自我核验、跨目标会话死点缓存与状态环路护栏）。
-  - 首版（Step 2）**先只用 VLM + 少量确定性基础动作/模板**跑通 HSR 最小闭环；后续按实测需要灵活增补 OCR、本地 UI 检测或连续控制（VLA）。
-- **慢 ↔ 快最小事件与快照契约（纯 Python dataclass，按需演进）**：
-  - 慢 → 快：`GoalSet`（含 `hints`/`avoid`/`replace_active`）、`GoalCancel`、`PacingPause`、`PacingResume`、`DecisionResolved`，以及按需只读 RPC `game.frame_snapshot`
-  - 快 → 慢：`GoalCompleted`、`GoalStuck`、`DecisionNeeded`、`HighlightObserved`、`ControlReleased`、`GameVoiceChanged`、`SceneObserved`、`StepProgress`
+  - 内部严格单向分层：`io`（帧/音频读端与实时核提交）→ `perception`（无状态算子、原生无遮挡截图与视觉指纹/标记叠加）→ `skills`（基础动作原语、原生 `0–1000` `bbox_2d`/`x,y` 与兼容 `[0,1]` 坐标解析、带上限的基线降噪分级新帧核验、`focus_lost`/`takeover` 主因保护与旧代号延迟释放过滤）→ `loop`（`FastLoop` 单步执行与 `AutonomousSession` 单循环连续游玩）。
+  - **本地主打 + 云端按需会诊（`AutonomousSession` + `SessionNotebook`）**：开启代打或设置连续目标时，Host 直接下发单条 `GoalSet(continuous=True)`，游戏端同进程维护跨里程碑滚动动作历史、已完成里程碑、失败记录与实时操作员提示（`HintUpdate`），默认由本地多模态模型（`fast_vlm` 槽位，无网格原生 `0–1000` 定位）高频推进，仅在开局/计划耗尽、卡死或周期 2–4 环路、或本地模型主动回报 `need_advisor` 时按需调用云端强模型（同步自 `slow_director` 槽位）规划或破局；云端不可用时自动退回纯本地推进。
+  - **面向未来实时战斗的清晰接缝**：游戏端单进程直接共享 `FrameRing`/`AudioRing` 与 `realtime-core` 的 `producer.generation` 交接机制，后续接入毫秒级实时战斗控制器可在 `bellis_game/loop/` 内同进程切换，无需跨进程请示宿主主播。
+- **宿主慢主 Agent（`SlowDirector`，直播互动与只读解说旁路）**：
+  - 消费合并后的弹幕事件、投票事件、播放游标结果与游戏离散事件；按需经 `game.frame_snapshot` RPC 拉取单张轻量 JPEG 快照辅助解说，绝不将视频流排入队列。
+  - **单人自主游玩只读隔离**：自主连续目标运行且无观众弹幕时，宿主直接经 `GameController` 完成目标启动、失焦/接管恢复续跑与 `HintUpdate` 实时提示透传，不唤醒 `SlowDirector` 空转口播，并在代码层确定性禁止 `SlowDirector` 用 `set_goal`/`replace_goal`/`cancel_goal` 抢占运行中的连续游玩；有真实观众弹幕、投票或 `DecisionNeeded` 分支时，`SlowDirector` 仍可异步互动解说并驱动投票/分支决议。
+  - 弹幕采用时间窗合并与有界丢旧；高优打断直接取消当前在途推理。
+- **宿主 ↔ 游戏端最小事件与快照契约（纯 Python dataclass，按需演进）**：
+  - 宿主 → 游戏端：`GoalSet`（含 `hints`/`avoid`/`replace_active`/`continuous`）、`HintUpdate`、`GoalCancel`、`PacingPause`、`PacingResume`、`DecisionResolved`，以及 `host.llm_route`（同步 `fast_vlm` 与 `slow_director` 双槽位）和按需只读 RPC `game.frame_snapshot`
+  - 游戏端 → 宿主：`GoalCompleted`、`GoalStuck`、`DecisionNeeded`、`HighlightObserved`、`ControlReleased`、`GameVoiceChanged`、`SceneObserved`、`StepProgress`（含 `advising` 会诊态与里程碑完成进度）
   - 同仓共享同一份 Python 定义，零代码生成，后续需要增删字段直接同提交修改。
 
 ## 五、统一单套实时核协议与轻量化边界
