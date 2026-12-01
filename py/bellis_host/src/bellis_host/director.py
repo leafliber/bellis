@@ -4,10 +4,7 @@ import asyncio
 import json
 import time
 from collections import deque
-from contextlib import suppress
-from dataclasses import dataclass
 from threading import Lock, get_ident
-from typing import Literal
 from uuid import uuid4
 
 from bellis_common.agent_events import (
@@ -21,31 +18,21 @@ from bellis_common.agent_events import (
 )
 from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_id
 
+from . import director_llm as dllm
 from .audience import AudienceHub, DanmakuCandidate, VoteSnapshot
 from .director_llm import DEFAULT_PERSONA as DEFAULT_PERSONA
 from .director_llm import DirectorConfig as DirectorConfig
+from .director_llm import DirectorResult as DirectorResult
 from .director_llm import IntentScanner as IntentScanner
 from .director_llm import LlmStreamer as LlmStreamer
 from .director_llm import RoutedDirectorLlm as RoutedDirectorLlm
 from .director_llm import build_messages as build_messages
-from .director_llm import extract_game_tip, read_intent, should_attach_vision
 from .game_control import GameController
 from .game_knowledge import GameKnowledgeService
 from .memory import PublicMemoryService
 from .safety import HostMode, SafetyCore
 from .speech import SpeechArbiter, SpeechRequest
-from .store import StoreError
 from .vts import VtsClient
-
-
-@dataclass(frozen=True)
-class DirectorResult:
-    action: Literal["speak", "vote", "silence", "skipped", "interrupted", "error"]
-    text: str = ""
-    reply_to: str | None = None
-    reason: str = ""
-    game_ack: CommandAck | None = None
-
 
 _DEFAULT_CONFIG = DirectorConfig()
 
@@ -62,10 +49,8 @@ class SlowDirector:
     ):  # fmt: skip
         self._telemetry = telemetry
         self.safety, self.audience, self.speech = safety, audience, speech
-        self.llm, self.config = llm, config
-        self.game = game
+        self.llm, self.config, self.game, self.vts = llm, config, game, vts
         self.memory, self.knowledge = memory, knowledge
-        self.vts = vts
         self._game_events: deque[tuple[str | None, FastEvent]] = deque(maxlen=8)
         self._events_lock = Lock()
         self._vote_ended = False
@@ -74,7 +59,7 @@ class SlowDirector:
         self._turn: asyncio.Task[DirectorResult] | None = None
         self._timer: asyncio.Task[None] | None = None
         self._idle_timer: asyncio.Task[None] | None = None
-        self._idle_streak = 0
+        self._idle_streak = self._auto_nudge_streak = 0
         self._votes: set[asyncio.Task[None]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread = get_ident()
@@ -89,7 +74,7 @@ class SlowDirector:
     def submit_danmaku(self, viewer_id: str, viewer_name: str, text: str) -> bool:
         if self._closed or not self.audience.ingest(viewer_id, viewer_name, text):
             return False
-        self._idle_streak = 0
+        self._idle_streak = self._auto_nudge_streak = 0
         self._wake_if_live()
         return True
 
@@ -107,7 +92,7 @@ class SlowDirector:
         with self._events_lock:
             gid = self.game.link.snapshot().game_id if self.game else None
             self._game_events.append((gid, event))
-        self._idle_streak = 0
+        self._idle_streak = self._auto_nudge_streak = 0
         self._wake_if_live()
         return True
 
@@ -120,7 +105,7 @@ class SlowDirector:
             )
 
     def notify_vote_ended(self) -> None:
-        self._idle_streak = 0
+        self._idle_streak = self._auto_nudge_streak = 0
         if not self._closed and self.game and self.game.link.pending_decision is not None:
             self._vote_ended = True
             self._wake_if_live()
@@ -129,11 +114,11 @@ class SlowDirector:
 
     def notify_operator_hint(self) -> None:
         self._operator_hint = True
-        self._idle_streak = 0
+        self._idle_streak = self._auto_nudge_streak = 0
         self._wake_if_live()
 
     def notify_objective_resumed(self) -> None:
-        self._idle_streak = 0
+        self._idle_streak = self._auto_nudge_streak = 0
         if (
             not self._closed
             and self.game
@@ -154,22 +139,32 @@ class SlowDirector:
             or self._operator_hint
         )
 
-    def _can_idle(self) -> bool:
-        return (
-            self.config.idle_interval_s > 0
-            and self._idle_streak < self.config.max_consecutive_idle
-            and not self._closed
-            and self.safety.snapshot().mode == HostMode.LIVE
-            and not (self._turn or self._timer or self._idle_timer or self._has_work())
-        )
+    def _quiet_mode(self) -> str | None:
+        if (
+            self._closed
+            or self.safety.snapshot().mode != HostMode.LIVE
+            or (self._turn or self._timer or self._idle_timer or self._has_work())
+        ):
+            return None
+        cfg = self.config
+        if (
+            cfg.auto_continue_interval_s > 0
+            and self._auto_nudge_streak < cfg.max_consecutive_auto_nudges
+            and self.game
+            and self.game.should_auto_advance()
+        ):
+            return "auto_advance"
+        if cfg.idle_interval_s > 0 and self._idle_streak < cfg.max_consecutive_idle:
+            return "idle"
+        return None
 
     def notify_live(self) -> None:
         if self._loop and self._thread != get_ident():
             self._loop.call_soon_threadsafe(self.notify_live)
         elif self._operator_hint and self.safety.snapshot().mode == HostMode.LIVE:
             self._schedule()
-        elif self._can_idle():
-            self._idle_timer = asyncio.create_task(self._idle_after_interval())
+        elif mode := self._quiet_mode():
+            self._idle_timer = asyncio.create_task(self._after_quiet(mode))
 
     def _wake_if_live(self) -> None:
         if self._closed or self.safety.snapshot().mode != HostMode.LIVE:
@@ -181,15 +176,24 @@ class SlowDirector:
         else:
             self.notify_live()
 
-    async def _idle_after_interval(self) -> None:
-        await asyncio.sleep(self.config.idle_interval_s)
+    async def _after_quiet(self, mode: str) -> None:
+        cfg = self.config
+        await asyncio.sleep(
+            cfg.auto_continue_interval_s if mode == "auto_advance" else cfg.idle_interval_s
+        )
         self._idle_timer = None
-        if self._can_idle():
-            if self.game and self.game.voice_busy:
-                self.notify_live()
-                return
-            self._idle_streak += 1
-            await self.run_once(trigger="idle")
+        if self._quiet_mode() != mode:
+            self.notify_live()
+            return
+        if mode == "auto_advance":
+            self._auto_nudge_streak += 1
+            await self.run_once(trigger="objective_resumed")
+            return
+        if self.game and self.game.voice_busy:
+            self.notify_live()
+            return
+        self._idle_streak += 1
+        await self.run_once(trigger="idle")
 
     def _cancel_idle(self) -> None:
         if self._idle_timer:
@@ -298,6 +302,22 @@ class SlowDirector:
             return snap.media_type, snap.base64_data
         return None
 
+    async def _dispatch_game(
+        self, raw: object, trigger: str, pending: DecisionNeeded | None
+    ) -> CommandAck | None:
+        if not self.game or raw is None:
+            return None
+        if (
+            trigger == "highlight"
+            and self.game.link.snapshot().active_goal_id is not None
+            and dllm.is_blocked_highlight_command(raw)
+        ):
+            return None
+        ack = await self.game.dispatch_directive(raw, pending)
+        if ack and ack.accepted:
+            self._auto_nudge_streak = 0
+        return ack
+
     async def _run_turn(
         self,
         trigger: str,
@@ -306,6 +326,8 @@ class SlowDirector:
         events: tuple[FastEvent, ...],
         trace_id: str,
     ) -> DirectorResult:
+        if dllm.is_highlight_only(events, has_danmaku=bool(candidates), trigger=trigger):
+            trigger = "highlight"
         votes = self.audience.active_vote(), self.audience.last_ended_vote()
         game = (
             self.game.director_context(events)
@@ -313,36 +335,32 @@ class SlowDirector:
             else None
         )
         pending = self.game.link.pending_decision if self.game else None
-        memories: list[dict[str, str]] = []
-        if self.memory:
-            narrative = self.game.link.snapshot().recent_narrative if self.game and game else ()
-            with suppress(StoreError):
-                recalled = self.memory.recall(
-                    viewer_names=[c.viewer_name for c in candidates],
-                    query_texts=[*(c.text for c in candidates), *narrative],
-                )
-                memories = [
-                    {"content": item.content, "viewer": item.viewer_name, "topic": item.topic}
-                    for item in recalled
-                ]
+        narrative = self.game.link.snapshot().recent_narrative if self.game and game else ()
+        memories = dllm.recall_memories(self.memory, candidates, narrative)
         viewers = {c.candidate_id: c.viewer_name for c in candidates}
         gid = self.game.grounded_game_id(trigger, events, bool(candidates)) if self.game else None
+        allow_memory = dllm.can_record_public_memory(
+            trigger,
+            has_danmaku=bool(candidates),
+            has_ended_vote=votes[1] is not None,
+            has_game=game is not None,
+        )
 
         def remember(obj: dict[str, object], reply_to: str | None = None) -> None:
-            if gid and self.knowledge and self.game and (tip := extract_game_tip(obj)):
-                snap = self.game.link.snapshot()
-                if snap.connected and snap.game_id == gid:
-                    with suppress(StoreError, ValueError):
-                        self.knowledge.learn(gid, tip[0], kind=tip[1], source="director")
-            value = obj.get("memory")
-            if self.memory and isinstance(value, str) and value.strip():
-                # Playback is already complete even if the optional journal write fails.
-                with suppress(StoreError):
-                    self.memory.remember(value, viewer_name=viewers.get(reply_to or "", ""))
+            snap = self.game.link.snapshot() if self.game else None
+            dllm.record_turn_notes(
+                obj,
+                knowledge=self.knowledge,
+                grounded_game_id=gid,
+                connected_game_id=snap.game_id if snap and snap.connected else None,
+                memory=self.memory,
+                allow_memory=allow_memory,
+                viewer_name=viewers.get(reply_to or "", ""),
+            )
 
         vision = bool(self.game and self.game.link.connected and self._supports_vision())
         image = None
-        if vision and should_attach_vision(
+        if vision and dllm.should_attach_vision(
             trigger,
             events,
             game,
@@ -365,7 +383,7 @@ class SlowDirector:
                 image=image,
                 can_inspect=can_inspect,
             )
-            async with read_intent(
+            async with dllm.read_intent(
                 self.llm,
                 messages,
                 self.speech,
@@ -398,7 +416,7 @@ class SlowDirector:
                         raise ValueError("inconsistent speech intent")
                     if self.game and obj.get("game") is not None:
                         game_task = asyncio.create_task(
-                            self.game.dispatch_directive(obj["game"], pending)
+                            self._dispatch_game(obj["game"], trigger, pending)
                         )
                     try:
                         await self._express(obj.get("emotion"), cancel)
@@ -420,11 +438,7 @@ class SlowDirector:
                 if scanner.action == "silence" and action_fields <= {"action", "reason"}:
                     reason = obj.get("reason", "")
                     if isinstance(reason, str):
-                        ack = (
-                            await self.game.dispatch_directive(obj.get("game"), pending)
-                            if self.game
-                            else None
-                        )
+                        ack = await self._dispatch_game(obj.get("game"), trigger, pending)
                         if cancel.is_set():
                             return DirectorResult("interrupted")
                         await self._express(obj.get("emotion"), cancel)
@@ -441,16 +455,8 @@ class SlowDirector:
         return DirectorResult("silence", reason="inspect_unavailable")
 
     async def _express(self, emotion: object, cancel: asyncio.Event) -> None:
-        if (
-            self.vts
-            and isinstance(emotion, str)
-            and emotion in self.vts.expressions
-            and not self._closed
-            and not cancel.is_set()
-            and self.safety.snapshot().mode == HostMode.LIVE
-        ):
-            with suppress(Exception):
-                await self.vts.trigger_expression(emotion)
+        live = not self._closed and self.safety.snapshot().mode == HostMode.LIVE
+        await dllm.trigger_vts_emotion(self.vts, emotion, live=live, cancel=cancel)
 
     async def _announce_end(self, vote: VoteSnapshot, trace_id: str) -> None:
         if result := await self.audience.close_at_deadline(vote):

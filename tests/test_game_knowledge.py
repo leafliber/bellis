@@ -166,7 +166,9 @@ def test_blackboard_overwrites_and_bounds_distinct_approaches() -> None:
     for evidence in ("打开了地图", "看到了任务标记"):
         board.on_event(replace(COMPLETED, evidence=evidence), None)
         assert board.latest_progress == evidence and not board.last_stuck
-    assert len(board.failed_approaches) == 4
+        assert not board.failed_approaches
+    board.on_event(replace(STUCK, reason="cancelled", detail="replaced"), None)
+    assert not board.last_stuck and not board.failed_approaches
     board.clear()
     assert board.snapshot() is None
 

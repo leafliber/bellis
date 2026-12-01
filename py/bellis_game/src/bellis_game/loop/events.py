@@ -43,8 +43,8 @@ class LoopConfig:
     frame_poll_interval_s: float = 0.02
     max_voice_wait_s: float = 12.0
     max_transition_wait_s: float = 4.0
-    max_no_change: int = 2
-    max_vlm_errors: int = 2
+    max_no_change: int = 3
+    max_vlm_errors: int = 3
     history_limit: int = 6
     overlay_grid: bool = True
 

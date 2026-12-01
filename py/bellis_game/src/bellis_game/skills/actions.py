@@ -1,5 +1,6 @@
 """Translate untrusted decisions into proposals and resolve input against the game policy."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from time import perf_counter_ns
@@ -161,13 +162,13 @@ class AgentDecision:
 
 DECISION_REQUIRED_KEYS = frozenset({"observation", "action"})
 _ACTION_FIELDS = {
-    "click": {"nx", "ny", "target", "expected_effect"},
+    "click": {"nx", "ny", "target", "expected_effect", "reason"},
     "key_press": {"key", "reason", "expected_effect"},
-    "scroll": {"nx", "ny", "notches", "target", "expected_effect"},
+    "scroll": {"nx", "ny", "notches", "target", "expected_effect", "reason"},
     "hold_key": {"key", "duration_ms", "reason", "expected_effect"},
-    "wait": {"duration_ms", "reason"},
+    "wait": {"duration_ms", "reason", "expected_effect"},
     "ask_decision": {"question", "options", "reason"},
-    "done": {"evidence"},
+    "done": {"evidence", "reason"},
     "stop": {"reason", "detail"},
 }
 _COMMON_KEYS = DECISION_REQUIRED_KEYS | {
@@ -178,6 +179,7 @@ _COMMON_KEYS = DECISION_REQUIRED_KEYS | {
 }
 DECISION_ALLOWED_KEYS = _COMMON_KEYS.union(*_ACTION_FIELDS.values())
 _NULLABLE_KEYS = DECISION_ALLOWED_KEYS - DECISION_REQUIRED_KEYS
+_SAFE_KEY = re.compile(r"[a-z0-9_]{1,24}")
 
 
 def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
@@ -185,8 +187,14 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
     match raw:
         case {"observation": str() as observation, "action": str() as action}:
             allowed = _ACTION_FIELDS.get(action)
-            if allowed is None or raw.keys() - _COMMON_KEYS - allowed:
-                raise ProposalError("unknown action or unexpected action fields")
+            if allowed is None:
+                raise ProposalError("unknown action")
+            # Tolerate empty string placeholders emitted by small VLMs on unused schema keys.
+            unused_schema = _NULLABLE_KEYS - _COMMON_KEYS - allowed
+            raw = {k: v for k, v in raw.items() if not (k in unused_schema and v == "")}
+            if unexpected := raw.keys() - _COMMON_KEYS - allowed:
+                names = sorted(k if _SAFE_KEY.fullmatch(k) else "<invalid>" for k in unexpected)
+                raise ProposalError(f"unexpected fields for {action}: {', '.join(names[:4])}")
         case _:
             raise ProposalError("expected an observation and a supported action")
 
@@ -196,6 +204,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
     proposal: ActionProposal
     match action:
         case "click":
+            optional("reason")
             proposal = ClickProposal(
                 _coordinate(raw.get("nx")),
                 _coordinate(raw.get("ny")),
@@ -207,6 +216,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
                 _text(raw.get("key"), "key"), optional("reason"), optional("expected_effect")
             )
         case "scroll":
+            optional("reason")
             notches = raw.get("notches")
             if type(notches) is not int:
                 raise ProposalError("notches must be an integer")
@@ -228,6 +238,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
                 optional("expected_effect"),
             )
         case "wait":
+            optional("expected_effect")
             duration = raw.get("duration_ms")
             if type(duration) is not int:
                 raise ProposalError("duration_ms must be an integer")
@@ -242,6 +253,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
                 optional("reason"),
             )
         case "done":
+            optional("reason")
             proposal = DoneProposal(_text(raw.get("evidence"), "evidence"))
         case _:
             proposal = StopProposal(_text(raw.get("reason"), "reason"), optional("detail"))

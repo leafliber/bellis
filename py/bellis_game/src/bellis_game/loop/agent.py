@@ -435,6 +435,14 @@ class FastLoop:
                         rel = execution.release or self._executor.last_release
                         assert rel is not None
                         return ControlReleased(goal.goal_id, rel.reason, rel.verification, step)
+                    if status == Status.VERIFIED_CHANGED:
+                        no_change = 0
+                    elif status in (Status.NO_NEW_FRAME, Status.NO_VISUAL_CHANGE):
+                        no_change += 1
+                        if no_change >= self._config.max_no_change:
+                            terminal = self._stuck(goal, status.value, execution.detail)
+                    elif status != Status.WAITED:
+                        terminal = self._stuck(goal, status.value, execution.detail)
                     if status in _EXECUTED:
                         change_level = execution.change_level
                         attrs["change_level"] = change_level
@@ -445,18 +453,16 @@ class FastLoop:
                                 status=status, change_level=change_level,
                                 expected_effect=expected_effect,
                             )  # fmt: skip
-                        if reason := tracker.observe_transition(
-                            sig, after_sig, action=action, status=status, change_level=change_level
-                        ):
+                        if (
+                            reason := tracker.observe_transition(
+                                sig,
+                                after_sig,
+                                action=action,
+                                status=status,
+                                change_level=change_level,
+                            )
+                        ) and terminal is None:
                             terminal = self._stuck(goal, reason, summary)
-                    if status == Status.VERIFIED_CHANGED:
-                        no_change = 0
-                    elif status in (Status.NO_NEW_FRAME, Status.NO_VISUAL_CHANGE):
-                        no_change += 1
-                        if no_change >= self._config.max_no_change and terminal is None:
-                            terminal = self._stuck(goal, status.value, execution.detail)
-                    elif status != Status.WAITED:
-                        terminal = self._stuck(goal, status.value, execution.detail)
                 if status == "resolved" or change_level == "major":
                     dead_blocks = 0
                 record = ActionRecord(

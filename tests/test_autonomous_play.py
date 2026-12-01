@@ -1,0 +1,365 @@
+"""Slice D tests: autonomous play loop, stuck-retry budget, race fix, and memory hygiene."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+from time import perf_counter_ns
+
+import pytest
+from bellis_common import agent_events as ev
+from bellis_common import permit
+from bellis_common.permit import PermitMethods
+from bellis_game.io import RingFrame
+from bellis_game.io import protocol as rpc
+from bellis_game.perception import encode_frame
+from bellis_game.skills import (
+    ClickProposal,
+    DoneProposal,
+    ExecutionStatus,
+    ProposalError,
+    WaitProposal,
+    parse_agent_decision,
+)
+from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, StageConfig
+from bellis_host.director_llm import should_attach_vision
+from bellis_host.game_knowledge import AUTONOMOUS_OBJECTIVE_DESC, MAX_CONSECUTIVE_STUCK
+from bellis_host.memory import is_transient_gameplay_log
+from test_director_vision_and_replace import Studio, TurnModel, login
+from test_director_vision_and_replace import studio as studio
+from test_fast_loop import DONE, GOAL, Model
+from test_game_agent_session import ACK, COMPLETED, STUCK, running
+from test_host_game_integration import agent
+from test_host_game_permit import pipe, respond, start_capture, until
+from test_skills import KEY, PRODUCER, setup_executor
+from test_stage_and_speech import Voice
+
+
+def _rect_frame(num: int, *, top_rows: int = 0, top_shade: int = 220, bg: int = 80) -> RingFrame:
+    row_bytes = 100 * 4
+    pixels = bytes([top_shade]) * (top_rows * row_bytes) + bytes([bg]) * (
+        (100 - top_rows) * row_bytes
+    )
+    return RingFrame(num, perf_counter_ns(), 1, 100, 100, row_bytes, pixels)
+
+
+def test_executor_ignores_stale_generation_releases_only() -> None:
+    executor, _, _ = setup_executor(_rect_frame(2))
+
+    def rel(
+        reason: rpc.ReleaseReason,
+        gen: int,
+        *,
+        pid: str = PRODUCER.id,
+        ver: rpc.ReleaseVerification = rpc.ReleaseVerification.VERIFIED,
+    ) -> rpc.InputReleasedParams:
+        return rpc.InputReleasedParams(10, None, reason, rpc.Producer(pid, gen), 1000, ver, ())
+
+    for reason in (rpc.ReleaseReason.GENERATION_REVOKED, rpc.ReleaseReason.PRODUCER_CHANGED):
+        executor.on_released(rel(reason, PRODUCER.generation - 1))
+        assert not executor.control_released
+
+    # Different producer id or fatal verification must never be ignored.
+    executor.on_released(
+        rel(rpc.ReleaseReason.GENERATION_REVOKED, PRODUCER.generation - 1, pid="other")
+    )
+    assert executor.control_released
+
+    fatal_exec, _, _ = setup_executor(_rect_frame(2))
+    fatal_exec.on_released(
+        rel(
+            rpc.ReleaseReason.GENERATION_REVOKED,
+            PRODUCER.generation - 1,
+            ver=rpc.ReleaseVerification.RESIDUAL,
+        )
+    )
+    assert fatal_exec.control_released
+
+    same_gen, _, _ = setup_executor(_rect_frame(2))
+    same_gen.on_released(rel(rpc.ReleaseReason.GENERATION_REVOKED, PRODUCER.generation))
+    assert same_gen.control_released
+
+
+async def test_replace_goal_survives_delayed_old_generation_release() -> None:
+    model = Model((DONE, DONE))
+    model.gate = asyncio.Event()
+    async with running(model) as (link, core, events):
+        assert await link.send_command(GOAL) == ACK
+        await model.called.wait()
+        replacement = replace(GOAL, goal_id="second", replace_active=True)
+        model.called.clear()
+        assert await link.send_command(replacement) == ACK
+        old = await events.get()
+        assert isinstance(old, ev.GoalStuck) and (old.reason, old.detail) == (
+            "cancelled",
+            "replaced",
+        )
+        await model.called.wait()
+        # Simulate realtime-core delivering gen 1's verification right after gen 2 starts.
+        core.session.on_released(
+            rpc.InputReleasedParams(
+                99,
+                None,
+                rpc.ReleaseReason.GENERATION_REVOKED,
+                rpc.Producer(ev.GAME_AGENT_ROLE, 1),
+                perf_counter_ns(),
+                rpc.ReleaseVerification.VERIFIED,
+                (),
+            )
+        )
+        model.gate.set()
+        done = await events.get()
+        assert isinstance(done, ev.GoalCompleted) and done.goal_id == "second"
+
+
+async def test_baseline_cap_preserves_real_ui_transition() -> None:
+    before = _rect_frame(1, top_rows=0)
+    # 5% transient animation during VLM inference; click then changes 6% of pixels.
+    baseline = _rect_frame(2, top_rows=5)
+    after = _rect_frame(3, top_rows=6)
+    executor, _, _ = setup_executor(baseline, after)
+    outcome = await executor.execute_input(
+        KEY, before_frame=before, transform=encode_frame(before).transform
+    )
+    assert outcome.status == ExecutionStatus.VERIFIED_CHANGED
+    assert outcome.change_level == "major"
+    assert outcome.baseline_ratio == pytest.approx(0.05)
+
+
+def test_parse_decision_tolerates_benign_metadata_and_empty_unused_fields() -> None:
+    click = parse_agent_decision(
+        {
+            "observation": "按钮可见",
+            "action": "click",
+            "nx": 0.5,
+            "ny": 0.5,
+            "target": "合成",
+            "reason": "点击合成按钮",
+            "key": "",
+            "evidence": "",
+        }
+    )
+    assert click.proposal == ClickProposal(0.5, 0.5, "合成")
+    waited = parse_agent_decision(
+        {
+            "observation": "动画中",
+            "action": "wait",
+            "duration_ms": 500,
+            "expected_effect": "弹窗结束",
+            "target": "",
+        }
+    )
+    assert waited.proposal == WaitProposal(500)
+    done = parse_agent_decision(
+        {"observation": "已获得道具", "action": "done", "evidence": "弹窗可见", "reason": "完成"}
+    )
+    assert done.proposal == DoneProposal("弹窗可见")
+    with pytest.raises(ProposalError, match=r"^unexpected fields for click: key$"):
+        parse_agent_decision(
+            {
+                "observation": "screen",
+                "action": "click",
+                "nx": 0.5,
+                "ny": 0.5,
+                "target": "ok",
+                "key": "esc",
+            }
+        )
+    with pytest.raises(ProposalError, match=r"^unexpected fields for done: <invalid>$"):
+        parse_agent_decision(
+            {"observation": "screen", "action": "done", "evidence": "ok", "SECRET KEY\n": "x"}
+        )
+    with pytest.raises(ProposalError, match="^invalid reason$"):
+        parse_agent_decision(
+            {
+                "observation": "screen",
+                "action": "click",
+                "nx": 0.5,
+                "ny": 0.5,
+                "target": "ok",
+                "reason": 1,
+            }
+        )
+
+
+async def test_arm_without_objective_starts_autonomous_play(studio: Studio) -> None:
+    app, model = studio
+    browser = await login(app.console)
+    async with agent(app, Model((DONE,))), pipe(app.game_permit) as peer:
+        await start_capture(peer, app.game_permit)
+        respond(peer, PermitMethods.LEASE_RENEW)
+        respond(peer, PermitMethods.LEASE_REVOKE)
+        # Clicking arm when not focused queues waiting_focus with autonomous play armed.
+        code, res = await browser.api("/api/game/arm", {"wait_for_focus": True})
+        assert code == 200 and res["status"] == "waiting_focus"
+        assert app.game.objective_snapshot() is None
+
+        # When game gains focus and human idles, permit arms and autonomous objective starts.
+        health = permit.HealthParams(
+            2,
+            permit.CaptureState.CAPTURING,
+            permit.CaptureState.IDLE,
+            False,
+            None,
+            None,
+            None,
+            permit.LeaseStatus.REVOKED,
+            0,
+            target_focused=True,
+            human_idle_ms=3000,
+        )
+        model.answers.append(
+            {
+                "action": "silence",
+                "reason": "autonomous start",
+                "game": {"command": "set_goal", "description": "打开每日实训", "max_steps": 6},
+            }
+        )
+        peer.notify(PermitMethods.HEALTH, health.to_dict())
+        await until(lambda: app.game_permit.armed)
+        await until(lambda: len(model.calls) >= 1)
+        obj = app.game.objective_snapshot()
+        assert obj is not None
+        assert obj["autonomous"] is True and obj["auto_continue"] is True
+        assert obj["description"] == AUTONOMOUS_OBJECTIVE_DESC
+        assert "image_base64" in model.calls[0][-1]
+
+        # Disarming halts autonomous auto_continue; re-arming immediately with focus resumes it.
+        assert (await browser.api("/api/game/disarm", {}))[0] == 200
+        obj = app.game.objective_snapshot()
+        assert obj is not None and obj["auto_continue"] is False
+
+        calls_before = len(model.calls)
+        code, res = await browser.api("/api/game/arm", {"wait_for_focus": True})
+        assert code == 200 and res["status"] == "armed"
+        await until(lambda: len(model.calls) > calls_before)
+        obj = app.game.objective_snapshot()
+        assert obj is not None and obj["auto_continue"] is True
+
+        # Passing auto_play=False does NOT start autonomous play when objective is cleared.
+        assert (await browser.api("/api/game/objective", {"clear": True}))[0] == 200
+        assert (await browser.api("/api/game/disarm", {}))[0] == 200
+        assert (await browser.api("/api/game/arm", {"wait_for_focus": True, "auto_play": False}))[
+            0
+        ] == 200
+        assert app.game.objective_snapshot() is None
+
+
+def test_stuck_retry_budget_and_hint_recovery(studio: Studio) -> None:
+    app, _ = studio
+    app.game.set_objective("推进日常", auto_continue=True, max_auto_steps=5)
+    for attempt in range(1, MAX_CONSECUTIVE_STUCK):
+        app.game.on_game_event(replace(STUCK, detail=f"try {attempt}"))
+        snap = app.game.objective_snapshot()
+        assert snap is not None
+        assert snap["auto_continue"] is True and snap["consecutive_stuck"] == attempt
+    # A completion resets the stuck counter.
+    app.game.on_game_event(COMPLETED)
+    snap = app.game.objective_snapshot()
+    assert snap is not None and snap["consecutive_stuck"] == 0 and snap["completed_steps"] == 1
+    # Hitting MAX_CONSECUTIVE_STUCK halts auto_continue fail-closed.
+    for attempt in range(1, MAX_CONSECUTIVE_STUCK + 1):
+        app.game.on_game_event(replace(STUCK, detail=f"fail {attempt}"))
+    snap = app.game.objective_snapshot()
+    assert snap is not None
+    assert snap["auto_continue"] is False and snap["consecutive_stuck"] == MAX_CONSECUTIVE_STUCK
+    # Operator hint clears stuck streak and re-arms auto_continue.
+    app.game.add_operator_hint("先按 esc 退回主界面")
+    snap = app.game.objective_snapshot()
+    assert snap is not None and snap["auto_continue"] is True and snap["consecutive_stuck"] == 0
+    # Replaced cancel keeps auto_continue; operator_stop cancel halts immediately.
+    app.game.on_game_event(replace(STUCK, reason="cancelled", detail="replaced"))
+    assert (app.game.objective_snapshot() or {})["auto_continue"] is True
+    app.game.on_game_event(replace(STUCK, reason="cancelled", detail="operator_stop"))
+    assert (app.game.objective_snapshot() or {})["auto_continue"] is False
+
+
+async def test_autonomous_keepalive_nudge_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = TurnModel()
+    cfg = HostConfig(
+        db_path=tmp_path / "nudge.sqlite3",
+        stage=StageConfig(port=0),
+        console=ConsoleConfig(port=0),
+        enable_obs=False,
+        enable_watchdog=False,
+        director=DirectorConfig(
+            batch_window_s=0.01,
+            auto_continue_interval_s=0.04,
+            max_consecutive_auto_nudges=2,
+        ),
+    )
+    app = HostApp(cfg, tts=Voice(), llm=model)
+    await app.start()
+    try:
+        app.safety.start_live()
+        async with agent(app, Model((DONE,))):
+            monkeypatch.setattr(type(app.game_permit), "armed", property(lambda _: True))
+            app.game.set_objective("自主探索", auto_continue=True, max_auto_steps=5)
+            # SlowDirector returns silence without dispatching a goal; should nudge exactly twice.
+            app.director.notify_live()
+            await until(lambda: len(model.calls) >= 2, timeout=2.0)
+            await asyncio.sleep(0.15)
+            assert len(model.calls) == 2
+            assert all("image_base64" in call[-1] for call in model.calls)
+            assert model.context()["trigger"] == "objective_resumed"
+    finally:
+        await app.close()
+
+
+async def test_highlight_blocks_goal_collision_and_solo_turns_block_fake_memory(
+    studio: Studio,
+) -> None:
+    app, model = studio
+    fast = Model((DONE,))
+    fast.gate = asyncio.Event()
+    async with agent(app, fast):
+        assert (await app.game.dispatch(GOAL)).accepted
+        await fast.called.wait()
+        # Highlight while a goal is active must NOT dispatch set_goal/replace_goal or fake memory.
+        model.answers.append(
+            {
+                "action": "silence",
+                "reason": "highlight",
+                "memory": "观众喜欢轻松节奏，卡住的任务先跳过",
+                "game": {
+                    "command": "replace_goal",
+                    "description": "错误打断",
+                    "goal_id": "hijack",
+                },
+            }
+        )
+        app.director.submit_game_event(ev.HighlightObserved(GOAL.goal_id, "合出软糖", 2, 2))
+        result = await app.director.run_once()
+        assert result.action == "silence" and result.game_ack is None
+        assert model.context()["trigger"] == "highlight"
+        assert app.game_link.snapshot().active_goal_id == GOAL.goal_id
+        assert not app.memory.list_recent()
+
+        # Real viewer danmaku CAN still write public memory.
+        assert app.audience.ingest("v1", "小茶", "我最喜欢流萤")
+        model.answers.append({"action": "silence", "memory": "小茶最喜欢流萤"})
+        assert (await app.director.run_once()).action == "silence"
+        assert [m.content for m in app.memory.list_recent()] == ["小茶最喜欢流萤"]
+        fast.gate.set()
+
+
+def test_idle_vision_while_playing_and_legacy_transient_logs() -> None:
+    idle_game = {"snapshot": {"active_goal_id": None}, "permit_armed": False, "objective": None}
+    assert not should_attach_vision(
+        "idle", (), idle_game, has_danmaku=False, last_vision_at=0, now=30
+    )
+    armed_game = {"snapshot": {"active_goal_id": None}, "permit_armed": True, "objective": None}
+    assert should_attach_vision("idle", (), armed_game, has_danmaku=False, last_vision_at=0, now=30)
+    assert not should_attach_vision(
+        "idle", (), armed_game, has_danmaku=False, last_vision_at=25, now=30
+    )
+    for legacy in (
+        "操作恢复,改从星轨航图低消耗副本开战,推进累计消灭敌人进度",
+        "回应观众点击前往;改走星轨航图低消耗副本推进敌人进度4/20",
+        "已回应自动战斗次数建议,准备查看每日实训第二任务进度并视情况领奖或补战斗",
+    ):
+        assert is_transient_gameplay_log(legacy)
+    assert not is_transient_gameplay_log("委托和每日实训不一样,委托自己完成,不用等")

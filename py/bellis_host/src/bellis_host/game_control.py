@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from time import perf_counter
 from typing import cast
 from uuid import uuid4
@@ -16,101 +16,18 @@ from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_
 from bellis_common.wire_codec import ProtocolError
 
 from .game_knowledge import (
+    AUTONOMOUS_OBJECTIVE_DESC,
+    MAX_CONSECUTIVE_STUCK,
     GameKnowledge,
     GameKnowledgeService,
     WorkingBlackboard,
     merge_goal_knowledge,
 )
+from .game_knowledge import SessionObjective as SessionObjective
+from .game_knowledge import parse_game_directive as parse_game_directive
 from .game_link import GameLinkSnapshot, HostGameLink
 from .safety import EmergencySummary, HostMode, IntentRequest, SafetyCore, SafetyError
 from .store import HostStore, IntentSource, IntentState, StoreError
-
-
-@dataclass(frozen=True, slots=True)
-class SessionObjective:
-    description: str
-    auto_continue: bool = True
-    completed_steps: int = 0
-    max_auto_steps: int = 12
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.description, str) or not self.description.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise ValueError("objective description must be non-empty")
-        self.description.encode("utf-8")
-        if type(self.auto_continue) is not bool:
-            raise ValueError("auto_continue must be a boolean")
-        if type(self.max_auto_steps) is not int or not 1 <= self.max_auto_steps <= 30:
-            raise ValueError("max_auto_steps must be an integer in [1, 30]")
-        if type(self.completed_steps) is not int or self.completed_steps < 0:
-            raise ValueError("completed_steps must be non-negative")
-
-
-def parse_game_directive(
-    raw: object, *, pending_decision: ev.DecisionNeeded | None = None
-) -> ev.SlowCommand:
-    if not isinstance(raw, dict):
-        raise ValueError("expected game directive object")
-    if not all(isinstance(key, str) for key in cast(dict[object, object], raw)):
-        raise ValueError("expected string keys")
-    fields = cast(dict[str, object], raw).copy()
-    command = fields.pop("command", None)
-    if "type" in fields:
-        raise ValueError("invalid directive field")
-    for value in fields.values():
-        if isinstance(value, str):
-            value.encode("utf-8")
-    if command in ("set_goal", "replace_goal"):
-        if "replace_active" in fields:
-            raise ValueError("use replace_goal to replace an active goal")
-        fields["replace_active"] = command == "replace_goal"
-        for key in ("hints", "avoid"):
-            items = fields.get(key, [])
-            if not isinstance(items, list):
-                raise ValueError(f"{key} must be an array of strings")
-            cleaned: list[str] = []
-            for item in cast(list[object], items):
-                if not isinstance(item, str):
-                    raise ValueError(f"{key} must contain strings")
-                item.encode("utf-8")
-                if text := item.strip()[:160].rstrip():
-                    cleaned.append(text)
-            fields[key] = cleaned[:8]
-        timeout = fields.get("timeout_s", 90.0)
-        if not isinstance(timeout, int | float) or not 5 <= timeout <= 180:
-            raise ValueError("timeout_s must be between 5 and 180")
-        fields.setdefault("goal_id", uuid4().hex)
-        fields.setdefault("max_steps", 8)
-        fields.setdefault("trace_id", None)
-        goal = ev.GoalSet.from_dict({"type": ev.GoalSet.TAG, "timeout_s": timeout, **fields})
-        if goal.max_steps > 20:
-            raise ValueError("max_steps must be between 1 and 20")
-        return goal
-    if command == "resolve_decision":
-        fields.setdefault("reason", "")
-        if pending_decision is not None:
-            index = fields.get("chosen_index")
-            if fields.setdefault("goal_id", pending_decision.goal_id) != pending_decision.goal_id:
-                raise ValueError("goal_mismatch")
-            if (
-                fields.setdefault("decision_id", pending_decision.decision_id)
-                != pending_decision.decision_id
-            ):
-                raise ValueError("decision_mismatch")
-            if type(index) is not int or not 0 <= index < len(pending_decision.options):
-                raise ValueError("chosen_index out of range")
-            option = pending_decision.options[index]
-            if fields.setdefault("chosen_option", option) != option:
-                raise ValueError("option_mismatch")
-        return ev.DecisionResolved.from_dict({"type": ev.DecisionResolved.TAG, **fields})
-    if command == "cancel_goal":
-        defaults = ev.GoalCancel().to_dict()
-    elif command == "pause_pacing":
-        defaults = ev.PacingPause().to_dict()
-    elif command == "resume_pacing":
-        defaults = ev.PacingResume().to_dict()
-    else:
-        raise ValueError("unknown game command")
-    return ev.parse_slow_command({**defaults, **fields})
 
 
 class GameController:
@@ -138,6 +55,9 @@ class GameController:
         self._operator_hints: deque[str] = deque(maxlen=6)
         self._last_dispatch: dict[str, object] | None = None
         self._paused_for_takeover = False
+        self._consecutive_stuck = 0
+        self._auto_play_on_arm = False
+        self._emergency_halted = False
         self._queued_goal: ev.GoalSet | None = None
         self._queued_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -301,6 +221,9 @@ class GameController:
         self, description: str, *, auto_continue: bool = True, max_auto_steps: int = 12
     ) -> SessionObjective:
         self._paused_for_takeover = False
+        self._consecutive_stuck = 0
+        self._auto_play_on_arm = False
+        self._emergency_halted = False
         self._objective = SessionObjective(
             description.strip(), auto_continue=auto_continue, max_auto_steps=max_auto_steps
         )
@@ -311,6 +234,9 @@ class GameController:
         self._blackboard.clear()
         self.clear_operator_hints()
         self._paused_for_takeover = False
+        self._consecutive_stuck = 0
+        self._auto_play_on_arm = False
+        self._emergency_halted = False
         self._objective = None
         self._queued_goal = None
 
@@ -320,7 +246,22 @@ class GameController:
             raise ValueError("operator hint must be non-empty")
         hint.encode("utf-8")
         self._operator_hints.append(hint)
+        self._consecutive_stuck = 0
+        obj = self._objective
+        if (
+            obj is not None
+            and not obj.auto_continue
+            and not self._paused_for_takeover
+            and not self._emergency_halted
+            and obj.completed_steps < obj.max_auto_steps
+        ):
+            self._objective = replace(obj, auto_continue=True)
         return self.operator_hints()
+
+    def set_auto_play_on_arm(self, enabled: bool) -> None:
+        self._auto_play_on_arm = enabled
+        if enabled:
+            self._emergency_halted = False
 
     def clear_operator_hints(self) -> None:
         self._operator_hints.clear()
@@ -362,7 +303,12 @@ class GameController:
     def objective_snapshot(self) -> dict[str, object] | None:
         if self._objective is None:
             return None
-        return {**asdict(self._objective), "paused_for_takeover": self._paused_for_takeover}
+        return {
+            **asdict(self._objective),
+            "paused_for_takeover": self._paused_for_takeover,
+            "consecutive_stuck": self._consecutive_stuck,
+            "max_consecutive_stuck": MAX_CONSECUTIVE_STUCK,
+        }
 
     def resume_objective_after_takeover(self) -> bool:
         obj = self._objective
@@ -371,20 +317,75 @@ class GameController:
             return False
         if self._paused_for_takeover:
             self._paused_for_takeover = False
+            self._consecutive_stuck = 0
             self._objective = replace(obj, auto_continue=True)
             return True
         return obj.auto_continue and self.link.snapshot().active_goal_id is None
 
+    def activate_on_arm(self, *, allow_autonomous: bool | None = None) -> bool:
+        want_auto = self._auto_play_on_arm if allow_autonomous is None else allow_autonomous
+        self._auto_play_on_arm = False
+        if allow_autonomous is True:
+            self._emergency_halted = False
+        obj = self._objective
+        if obj is not None:
+            if obj.autonomous and not self._emergency_halted and not obj.auto_continue:
+                completed = 0 if obj.completed_steps >= obj.max_auto_steps else obj.completed_steps
+                self._paused_for_takeover = False
+                self._consecutive_stuck = 0
+                self._objective = replace(obj, completed_steps=completed, auto_continue=True)
+                return self.link.snapshot().active_goal_id is None
+            return self.resume_objective_after_takeover()
+        if (
+            want_auto
+            and not self._emergency_halted
+            and self.link.connected
+            and self.link.snapshot().active_goal_id is None
+        ):
+            self._paused_for_takeover = False
+            self._consecutive_stuck = 0
+            self._objective = SessionObjective(
+                AUTONOMOUS_OBJECTIVE_DESC,
+                auto_continue=True,
+                max_auto_steps=30,
+                autonomous=True,
+            )
+            self._blackboard.clear()
+            return True
+        return False
+
+    def should_auto_advance(self) -> bool:
+        obj = self._objective
+        if obj is None or not obj.auto_continue or obj.completed_steps >= obj.max_auto_steps:
+            return False
+        if not (self._permit_armed and self._permit_armed()):
+            return False
+        snap = self.link.snapshot()
+        return snap.connected and snap.active_goal_id is None and snap.pending_decision is None
+
     def on_game_event(self, event: ev.FastEvent) -> None:
-        if isinstance(event, ev.GoalCompleted | ev.GoalStuck):
+        replaced = (
+            isinstance(event, ev.GoalStuck)
+            and event.reason == "cancelled"
+            and event.detail == "replaced"
+        )
+        if isinstance(event, ev.GoalCompleted | ev.GoalStuck) and not replaced:
             snap = self._game_snapshot()
             desc = snap.active_goal_description if snap.active_goal_id == event.goal_id else None
             self._blackboard.on_event(event, desc)
+        fatal = isinstance(event, ev.ControlReleased) and (
+            event.reason == ReleaseReason.EMERGENCY_STOP
+            or event.verification in FATAL_VERIFICATIONS
+        )
+        if fatal:
+            self._emergency_halted = True
+            self._auto_play_on_arm = False
         obj = self._objective
         if obj is None:
             return
         if isinstance(event, ev.GoalCompleted):
             self._paused_for_takeover = False
+            self._consecutive_stuck = 0
             completed = obj.completed_steps + 1
             self._objective = replace(
                 obj,
@@ -394,16 +395,21 @@ class GameController:
         elif isinstance(event, ev.ControlReleased):
             recoverable = (
                 event.reason in (ReleaseReason.TAKEOVER, ReleaseReason.FOCUS_LOST)
-                and event.verification not in FATAL_VERIFICATIONS
+                and not fatal
                 and obj.auto_continue
             )
             self._paused_for_takeover = recoverable
             self.halt_auto_continue()
         elif isinstance(event, ev.GoalStuck):
-            if event.reason == "cancelled" and event.detail == "replaced":
+            if replaced:
                 return
             self._paused_for_takeover = False
-            self.halt_auto_continue()
+            if event.reason == "cancelled":
+                self.halt_auto_continue()
+                return
+            self._consecutive_stuck += 1
+            if self._consecutive_stuck >= MAX_CONSECUTIVE_STUCK:
+                self.halt_auto_continue()
 
     async def cancel_for_stop(self, reason: str = "host_stopped") -> None:
         self._paused_for_takeover = False

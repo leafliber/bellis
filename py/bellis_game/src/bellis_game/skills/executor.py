@@ -58,6 +58,8 @@ class ExecutionConfig:
     minor_change_max_ratio: float = 0.025
     major_signature_diff: float = 0.035
     baseline_noise_factor: float = 2.0
+    max_effective_changed_ratio: float = 0.04
+    max_effective_mean_diff: float = 12.0
 
     def __post_init__(self) -> None:
         if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in astuple(self)):
@@ -131,13 +133,25 @@ class ActionExecutor:
         if rel.verification not in _FATAL_VERIFICATIONS:
             if rel.reason == rpc.ReleaseReason.CORE_START:
                 return
-            if rel.reason == rpc.ReleaseReason.GENERATION_REVOKED:
-                # Tagged verification can arrive after the replacement producer starts.
-                expected = (
-                    self._paused_active
-                    if rel.producer is None
-                    else rel.producer.generation <= self._paused_through
-                )
+            if rel.reason in (
+                rpc.ReleaseReason.GENERATION_REVOKED,
+                rpc.ReleaseReason.PRODUCER_CHANGED,
+            ):
+                # Delayed releases from superseded or paused generations must not kill this one.
+                if rel.producer is None:
+                    expected = (
+                        self._paused_active
+                        if rel.reason == rpc.ReleaseReason.GENERATION_REVOKED
+                        else False
+                    )
+                else:
+                    older_same_producer = (
+                        rel.producer.id == self._producer.id
+                        and rel.producer.generation < self._producer.generation
+                    )
+                    expected = (
+                        older_same_producer or rel.producer.generation <= self._paused_through
+                    )
                 if expected:
                     return
             if rel.reason == rpc.ReleaseReason.DEADLINE_EXPIRED:
@@ -226,8 +240,14 @@ class ActionExecutor:
                 sig_diff = perception.signature_distance(
                     perception.frame_signature(before_frame), perception.frame_signature(frame)
                 )
-                eff_ratio = max(cfg.min_changed_ratio, baseline_ratio * cfg.baseline_noise_factor)
-                eff_mean = max(cfg.min_mean_abs_diff, baseline_mean * cfg.baseline_noise_factor)
+                eff_ratio = min(
+                    max(cfg.min_changed_ratio, baseline_ratio * cfg.baseline_noise_factor),
+                    cfg.max_effective_changed_ratio,
+                )
+                eff_mean = min(
+                    max(cfg.min_mean_abs_diff, baseline_mean * cfg.baseline_noise_factor),
+                    cfg.max_effective_mean_diff,
+                )
                 changed = diff.changed_ratio >= eff_ratio or diff.mean_abs_diff >= eff_mean
                 level: Literal["none", "minor", "major"] = "none"
                 status = ExecutionStatus.NO_VISUAL_CHANGE

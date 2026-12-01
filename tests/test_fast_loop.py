@@ -351,12 +351,12 @@ async def test_model_stop_redacts_reason(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("status", [ExecutionStatus.NO_VISUAL_CHANGE, ExecutionStatus.NO_NEW_FRAME])
 async def test_no_change_limit(status: ExecutionStatus) -> None:
-    s = Session(KEY, KEY, DONE)
+    s = Session(KEY, KEY, KEY, DONE)
     s.submit_status = status
-    s.changes.extend((False, False))
+    s.changes.extend((False, False, False))
     result = await s.loop.run_goal(GOAL)
-    assert isinstance(result, GoalStuck) and result.reason == status and result.steps_taken == 2
-    assert [r.status for r in s.records] == [status, status]
+    assert isinstance(result, GoalStuck) and result.reason == status and result.steps_taken == 3
+    assert [r.status for r in s.records] == [status, status, status]
 
 
 async def test_verified_change_resets_streak_and_history_is_bounded() -> None:
@@ -383,7 +383,7 @@ async def test_verified_change_resets_streak_and_history_is_bounded() -> None:
             "vlm_error",
             "vlm:schema_error:unexpected_keys",
         ),
-        (INVALID, "proposal_error", "proposal:unknown action or unexpected action fields"),
+        (INVALID, "proposal_error", "proposal:unexpected fields for key_press: scan_code"),
     ],
 )
 async def test_transient_decision_errors_recover(bad: Answer, status: str, detail: str) -> None:
@@ -407,7 +407,7 @@ async def test_transient_decision_errors_recover(bad: Answer, status: str, detai
             "vlm_error",
             "vlm:http_error (status=429)",
         ),
-        (INVALID, "proposal_error", "proposal:unknown action or unexpected action fields"),
+        (INVALID, "proposal_error", "proposal:unexpected fields for key_press: scan_code"),
     ],
 )
 async def test_consecutive_decision_errors(
@@ -415,14 +415,14 @@ async def test_consecutive_decision_errors(
 ) -> None:
     path = tmp_path / "errors.jsonl"
     with JsonlTelemetry(path) as telemetry:
-        s = Session(bad, bad, DONE, telemetry=telemetry)
+        s = Session(bad, bad, bad, DONE, telemetry=telemetry)
         result = await s.loop.run_goal(GOAL)
-    assert isinstance(result, GoalStuck) and (result.reason, result.steps_taken) == (reason, 2)
+    assert isinstance(result, GoalStuck) and (result.reason, result.steps_taken) == (reason, 3)
     assert result.detail == detail
     raw = path.read_text("utf-8")
     assert "private" not in raw
     rows = [json.loads(line) for line in raw.splitlines()]
-    assert len(rows) == 3 and all(not row["ok"] for row in rows)
+    assert len(rows) == 4 and all(not row["ok"] for row in rows)
     assert s.revoked == [PRODUCER.generation] and not s.blocks
 
 

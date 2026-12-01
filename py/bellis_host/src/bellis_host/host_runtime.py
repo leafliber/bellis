@@ -335,7 +335,7 @@ class HostApp:
         if (queued := self.game.take_queued_goal()) is not None:
             self.game.dispatch_queued(queued)
             return
-        if self.game.resume_objective_after_takeover():
+        if self.game.activate_on_arm():
             self.director.notify_objective_resumed()
 
     async def _run_obs_emergency(self) -> None:

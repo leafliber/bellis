@@ -106,12 +106,15 @@ class GameConsoleApi:
         if path == "/api/game/arm":
             if not self.game_permit.connected:
                 raise HttpError(503)
-            if data.keys() - {"wait_for_focus", "settle_s"}:
+            if data.keys() - {"wait_for_focus", "settle_s", "auto_play"}:
                 raise HttpError(400)
             wait_focus = data.get("wait_for_focus", False)
             raw_settle = data.get("settle_s", 2.0)
-            if type(wait_focus) is not bool or not (
-                type(raw_settle) is int or type(raw_settle) is float
+            auto_play = data.get("auto_play", wait_focus)
+            if (
+                type(wait_focus) is not bool
+                or type(auto_play) is not bool
+                or not (type(raw_settle) is int or type(raw_settle) is float)
             ):
                 raise HttpError(400)
             if self.safety.snapshot().mode != HostMode.LIVE:
@@ -129,16 +132,24 @@ class GameConsoleApi:
                 )
             except ChannelError:
                 raise HttpError(503) from None
+            if wait_focus and self.game is not None:
+                self.game.set_auto_play_on_arm(auto_play)
             if status == "armed" and wait_focus and self.game is not None:
                 if (queued := self.game.take_queued_goal()) is not None:
                     self.game.dispatch_queued(queued)
-                elif self.director is not None and self.game.resume_objective_after_takeover():
+                elif self.director is not None and self.game.activate_on_arm(
+                    allow_autonomous=auto_play
+                ):
                     self.director.notify_objective_resumed()
             if wait_focus:
                 return {"ok": True, "status": status, "token": token}
             return {"ok": True, "token": token}
         if self.game is not None:
             self.game.clear_queued_goal()
+            self.game.set_auto_play_on_arm(False)
+            obj = self.game.objective_snapshot()
+            if obj and obj.get("autonomous"):
+                self.game.halt_auto_continue()
         token = await self.game_permit.disarm_input(
             reason=require_text(data, "reason", "operator_disarm")
         )

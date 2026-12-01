@@ -23,6 +23,7 @@
     verified_changed: ["画面已变化", "ok"], waited: ["等待完成", "off"],
     done: ["已完成", "ok"], resolved: ["已选分支", "ok"],
     no_visual_change: ["画面无变化", "warn"], no_new_frame: ["无新帧", "warn"],
+    dead_point_blocked: ["已拦截死点", "warn"],
     vlm_error: ["模型超时/错误", "err"], proposal_error: ["动作格式错误", "err"],
     rejected: ["未获授权被拒", "err"], control_released: ["控制已释放", "warn"],
     stop: ["主动停机", "warn"],
@@ -194,9 +195,15 @@
       lCount.textContent = "最多 " + queued.max_steps + " 步";
       lGoal.textContent = queued.description;
     } else if (obj) {
-      lBadge.textContent = obj.auto_continue ? "总目标推进中" : (obj.paused_for_takeover ? "接管暂缓" : "总目标已停");
+      const auto = Boolean(obj.autonomous);
+      lBadge.textContent = obj.auto_continue
+        ? (auto ? "自主游玩中" : "总目标推进中")
+        : (obj.paused_for_takeover ? "接管暂缓" : (auto ? "自主已停" : "总目标已停"));
       lBadge.dataset.state = obj.auto_continue ? "ok" : (obj.paused_for_takeover ? "warn" : "off");
-      lCount.textContent = "已完成 " + obj.completed_steps + "/" + obj.max_auto_steps + " 轮";
+      const retry = obj.consecutive_stuck
+        ? " · 换路重试 " + obj.consecutive_stuck + "/" + (obj.max_consecutive_stuck || 3)
+        : "";
+      lCount.textContent = "已完成 " + obj.completed_steps + "/" + obj.max_auto_steps + " 轮" + retry;
       lGoal.textContent = obj.description;
     } else {
       lBadge.textContent = "空闲"; lBadge.dataset.state = "off";
@@ -243,8 +250,8 @@
     }
     runAction(btn, () => api("game/arm", {wait_for_focus: true}), res => (
       res.status === "waiting_focus"
-        ? "请切回游戏窗口并松开键鼠，约 2 秒后自动开启代打"
-        : "已开启游戏代打"
+        ? "请切回游戏窗口并松开键鼠，约 2 秒后自动开启代打并开始游玩"
+        : "已开启游戏代打，正在观察画面开始游玩"
     ));
   });
 
@@ -287,7 +294,7 @@
       const status = getStatus();
       let armStatus = status?.game_permit?.armed ? "armed" : "off";
       if (wantArm && !status?.game_permit?.armed) {
-        const armed = await api("game/arm", {wait_for_focus: true});
+        const armed = await api("game/arm", {wait_for_focus: true, auto_play: false});
         armStatus = armed.status || "armed";
       }
       if (mode === "continuous") {

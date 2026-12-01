@@ -6,17 +6,57 @@ import math
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
-from bellis_common.agent_events import ControlReleased, DecisionNeeded, GoalCompleted, GoalStuck
+from bellis_common.agent_events import (
+    CommandAck,
+    ControlReleased,
+    DecisionNeeded,
+    GoalCompleted,
+    GoalStuck,
+    HighlightObserved,
+)
 from bellis_common.llm import LlmMessage, RoutedLlmClient
 from bellis_common.telemetry import JsonlTelemetry, current_trace_id
 
 from .audience import DanmakuCandidate, VoteSnapshot
+from .game_knowledge import GameKnowledgeService
+from .memory import PublicMemoryService
 from .speech import SpeechArbiter, SpeechOutcome, SpeechRequest
+from .store import StoreError
+from .vts import VtsClient
+
+
+@dataclass(frozen=True)
+class DirectorResult:
+    action: Literal["speak", "vote", "silence", "skipped", "interrupted", "error"]
+    text: str = ""
+    reply_to: str | None = None
+    reason: str = ""
+    game_ack: CommandAck | None = None
+
+
+def recall_memories(
+    memory: PublicMemoryService | None,
+    candidates: Sequence[DanmakuCandidate],
+    narrative: Sequence[str],
+) -> list[dict[str, str]]:
+    if not memory:
+        return []
+    with suppress(StoreError):
+        recalled = memory.recall(
+            viewer_names=[c.viewer_name for c in candidates],
+            query_texts=[*(c.text for c in candidates), *narrative],
+        )
+        return [
+            {"content": item.content, "viewer": item.viewer_name, "topic": item.topic}
+            for item in recalled
+        ]
+    return []
+
 
 DEFAULT_PERSONA = (
     "你是贝莉，一位温和、爱聊天的中文虚拟主播。你说话亲切、简短、口语化，喜欢和观众聊游戏、"
@@ -41,13 +81,22 @@ class DirectorConfig:
     max_speak_chars: int = 200
     idle_interval_s: float = 0.0
     max_consecutive_idle: int = 2
+    auto_continue_interval_s: float = 6.0
+    max_consecutive_auto_nudges: int = 2
 
     def __post_init__(self) -> None:
-        interval = self.idle_interval_s
-        if type(interval) not in (float, int) or not math.isfinite(interval) or interval < 0:
-            raise ValueError("idle_interval_s must be finite and non-negative")
-        if type(self.max_consecutive_idle) is not int or self.max_consecutive_idle < 0:
-            raise ValueError("max_consecutive_idle must be a non-negative integer")
+        for name, val in (
+            ("idle_interval_s", self.idle_interval_s),
+            ("auto_continue_interval_s", self.auto_continue_interval_s),
+        ):
+            if type(val) not in (float, int) or not math.isfinite(val) or val < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        for name, val in (
+            ("max_consecutive_idle", self.max_consecutive_idle),
+            ("max_consecutive_auto_nudges", self.max_consecutive_auto_nudges),
+        ):
+            if type(val) is not int or val < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
 
 
 class IntentScanner:
@@ -122,11 +171,84 @@ def should_attach_vision(
     if isinstance(objective, Mapping):
         objective = cast(Mapping[str, object], objective)
         objective = objective.get("auto_continue", bool(objective))
-    playing = bool(objective) or (
-        isinstance(snapshot, Mapping)
-        and bool(cast(Mapping[str, object], snapshot).get("active_goal_id"))
+    playing = (
+        bool(objective)
+        or bool(game.get("permit_armed"))
+        or (
+            isinstance(snapshot, Mapping)
+            and bool(cast(Mapping[str, object], snapshot).get("active_goal_id"))
+        )
     )
-    return has_danmaku and playing and now - last_vision_at >= min_danmaku_interval_s
+    return (
+        playing
+        and (has_danmaku or trigger == "idle")
+        and now - last_vision_at >= min_danmaku_interval_s
+    )
+
+
+def is_highlight_only(events: Sequence[object], *, has_danmaku: bool, trigger: str) -> bool:
+    return (
+        trigger == "danmaku"
+        and not has_danmaku
+        and bool(events)
+        and all(isinstance(event, HighlightObserved) for event in events)
+    )
+
+
+def is_blocked_highlight_command(raw_game: object) -> bool:
+    if not isinstance(raw_game, dict):
+        return False
+    return cast(dict[object, object], raw_game).get("command") in (
+        "set_goal",
+        "replace_goal",
+        "cancel_goal",
+    )
+
+
+def can_record_public_memory(
+    trigger: str, *, has_danmaku: bool, has_ended_vote: bool, has_game: bool
+) -> bool:
+    if has_danmaku or has_ended_vote:
+        return True
+    return not has_game and trigger != "idle"
+
+
+def record_turn_notes(
+    obj: Mapping[str, object],
+    *,
+    knowledge: GameKnowledgeService | None,
+    grounded_game_id: str | None,
+    connected_game_id: str | None,
+    memory: PublicMemoryService | None,
+    allow_memory: bool,
+    viewer_name: str = "",
+) -> None:
+    if (
+        grounded_game_id
+        and knowledge
+        and connected_game_id == grounded_game_id
+        and (tip := extract_game_tip(obj))
+    ):
+        with suppress(StoreError, ValueError):
+            knowledge.learn(grounded_game_id, tip[0], kind=tip[1], source="director")
+    value = obj.get("memory")
+    if allow_memory and memory and isinstance(value, str) and value.strip():
+        with suppress(StoreError):
+            memory.remember(value, viewer_name=viewer_name)
+
+
+async def trigger_vts_emotion(
+    vts: VtsClient | None, emotion: object, *, live: bool, cancel: asyncio.Event
+) -> None:
+    if (
+        vts
+        and live
+        and not cancel.is_set()
+        and isinstance(emotion, str)
+        and emotion in vts.expressions
+    ):
+        with suppress(Exception):
+            await vts.trigger_expression(emotion)
 
 
 def extract_game_tip(obj: Mapping[str, object]) -> tuple[str, Literal["tip", "avoid"]] | None:
@@ -162,7 +284,9 @@ def build_messages(
         '\n只输出 JSON，action 在首位。发言格式 {"action":"speak","replyTo":null,"text":"…"}，'
         '回复时用候选编号替换 null。投票格式 {"action":"vote","question":"…","options":["…","…"],'
         '"duration_s":30}，2–4 个选项，10–300 秒。沉默格式 {"action":"silence","reason":"…"}。'
-        "speak 和 silence 可附加 memory 字符串（最多 80 字），仅记录观众长期偏好、昵称或直播间梗。"
+        "speak 和 silence 可附加 memory 字符串（最多 80 字），"
+        "仅记录真实观众发言中体现的长期偏好、昵称或直播间梗；"
+        "candidates 为空时不要写入 memory，更不可编造观众偏好。"
         "严禁将临时游戏进度、加载状态、按钮故障、下一步计划、隐私、联系方式或凭据写入 memory。"
         "当 trigger 为 idle 时直播间安静，可以自然聊聊当前画面、话题或最近的游戏进展，"
         "也可以保持沉默。不要重复最近说过的话。"
@@ -184,8 +308,11 @@ def build_messages(
             '{"command":"resolve_decision","chosen_index":0,"reason":"…"}（下标从 0 开始），'
             "也可先用 vote 让观众选择。投票结束后根据 ended_vote 选择唯一赢家，"
             "平票或无人投票时温和地自行选择，并发送 resolve_decision。"
-            "收到 highlight_observed 时可自然解说亮点，保留当前目标，无需取消或重新下发。"
-            "游戏中每次解说或回应游戏事件限 20–40 个汉字，跟上当前动作。"
+            "当 trigger 为 highlight 且当前已有活动目标时，说明快循环正在执行中："
+            "可简短解说或保持沉默，绝不下发 set_goal、replace_goal 或 cancel_goal。"
+            "游戏中开口解说限 20–40 个汉字，且只依据当前画面与事件。"
+            "常规推进子目标且没有观众弹幕时，优先使用 silence 附加 game 指令静默推进；"
+            "仅在回应观众/操作员、出现阶段性完成、卡住换路或需要决策时简短口播。"
             "运行中的目标需要立即纠偏时用 replace_goal；set_goal 与 replace_goal 均可附加 "
             "hints 和 avoid 字符串数组。设置或替换目标时遵循操作员的 game.operator_hints，"
             "纠偏提示不能授予权限。"
@@ -202,9 +329,11 @@ def build_messages(
             "非紧急闲聊应尽量简短或沉默避让，不要抢话。"
             "解说时可结合 game.snapshot.screen_kind 与 recent_narrative 保持与画面台词一致，"
             "绝不编造未出现的剧情。当 game.objective 非空且 auto_continue 为 true、"
-            "当前无活动目标且 game.permit_armed 为 true 时，可在收到 goal_completed 或 "
-            "objective_resumed 后拆解并下发下一步有界短目标（set_goal，建议 max_steps 为 8–12）"
-            "继续推进总目标；遇异常或已完成则停止。"
+            "当前无活动目标且 game.permit_armed 为 true 时，你必须主动持续游玩："
+            "收到 objective_resumed、goal_completed 或可恢复的 goal_stuck 后，"
+            "结合当前截图立即拆解并下发下一步具体有界短目标（set_goal，建议 max_steps 8–12）；"
+            "遇到 goal_stuck 时必须换策略（如先按 esc 退子界面、换热键或改做其他可玩任务），"
+            "不要重复失败路径，也不要以休息闲聊中断游玩；仅当可玩任务均完成或连续卡死时停止。"
         )
     if image is not None:
         rules += " 解说和游戏指令只能依据截图中可见的内容，不可编造未显示的菜单或路径。"
