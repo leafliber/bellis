@@ -38,7 +38,8 @@ controls_hint = """Game-specific PC controls:
   - f: interact / talk / activate nearby prompt
   - space: advance dialogue or confirm
   - w/a/s/d via hold_key: move character in overworld
-  - r: toggle Auto-Battle (自动战斗) during combat; q/e/1/2/3/4: combat skills/ultimates"""
+  - r: toggle Auto-Battle (自动战斗) during combat; q/e/1/2/3/4: combat skills/ultimates
+- NEVER click embedded browser / webview launcher icons in the Phone Menu or HUD (游戏工具, 公告, 社区, 米游社, 攻略, 客服, 问卷, 特别活动网页, 反馈, etc.), as they open an external browser window outside capture and interrupt control. Prefer keyboard hotkeys (f4, esc, j, m) instead of clicking small Phone Menu icons."""
 
 [input.keys]
 esc = 1

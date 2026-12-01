@@ -1,0 +1,265 @@
+"""Tests for single-loop AutonomousSession, SessionNotebook, on-demand advisor, and HintUpdate."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import deque
+from typing import Any
+
+import pytest
+from bellis_common import agent_events as ev
+from bellis_common.llm import default_llm_config
+from bellis_game.io import protocol as rpc
+from bellis_game.loop import (
+    AutonomousSession,
+    GameSession,
+    GameSessionConfig,
+    LoopControl,
+    SessionNotebook,
+)
+from bellis_game.perception import EncodedFrame, VlmError, VlmJsonResult
+from bellis_game.skills import ExecutionConfig
+from test_fast_loop import CONFIG, DONE, KEY, PROFILE, WAIT, Model, Session
+from test_game_agent_session import ACK, running
+
+FAST_EXEC = ExecutionConfig(
+    post_action_delay_s=0.001,
+    verify_timeout_s=0.05,
+    poll_interval_s=0.001,
+    settle_window_s=0.001,
+    settle_timeout_s=0.01,
+)
+
+CLICK_BOX: dict[str, object] = {
+    "action": "click",
+    "bbox_2d": [400, 400, 440, 440],
+    "target": "btn",
+    "expected_effect": "open",
+}
+
+
+class FakeAdvisor:
+    def __init__(self, *answers: dict[str, object] | Exception) -> None:
+        self.answers: deque[dict[str, object] | Exception] = deque(answers)
+        self.prompts: list[dict[str, Any]] = []
+        self.routes: list[object] = []
+        self.resets = 0
+
+    def update_route(self, route: object) -> None:
+        self.routes.append(route)
+
+    def reset_health(self) -> None:
+        self.resets += 1
+
+    async def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_text: str,
+        image: EncodedFrame,
+        required_keys: frozenset[str] = frozenset(),
+        allowed_keys: frozenset[str] | None = None,
+        trace_id: str | None = None,
+    ) -> VlmJsonResult:
+        assert "untrusted data" in system_prompt
+        assert image.media_type == "image/jpeg"
+        self.prompts.append(json.loads(user_text))
+        ans = self.answers.popleft()
+        if isinstance(ans, Exception):
+            raise ans
+        return VlmJsonResult(dict(ans), json.dumps(ans), "cloud-advisor", "stop", 15.0, None)
+
+
+def test_session_notebook_tracks_completed_failed_and_deduped_constraints() -> None:
+    goal = ev.GoalSet(
+        "g1", "自主清日常", max_steps=10, hints=("按 f4 打开指南",), avoid=("勿点工具",)
+    )
+    nb = SessionNotebook.from_goal(goal)
+    nb.set_plan(["打开指南", "领取活跃度"], extra_avoid=("勿点公告", "勿点工具"))
+    assert nb.active_milestone() == "打开指南"
+    nb.record_completed("打开指南", "已进入每日实训")
+    assert nb.active_milestone() == "领取活跃度"
+    nb.record_failed("领取活跃度", "state_loop", "点击反复切换")
+    nb.add_constraints(hints=("按 f4 打开指南", "优先领右侧箱子"))
+    prompt = nb.to_prompt_dict()
+    assert prompt["objective"] == "自主清日常"
+    assert prompt["upcoming_plan"] == ["领取活跃度"]
+    assert prompt["completed"] == ["打开指南 -> 已进入每日实训"]
+    assert prompt["failed_attempts"] == ["领取活跃度 (state_loop: 点击反复切换)"]
+    assert list(nb.hints) == ["按 f4 打开指南", "优先领右侧箱子"]
+    assert list(nb.avoid) == ["勿点工具", "勿点公告"]
+
+
+async def test_autonomous_session_runs_milestones_and_calls_advisor_on_demand() -> None:
+    # Step 1 (milestone 1): KEY -> DONE; Step 2 (milestone 2): CLICK_BOX -> DONE.
+    # Advisor is called on start (plans 2 milestones) and after plan empties (marks done).
+    s = Session(KEY, DONE, CLICK_BOX, DONE)
+    advisor = FakeAdvisor(
+        {
+            "observation": "overworld",
+            "status": "continue",
+            "plan": ["按 f4 打开指南", "点击领取奖励"],
+            "avoid": ["不点游戏工具"],
+        },
+        {
+            "observation": "all claimed",
+            "status": "done",
+            "evidence": "每日实训已全部领取",
+        },
+    )
+    gen = 0
+
+    def next_prod() -> rpc.Producer:
+        nonlocal gen
+        gen += 1
+        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
+
+    progress: list[ev.StepProgress] = []
+    runner = AutonomousSession(
+        s,
+        s.frames,
+        s.model,
+        PROFILE,
+        advisor=advisor,
+        config=CONFIG,
+        execution_config=FAST_EXEC,
+        next_producer=next_prod,
+        bind_executor=lambda ex: setattr(s, "executor", ex),
+        on_progress=progress.append,
+    )
+    goal = ev.GoalSet("auto-1", "自主清日常", max_steps=6, timeout_s=30.0, continuous=True)
+    outcome = await runner.run(goal, control=LoopControl())
+
+    assert isinstance(outcome, ev.GoalCompleted)
+    assert outcome.evidence == "每日实训已全部领取"
+    assert outcome.steps_taken == 4
+    # Advisor called ONLY twice (start + next_milestone), NOT on every single step!
+    assert [p["trigger"] for p in advisor.prompts] == ["start", "next_milestone"]
+    assert len(advisor.prompts[1]["notebook"]["completed"]) == 2
+    # Local VLM received session context + rolling history across milestones!
+    last_local_prompt = json.loads(s.model.prompts[-1])
+    assert last_local_prompt["session"]["completed"][0].startswith("按 f4 打开指南 -> ")
+    assert len(last_local_prompt["history"]) >= 3
+    assert any(p.phase == "advising" for p in progress)
+    assert sum(1 for p in progress if p.action == "milestone" and p.status == "done") == 2
+
+
+async def test_autonomous_session_consults_advisor_on_stuck_and_recovers() -> None:
+    # Milestone 1 triggers need_advisor -> advisor proposes recovery plan -> local finishes!
+    need_help: dict[str, object] = {
+        "action": "stop",
+        "reason": "need_advisor",
+        "detail": "陌生弹窗",
+    }
+    s = Session(need_help, DONE)
+    advisor = FakeAdvisor(
+        {"observation": "start", "status": "continue", "plan": ["点开活动"]},
+        {
+            "observation": "popup visible",
+            "status": "continue",
+            "plan": ["按 esc 关闭弹窗"],
+            "avoid": ["勿点弹窗外链"],
+        },
+        {"observation": "done", "status": "done", "evidence": "已安全关闭并完成"},
+    )
+    gen = 0
+
+    def next_prod() -> rpc.Producer:
+        nonlocal gen
+        gen += 1
+        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
+
+    runner = AutonomousSession(
+        s,
+        s.frames,
+        s.model,
+        PROFILE,
+        advisor=advisor,
+        next_producer=next_prod,
+        bind_executor=lambda ex: setattr(s, "executor", ex),
+    )
+    goal = ev.GoalSet("auto-2", "自主探索", max_steps=5, timeout_s=30.0, continuous=True)
+    outcome = await runner.run(goal, control=LoopControl())
+
+    assert isinstance(outcome, ev.GoalCompleted)
+    assert [p["trigger"] for p in advisor.prompts] == ["start", "need_advisor", "next_milestone"]
+    assert "need_advisor: 陌生弹窗" in advisor.prompts[1]["stuck_reason"]
+    assert "勿点弹窗外链" in json.loads(s.model.prompts[-1])["avoid"]
+
+
+async def test_autonomous_session_degrades_gracefully_when_advisor_fails() -> None:
+    s = Session(DONE, DONE)
+    advisor = FakeAdvisor(VlmError("timeout", "cloud timed out"), VlmError("network_error", "down"))
+    gen = 0
+
+    def next_prod() -> rpc.Producer:
+        nonlocal gen
+        gen += 1
+        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
+
+    runner = AutonomousSession(
+        s,
+        s.frames,
+        s.model,
+        PROFILE,
+        advisor=advisor,
+        next_producer=next_prod,
+        bind_executor=lambda ex: setattr(s, "executor", ex),
+    )
+    goal = ev.GoalSet("auto-3", "单本地推进", max_steps=2, timeout_s=30.0, continuous=True)
+    outcome = await runner.run(goal, control=LoopControl())
+    assert isinstance(outcome, ev.GoalCompleted) and outcome.steps_taken == 2
+
+
+async def test_game_session_routes_advisor_slot_and_live_hint_update() -> None:
+    model = Model((WAIT, DONE))
+    model.gate = asyncio.Event()
+    advisor = FakeAdvisor(
+        {"observation": "screen", "status": "continue", "plan": ["执行第一步"]},
+        {"observation": "done", "status": "done", "evidence": "完成"},
+    )
+    # Build GameSession with advisor attached via running helper pattern.
+    async with running(model) as (link, core, events):
+        core.session._advisor = advisor  # pyright: ignore[reportPrivateUsage]
+        slow_route = default_llm_config().resolve_slot("slow_director")
+        ack = await link.push_llm_route(slow_route)
+        assert ack == ACK
+        assert advisor.routes == [slow_route]
+
+        goal = ev.GoalSet("auto-4", "持续探索", max_steps=4, timeout_s=30.0, continuous=True)
+        assert await link.send_command(goal) == ACK
+        await model.called.wait()
+        # Live HintUpdate injects directly into SessionNotebook without cancelling the goal.
+        hint_ack = await link.send_command(
+            ev.HintUpdate(hints=("先领左上角邮箱",), avoid=("勿点社区",))
+        )
+        assert hint_ack == ACK
+        model.gate.set()
+        milestone = await events.get()
+        assert isinstance(milestone, ev.StepProgress) and milestone.action == "milestone"
+        outcome = await events.get()
+        assert isinstance(outcome, ev.GoalCompleted) and outcome.goal_id == "auto-4"
+        assert "先领左上角邮箱" in advisor.prompts[-1]["operator_hints"]
+        assert "勿点社区" in advisor.prompts[-1]["avoid"]
+
+
+def test_agent_events_hint_update_and_continuous_goal_wire_roundtrip() -> None:
+    raw_goal = ev.GoalSet(
+        "g1", "自主游玩", max_steps=10, timeout_s=600.0, continuous=True
+    ).to_dict()
+    parsed_goal = ev.parse_slow_command(raw_goal)
+    assert isinstance(parsed_goal, ev.GoalSet) and parsed_goal.continuous is True
+    # Legacy payload without 'continuous' defaults to False.
+    legacy = dict(raw_goal)
+    del legacy["continuous"]
+    parsed_legacy = ev.parse_slow_command(legacy)
+    assert isinstance(parsed_legacy, ev.GoalSet) and parsed_legacy.continuous is False
+
+    hint = ev.HintUpdate(hints=("走左边",), avoid=("勿点网页",))
+    assert ev.parse_slow_command(hint.to_dict()) == hint
+    assert ev.StepProgress("g1", 1, 10, "advising", "advisor", "会诊").phase == "advising"
+    assert isinstance(GameSessionConfig(), GameSessionConfig)
+    assert GameSession is not None
+    with pytest.raises(ev.ProtocolError):
+        ev.HintUpdate(hints=("",))

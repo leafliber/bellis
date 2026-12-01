@@ -21,7 +21,11 @@ from .game_knowledge import (
     GameKnowledge,
     GameKnowledgeService,
     WorkingBlackboard,
+    apply_objective_event,
+    build_director_context,
+    build_objective_goal,
     merge_goal_knowledge,
+    select_grounded_game_id,
 )
 from .game_knowledge import SessionObjective as SessionObjective
 from .game_knowledge import parse_game_directive as parse_game_directive
@@ -58,6 +62,7 @@ class GameController:
         self._consecutive_stuck = 0
         self._auto_play_on_arm = False
         self._emergency_halted = False
+        self._active_continuous = False
         self._queued_goal: ev.GoalSet | None = None
         self._queued_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -156,6 +161,7 @@ class GameController:
                 error=None if ack.accepted else ack.reason,
             )
             if ack.accepted and isinstance(command, ev.GoalSet):
+                self._active_continuous = command.continuous
                 self._blackboard.on_goal_dispatched(command.description)
             if isinstance(command, ev.GoalCancel) and source == IntentSource.OPERATOR:
                 self._queued_goal = None
@@ -354,14 +360,32 @@ class GameController:
             return True
         return False
 
-    def should_auto_advance(self) -> bool:
+    def is_autonomous_active(self) -> bool:
+        obj = self._objective
+        return obj is not None and (obj.auto_continue or self._paused_for_takeover)
+
+    def has_active_continuous_goal(self) -> bool:
+        return self._active_continuous and self.link.snapshot().active_goal_id is not None
+
+    def dispatch_objective_queued(self) -> bool:
         obj = self._objective
         if obj is None or not obj.auto_continue or obj.completed_steps >= obj.max_auto_steps:
             return False
-        if not (self._permit_armed and self._permit_armed()):
-            return False
         snap = self.link.snapshot()
-        return snap.connected and snap.active_goal_id is None and snap.pending_decision is None
+        if not snap.connected or snap.active_goal_id is not None:
+            return False
+        self.dispatch_queued(build_objective_goal(obj))
+        return True
+
+    async def push_hint_if_active(self, hints: tuple[str, ...]) -> bool:
+        if not (self.has_active_continuous_goal() and self.link.connected):
+            return False
+        with suppress(SafetyError, ch.ChannelError, ch.RpcError, ProtocolError):
+            ack = await self.dispatch(
+                ev.HintUpdate(hints=hints), source=IntentSource.OPERATOR, holder="operator"
+            )
+            return ack.accepted
+        return False
 
     def on_game_event(self, event: ev.FastEvent) -> None:
         replaced = (
@@ -380,36 +404,21 @@ class GameController:
         if fatal:
             self._emergency_halted = True
             self._auto_play_on_arm = False
-        obj = self._objective
-        if obj is None:
-            return
-        if isinstance(event, ev.GoalCompleted):
-            self._paused_for_takeover = False
-            self._consecutive_stuck = 0
-            completed = obj.completed_steps + 1
-            self._objective = replace(
-                obj,
-                completed_steps=completed,
-                auto_continue=obj.auto_continue and completed < obj.max_auto_steps,
+        was_continuous = self._active_continuous
+        if isinstance(event, ev.GoalCompleted | ev.GoalStuck | ev.ControlReleased) and not replaced:
+            self._active_continuous = False
+        if self._objective is not None:
+            self._objective, self._paused_for_takeover, self._consecutive_stuck = (
+                apply_objective_event(
+                    self._objective,
+                    event,
+                    was_continuous=was_continuous,
+                    replaced=replaced,
+                    fatal=fatal,
+                    paused_for_takeover=self._paused_for_takeover,
+                    consecutive_stuck=self._consecutive_stuck,
+                )
             )
-        elif isinstance(event, ev.ControlReleased):
-            recoverable = (
-                event.reason in (ReleaseReason.TAKEOVER, ReleaseReason.FOCUS_LOST)
-                and not fatal
-                and obj.auto_continue
-            )
-            self._paused_for_takeover = recoverable
-            self.halt_auto_continue()
-        elif isinstance(event, ev.GoalStuck):
-            if replaced:
-                return
-            self._paused_for_takeover = False
-            if event.reason == "cancelled":
-                self.halt_auto_continue()
-                return
-            self._consecutive_stuck += 1
-            if self._consecutive_stuck >= MAX_CONSECUTIVE_STUCK:
-                self.halt_auto_continue()
 
     async def cancel_for_stop(self, reason: str = "host_stopped") -> None:
         self._paused_for_takeover = False
@@ -451,35 +460,26 @@ class GameController:
         self, trigger: str, events: Sequence[ev.FastEvent], has_viewers: bool
     ) -> str | None:
         snap = self._game_snapshot()
-        if trigger == "idle" or not snap.connected:
-            return None
-        playing = self._objective or snap.active_goal_id or self._blackboard.last_stuck
-        if (
-            trigger == "operator_hint"
-            or (has_viewers and playing)
-            or any(isinstance(event, ev.GoalCompleted | ev.GoalStuck) for event in events)
-        ):
-            return snap.game_id
-        return None
+        playing = bool(self._objective or snap.active_goal_id or self._blackboard.last_stuck)
+        return select_grounded_game_id(
+            connected=snap.connected, game_id=snap.game_id, trigger=trigger,
+            events=events, has_viewers=has_viewers, playing=playing,
+        )  # fmt: skip
 
     def director_context(self, events: Sequence[ev.FastEvent]) -> dict[str, object]:
         snap = self._game_snapshot()
-        observations = [event.to_dict() for event in events]
-        texts = [v for event in observations for v in event.values() if isinstance(v, str)]
-        knowledge = [
-            {"content": k.content, "kind": k.kind, "source": k.source}
-            for k in self._recall(snap, texts)
-        ]
-        return {
-            "snapshot": asdict(snap),
-            "permit_armed": bool(self._permit_armed and self._permit_armed()),
-            "objective": self.objective_snapshot(),
-            "events": observations,
-            **({"working_state": bb} if (bb := self._blackboard.snapshot()) else {}),
-            **({"knowledge": knowledge} if knowledge else {}),
-            **({"operator_hints": list(self._operator_hints)} if self._operator_hints else {}),
-            **({"last_dispatch": self._last_dispatch} if self._last_dispatch else {}),
-        }
+        obs = [event.to_dict() for event in events]
+        texts = [v for event in obs for v in event.values() if isinstance(v, str)]
+        return build_director_context(
+            snapshot=asdict(snap),
+            permit_armed=bool(self._permit_armed and self._permit_armed()),
+            objective=self.objective_snapshot(),
+            events=obs,
+            working_state=self._blackboard.snapshot(),
+            knowledge=self._recall(snap, texts),
+            operator_hints=tuple(self._operator_hints),
+            last_dispatch=self._last_dispatch,
+        )
 
     async def close(self) -> None:
         self._closed = True

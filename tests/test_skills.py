@@ -156,17 +156,49 @@ def test_decision(payload: dict[str, object], expected: ActionProposal) -> None:
         {"action": "stop", "reason": "exit", "detail": 2},
         {"action": "wait"},
         {"action": "wait", "duration_ms": 100, "reason": []},
-        *({"action": "wait", "duration_ms": d} for d in (99, 5001, "100", True, 100.0)),
+        *({"action": "wait", "duration_ms": d} for d in (99, 5001, "100", True, 100.5)),
         *(
             {"action": "click", "target": "ok", "nx": 0, "ny": 1, name: v}
             for name in ("nx", "ny")
             for v in (True, "0", -0.01, 1.01, float("inf"), float("nan"))
         ),
+        {"action": "click", "target": "ok", "x": 500, "y": 500, "nx": 0.5, "ny": 0.5},
+        {"action": "click", "target": "ok", "x": 1001, "y": 500},
+        {"action": "click", "target": "ok", "bbox_2d": [600, 100, 400, 200]},
+        {"action": "click", "target": "ok", "bbox_2d": [100, 200, 300]},
     ],
 )
 def test_invalid_decision(payload: dict[str, object]) -> None:
     with pytest.raises(ProposalError):
         parse_agent_decision({"observation": "screen", **payload})
+
+
+def test_thousand_scale_coordinates_and_whole_float_durations() -> None:
+    box = parse_agent_decision(
+        {"observation": "btn", "action": "click", "bbox_2d": [400, 560, 440, 600], "target": "Map"}
+    )
+    assert box.proposal == ClickProposal(0.42, 0.58, "Map")
+    pt = parse_agent_decision(
+        {"observation": "btn", "action": "click", "x": 835, "y": 345, "target": "Guide"}
+    )
+    assert pt.proposal == ClickProposal(0.835, 0.345, "Guide")
+    sc = parse_agent_decision(
+        {
+            "observation": "list",
+            "action": "scroll",
+            "x": 500,
+            "y": 500,
+            "notches": -3.0,
+            "target": "items",
+        }
+    )
+    assert sc.proposal == ScrollProposal(0.5, 0.5, -3, "items")
+    wt = parse_agent_decision({"observation": "anim", "action": "wait", "duration_ms": 2000.0})
+    assert wt.proposal == WaitProposal(2000)
+    hd = parse_agent_decision(
+        {"observation": "move", "action": "hold_key", "key": "w", "duration_ms": 500.0}
+    )
+    assert hd.proposal == HoldKeyProposal("w", 500)
 
 
 @pytest.mark.parametrize(
@@ -215,7 +247,8 @@ def test_action_specific_fields() -> None:
     ]
     assert (
         DECISION_REQUIRED_KEYS.union(
-            {"highlight", "screen_kind", "dialogue_line", "prev_succeeded"}, *payloads
+            {"highlight", "screen_kind", "dialogue_line", "prev_succeeded", "x", "y", "bbox_2d"},
+            *payloads,
         )
         == DECISION_ALLOWED_KEYS
     )

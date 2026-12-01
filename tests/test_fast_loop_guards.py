@@ -175,6 +175,19 @@ def test_same_screen_progress_skips_waits_and_resets_on_transition() -> None:
     assert step(b, b, "key_press", "verified_changed", "minor") == "no_visual_progress"
 
 
+@pytest.mark.parametrize("period", [2, 3, 4])
+def test_state_loop_tracker_detects_periods_2_to_4(period: int) -> None:
+    tracker = StateLoopTracker(max_no_progress=5)
+    sigs = [bytes([i * 50]) for i in range(period)]
+    seq = sigs + sigs
+    result: str | None = None
+    for before, after in zip(seq, seq[1:], strict=False):
+        result = tracker.observe_transition(
+            before, after, action="click", status="verified_changed", change_level="major"
+        )
+    assert result == "state_loop"
+
+
 class HoverSession(Session):
     async def submit_action_block(self, block: rpc.ActionBlock) -> rpc.ActionSubmitResult:
         result = await super().submit_action_block(block)

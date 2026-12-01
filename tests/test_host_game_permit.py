@@ -167,7 +167,11 @@ async def test_operator_routes_and_downward_sync(running: tuple[HostApp, Browser
     game = app.game_permit
     assert (await browser.api("/api/game/arm", {}))[0] == 503
     assert not (await browser.api("/api/status"))[1]["game_permit"]["connected"]
-    async with pipe(game) as peer, agent_peer(app):
+    async with pipe(game) as peer, agent_peer(app) as agent_p:
+        agent_p.handle(
+            agent_events.AgentLinkMethods.HOST_COMMAND,
+            lambda _: agent_events.CommandAck(True).to_dict(),
+        )
         await start_capture(peer, game)
         renew = respond(peer, PermitMethods.LEASE_RENEW)
         revoke = respond(peer, PermitMethods.LEASE_REVOKE)
@@ -416,7 +420,11 @@ async def test_wait_for_focus_arm_activates_on_focus_and_clears_on_pause(
     app, browser = running
     game = app.game_permit
     app.safety.start_live()
-    async with pipe(game) as peer, agent_peer(app):
+    async with pipe(game) as peer, agent_peer(app) as agent_p:
+        agent_p.handle(
+            agent_events.AgentLinkMethods.HOST_COMMAND,
+            lambda _: agent_events.CommandAck(True).to_dict(),
+        )
         await start_capture(peer, game)
         respond(peer, PermitMethods.LEASE_RENEW)
         respond(peer, PermitMethods.LEASE_REVOKE)

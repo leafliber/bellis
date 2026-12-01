@@ -99,7 +99,11 @@ class Model:
         allowed_keys: frozenset[str] | None = None,
         trace_id: str | None = None,
     ) -> VlmJsonResult:
-        assert system_prompt == build_system_prompt(PROFILE)
+        assert system_prompt in (
+            build_system_prompt(PROFILE, overlay_grid=False),
+            build_system_prompt(PROFILE, overlay_grid=True),
+        )
+        self.last_system_prompt = system_prompt
         assert image.media_type == "image/jpeg"
         assert (required_keys, allowed_keys) == (DECISION_REQUIRED_KEYS, DECISION_ALLOWED_KEYS)
         self.prompts.append(user_text)
@@ -608,15 +612,11 @@ def test_system_prompt_scopes_actions_and_logical_keys() -> None:
         "delete",
         "settings",
         "irreversible",
-        "coordinate grid",
-        "0.05",
-        "minor lines",
-        ".x,.y",
+        "0-1000",
+        "bbox_2d",
         "flat JSON object",
         "NO nested objects",
         "NO extra keys",
-        "nx ticks",
-        "ny ticks",
         "Omit unused",
         "highlight",
         "2 to 4 distinct short choices",
@@ -625,11 +625,15 @@ def test_system_prompt_scopes_actions_and_logical_keys() -> None:
     ):
         assert rule in prompt
     assert (
-        "[0.0, 1.0]" in prompt
-        and "click | key_press | scroll | hold_key | wait | done | stop | ask_decision" in prompt
+        "click | key_press | scroll | hold_key | wait | done | stop | ask_decision" in prompt
         and '["a", "d", "s", "w"]' in prompt
         and "f4: open Interastral Peace Guide" in prompt
+        and "游戏工具" in prompt
     )
+    grid_prompt = build_system_prompt(PROFILE, overlay_grid=True)
+    for grid_rule in ("coordinate grid", "0.05", "minor lines", ".x,.y", "nx ticks", "ny ticks"):
+        assert grid_rule in grid_prompt
+    assert "[0.0, 1.0]" in grid_prompt
     restricted = replace(
         PROFILE,
         input_policy=replace(PROFILE.input_policy, scroll=False, hold_keys=(), max_hold_ms=None),
@@ -640,20 +644,23 @@ def test_system_prompt_scopes_actions_and_logical_keys() -> None:
     )
     click, done = (json.loads(line) for line in prompt.splitlines() if line.startswith("{"))
     assert (click["action"], done["action"]) == ("click", "done")
-    assert set(click) == {"observation", "action", "nx", "ny", "target"}
+    assert set(click) == {"observation", "action", "bbox_2d", "target"}
     assert set(done) == {"observation", "action", "evidence"}
+    grid_click, _ = (json.loads(line) for line in grid_prompt.splitlines() if line.startswith("{"))
+    assert set(grid_click) == {"observation", "action", "nx", "ny", "target"}
 
 
 @pytest.mark.parametrize("overlay_grid", [True, False])
 async def test_grid_option_reaches_encoder(
     overlay_grid: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert CONFIG.overlay_grid is True
+    assert CONFIG.overlay_grid is False
     encoder = Mock(wraps=vision.encode_frame)
     monkeypatch.setattr(vision, "encode_frame", encoder)
     s = Session(DONE, config=replace(CONFIG, overlay_grid=overlay_grid))
     assert isinstance(await s.loop.run_goal(GOAL), GoalCompleted)
     assert encoder.call_args.kwargs["overlay_grid"] is overlay_grid
+    assert s.model.last_system_prompt == build_system_prompt(PROFILE, overlay_grid=overlay_grid)
 
 
 def test_validation() -> None:

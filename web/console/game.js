@@ -7,8 +7,8 @@
 
   const PHASES = {
     idle: "空闲", starting: "启动中", transition_wait: "等待画面过渡",
-    thinking: "看图思考中", voice_wait: "避让游戏配音", acting: "执行动作并核验",
-    decision_wait: "等待人工选择", step_done: "准备下一步",
+    advising: "云端规划/会诊中", thinking: "看图思考中", voice_wait: "避让游戏配音",
+    acting: "执行动作并核验", decision_wait: "等待人工选择", step_done: "准备下一步",
   };
   const SCREENS = {
     overworld: "大世界", menu: "菜单", dialogue: "剧情对话", choice: "分支选项",

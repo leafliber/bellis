@@ -11,7 +11,15 @@ from typing import Literal, cast
 from uuid import uuid4
 
 from bellis_common import agent_events as ev
-from bellis_common.agent_events import FastEvent, GoalCompleted, GoalSet, GoalStuck
+from bellis_common.agent_events import (
+    ControlReleased,
+    FastEvent,
+    GoalCompleted,
+    GoalSet,
+    GoalStuck,
+    StepProgress,
+)
+from bellis_common.permit import ReleaseReason
 
 from .memory import (
     check_public_memory_text,
@@ -44,6 +52,54 @@ class SessionObjective:
             raise ValueError("max_auto_steps must be an integer in [1, 30]")
         if type(self.completed_steps) is not int or self.completed_steps < 0:
             raise ValueError("completed_steps must be non-negative")
+
+
+def build_objective_goal(objective: SessionObjective) -> GoalSet:
+    remaining = max(1, objective.max_auto_steps - objective.completed_steps)
+    return GoalSet(
+        uuid4().hex,
+        objective.description,
+        max_steps=remaining,
+        timeout_s=1800.0,
+        continuous=True,
+    )
+
+
+def apply_objective_event(
+    obj: SessionObjective,
+    event: FastEvent,
+    *,
+    was_continuous: bool,
+    replaced: bool,
+    fatal: bool,
+    paused_for_takeover: bool,
+    consecutive_stuck: int,
+) -> tuple[SessionObjective, bool, int]:
+    if isinstance(event, StepProgress) and event.action == "milestone" and event.status == "done":
+        completed = min(obj.max_auto_steps, obj.completed_steps + 1)
+        return replace(obj, completed_steps=completed), paused_for_takeover, 0
+    if isinstance(event, GoalCompleted):
+        completed = (
+            obj.completed_steps
+            if was_continuous and obj.completed_steps > 0
+            else min(obj.max_auto_steps, obj.completed_steps + 1)
+        )
+        auto = False if was_continuous else obj.auto_continue and completed < obj.max_auto_steps
+        return replace(obj, completed_steps=completed, auto_continue=auto), False, 0
+    if isinstance(event, ControlReleased):
+        recoverable = (
+            event.reason in (ReleaseReason.TAKEOVER, ReleaseReason.FOCUS_LOST)
+            and not fatal
+            and obj.auto_continue
+        )
+        return replace(obj, auto_continue=False), recoverable, consecutive_stuck
+    if isinstance(event, GoalStuck) and not replaced:
+        if was_continuous or event.reason == "cancelled":
+            return replace(obj, auto_continue=False), False, consecutive_stuck
+        stuck = consecutive_stuck + 1
+        auto = obj.auto_continue and stuck < MAX_CONSECUTIVE_STUCK
+        return replace(obj, auto_continue=auto), False, stuck
+    return obj, paused_for_takeover, consecutive_stuck
 
 
 def parse_game_directive(
@@ -82,6 +138,7 @@ def parse_game_directive(
         fields.setdefault("goal_id", uuid4().hex)
         fields.setdefault("max_steps", 8)
         fields.setdefault("trace_id", None)
+        fields.setdefault("continuous", False)
         goal = ev.GoalSet.from_dict({"type": ev.GoalSet.TAG, "timeout_s": timeout, **fields})
         if goal.max_steps > 20:
             raise ValueError("max_steps must be between 1 and 20")
@@ -235,6 +292,50 @@ class GameKnowledgeService:
         if type(entry_id) is not int or entry_id < 1:
             raise ValueError("expected positive integer knowledge id")
         return entry_id <= sys.maxsize and self.store.delete_game_knowledge(entry_id)
+
+
+def select_grounded_game_id(
+    *,
+    connected: bool,
+    game_id: str | None,
+    trigger: str,
+    events: Sequence[FastEvent],
+    has_viewers: bool,
+    playing: bool,
+) -> str | None:
+    if trigger == "idle" or not connected:
+        return None
+    if (
+        trigger == "operator_hint"
+        or (has_viewers and playing)
+        or any(isinstance(event, GoalCompleted | GoalStuck) for event in events)
+    ):
+        return game_id
+    return None
+
+
+def build_director_context(
+    *,
+    snapshot: dict[str, object],
+    permit_armed: bool,
+    objective: dict[str, object] | None,
+    events: Sequence[dict[str, object]],
+    working_state: dict[str, object] | None,
+    knowledge: Sequence[GameKnowledge],
+    operator_hints: Sequence[str],
+    last_dispatch: dict[str, object] | None,
+) -> dict[str, object]:
+    entries = [{"content": k.content, "kind": k.kind, "source": k.source} for k in knowledge]
+    return {
+        "snapshot": snapshot,
+        "permit_armed": permit_armed,
+        "objective": objective,
+        "events": list(events),
+        **({"working_state": working_state} if working_state else {}),
+        **({"knowledge": entries} if entries else {}),
+        **({"operator_hints": list(operator_hints)} if operator_hints else {}),
+        **({"last_dispatch": last_dispatch} if last_dispatch else {}),
+    }
 
 
 def merge_goal_knowledge(

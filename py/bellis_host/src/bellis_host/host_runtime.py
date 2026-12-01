@@ -245,6 +245,7 @@ class HostApp:
             on_event=self._on_game_event,
             on_llm_status=self.llm_manager.on_llm_status,
             fast_route_provider=partial(self.llm_manager.resolve_slot, "fast_vlm"),
+            advisor_route_provider=partial(self.llm_manager.resolve_slot, "slow_director"),
         )
         self.llm_manager.game_link = self.game_link
         stack.push_async_callback(self.game_link.close)
@@ -336,7 +337,7 @@ class HostApp:
             self.game.dispatch_queued(queued)
             return
         if self.game.activate_on_arm():
-            self.director.notify_objective_resumed()
+            self.game.dispatch_objective_queued()
 
     async def _run_obs_emergency(self) -> None:
         assert self.obs

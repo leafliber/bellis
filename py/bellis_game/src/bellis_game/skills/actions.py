@@ -1,5 +1,6 @@
 """Translate untrusted decisions into proposals and resolve input against the game policy."""
 
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -29,10 +30,48 @@ def _text(value: object, name: str, *, optional: bool = False) -> str:
     return value
 
 
+def _whole_int(value: object, name: str) -> int:
+    if type(value) is int:
+        return value
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        return int(value)
+    raise ProposalError(f"{name} must be an integer")
+
+
 def _coordinate(value: object) -> float:
-    if (type(value) is int or type(value) is float) and 0 <= value <= 1:
+    if (type(value) is int or (type(value) is float and math.isfinite(value))) and 0 <= value <= 1:
         return float(value)
     raise ProposalError("expected normalized coordinates in [0, 1]")
+
+
+def _thousand_coord(value: object) -> float:
+    if (
+        type(value) is int or (type(value) is float and math.isfinite(value))
+    ) and 0 <= value <= 1000:
+        return round(float(value) / 1000.0, 4)
+    raise ProposalError("expected 0-1000 coordinates")
+
+
+def _extract_point(raw: Mapping[str, object], *, allow_bbox: bool = False) -> tuple[float, float]:
+    has_bbox = allow_bbox and "bbox_2d" in raw
+    has_xy = "x" in raw or "y" in raw
+    has_norm = "nx" in raw or "ny" in raw
+    if sum((has_bbox, has_xy, has_norm)) != 1:
+        raise ProposalError("provide exactly one coordinate form: bbox_2d, (x, y), or (nx, ny)")
+    if has_bbox:
+        box = raw["bbox_2d"]
+        if not isinstance(box, list):
+            raise ProposalError("bbox_2d must be [x1, y1, x2, y2] in [0, 1000]")
+        coords = cast(list[object], box)
+        if len(coords) != 4:
+            raise ProposalError("bbox_2d must be [x1, y1, x2, y2] in [0, 1000]")
+        x1, y1, x2, y2 = (_thousand_coord(v) for v in coords)
+        if x1 > x2 or y1 > y2:
+            raise ProposalError("bbox_2d must satisfy x1 <= x2 and y1 <= y2")
+        return round((x1 + x2) / 2.0, 4), round((y1 + y2) / 2.0, 4)
+    if has_xy:
+        return _thousand_coord(raw.get("x")), _thousand_coord(raw.get("y"))
+    return _coordinate(raw.get("nx")), _coordinate(raw.get("ny"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,9 +201,9 @@ class AgentDecision:
 
 DECISION_REQUIRED_KEYS = frozenset({"observation", "action"})
 _ACTION_FIELDS = {
-    "click": {"nx", "ny", "target", "expected_effect", "reason"},
+    "click": {"nx", "ny", "x", "y", "bbox_2d", "target", "expected_effect", "reason"},
     "key_press": {"key", "reason", "expected_effect"},
-    "scroll": {"nx", "ny", "notches", "target", "expected_effect", "reason"},
+    "scroll": {"nx", "ny", "x", "y", "notches", "target", "expected_effect", "reason"},
     "hold_key": {"key", "duration_ms", "reason", "expected_effect"},
     "wait": {"duration_ms", "reason", "expected_effect"},
     "ask_decision": {"question", "options", "reason"},
@@ -205,9 +244,10 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
     match action:
         case "click":
             optional("reason")
+            nx, ny = _extract_point(raw, allow_bbox=True)
             proposal = ClickProposal(
-                _coordinate(raw.get("nx")),
-                _coordinate(raw.get("ny")),
+                nx,
+                ny,
                 _text(raw.get("target"), "target"),
                 optional("expected_effect"),
             )
@@ -217,20 +257,17 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
             )
         case "scroll":
             optional("reason")
-            notches = raw.get("notches")
-            if type(notches) is not int:
-                raise ProposalError("notches must be an integer")
+            notches = _whole_int(raw.get("notches"), "notches")
+            nx, ny = _extract_point(raw, allow_bbox=False)
             proposal = ScrollProposal(
-                _coordinate(raw.get("nx")),
-                _coordinate(raw.get("ny")),
+                nx,
+                ny,
                 notches,
                 _text(raw.get("target"), "target"),
                 optional("expected_effect"),
             )
         case "hold_key":
-            duration = raw.get("duration_ms")
-            if type(duration) is not int:
-                raise ProposalError("duration_ms must be an integer")
+            duration = _whole_int(raw.get("duration_ms"), "duration_ms")
             proposal = HoldKeyProposal(
                 _text(raw.get("key"), "key"),
                 duration,
@@ -239,9 +276,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
             )
         case "wait":
             optional("expected_effect")
-            duration = raw.get("duration_ms")
-            if type(duration) is not int:
-                raise ProposalError("duration_ms must be an integer")
+            duration = _whole_int(raw.get("duration_ms"), "duration_ms")
             proposal = WaitProposal(duration, optional("reason"))
         case "ask_decision":
             options = raw.get("options")

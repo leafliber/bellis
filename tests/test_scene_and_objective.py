@@ -173,39 +173,39 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         assert snap.screen_kind == "dialogue"
         assert snap.recent_narrative == ("开拓者，出发吧！",)
 
-        # GoalCompleted wakes director with narrative + objective context -> dispatches next goal
+        # Milestone progress updates objective count without waking SlowDirector
         app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
-            ev.GoalCompleted("g1", "第一步完成", 2, 21).to_dict()
+            ev.StepProgress("g1", 1, 2, "step_done", "milestone", "完成第一步", "done").to_dict()
         )
-        await asyncio.wait_for(llm.called.wait(), timeout=1.0)
+        obj = app.game.objective_snapshot()
+        assert obj is not None and obj["completed_steps"] == 1 and obj["auto_continue"] is True
         await asyncio.sleep(0.05)
-        game_ctx = llm.contexts[0]["game"]
-        assert isinstance(game_ctx, dict)
-        assert game_ctx["objective"]["completed_steps"] == 1
-        assert game_ctx["objective"]["auto_continue"] is True
-        assert game_ctx["snapshot"]["recent_narrative"] == ["开拓者，出发吧！"]
-        assert any(cmd.get("description") == "第二步任务" for cmd in sent_commands)
+        assert not llm.contexts
 
         # ControlReleased (takeover) halts auto_continue immediately, marking paused_for_takeover
         app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
             ev.ControlReleased(
-                "g2", ReleaseReason.TAKEOVER, ReleaseVerification.VERIFIED, 1
+                "g1", ReleaseReason.TAKEOVER, ReleaseVerification.VERIFIED, 1
             ).to_dict()
         )
         obj = app.game.objective_snapshot()
         assert obj is not None and obj["auto_continue"] is False
         assert obj["paused_for_takeover"] is True
 
-        # When permit auto-resumes after takeover, objective resumes & triggers director
-        llm.called.clear()
+        # When permit auto-resumes after takeover, objective resumes & dispatches continuous goal
+        # directly to game-agent (without needing SlowDirector to mediate!)
         app.game_link._goal = None  # pyright: ignore[reportPrivateUsage]
         app._on_permit_auto_resumed()  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0.05)
         obj = app.game.objective_snapshot()
         assert obj is not None and obj["auto_continue"] is True
-        await asyncio.wait_for(llm.called.wait(), timeout=1.0)
+        assert any(
+            cmd.get("description") == "完成今日每日实训" and cmd.get("continuous") is True
+            for cmd in sent_commands
+        )
+        assert not llm.contexts
 
         # Emergency stop permanently clears paused_for_takeover (never auto-resumes)
-        llm.called.clear()
         app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
             ev.ControlReleased(
                 "g3", ReleaseReason.EMERGENCY_STOP, ReleaseVerification.VERIFIED, 1
@@ -213,11 +213,10 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         )
         assert app.game.resume_objective_after_takeover() is False
 
-        # Console clear removes objective; let pending ControlReleased director turn drain first
+        # Console clear removes objective
         code, cleared = await browser.api("/api/game/objective", {"clear": True})
         assert code == 200 and cleared["objective"] is None
-        await asyncio.wait_for(llm.called.wait(), timeout=1.0)
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
 
         # StepProgress updates phase/recent_steps without waking LLM or clobbering last_event
         llm.called.clear()
@@ -240,7 +239,7 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         await asyncio.sleep(0.05)
         assert not llm.called.is_set()
 
-        # Setting objective while idle and armed wakes SlowDirector immediately
+        # Setting objective while idle and armed dispatches continuous goal directly to game-agent
         llm.called.clear()
         app.game_link._goal = None  # pyright: ignore[reportPrivateUsage]
         with monkeypatch.context() as mp:
@@ -250,7 +249,12 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
                 {"description": "立刻开跑总目标", "auto_continue": True, "max_auto_steps": 4},
             )
             assert code == 200 and oresp["ok"] is True
-            await asyncio.wait_for(llm.called.wait(), timeout=1.0)
+            await asyncio.sleep(0.05)
+            assert any(
+                cmd.get("description") == "立刻开跑总目标" and cmd.get("continuous") is True
+                for cmd in sent_commands
+            )
+            assert not llm.called.is_set()
 
         # Queueing a single-shot goal while arm_pending dispatches automatically when armed
         app.game_link._goal = None  # pyright: ignore[reportPrivateUsage]

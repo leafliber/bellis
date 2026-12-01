@@ -61,6 +61,7 @@ class HostGameLink:
         on_event: Callable[[ev.FastEvent], None] | None = None,
         on_llm_status: Callable[[dict[str, object] | None], None] | None = None,
         fast_route_provider: Callable[[], ResolvedRoute] | None = None,
+        advisor_route_provider: Callable[[], ResolvedRoute] | None = None,
         on_connection: Callable[[bool], None] | None = None,
     ) -> None:
         self._config = config
@@ -91,6 +92,7 @@ class HostGameLink:
         self._paused = self._closed = False
         self._on_llm_status = on_llm_status
         self._fast_route_provider = fast_route_provider
+        self._advisor_route_provider = advisor_route_provider
         self.llm_status: dict[str, object] | None = None
         self.synced_route: ResolvedRoute | None = None
         self._llm_lock = asyncio.Lock()
@@ -149,19 +151,18 @@ class HostGameLink:
             raise ch.RpcError(ch.RpcErrorCode.INVALID_PARAMS, str(exc)) from exc
         if self._on_connection:
             self._on_connection(True)
-        if self._fast_route_provider:
-            task = asyncio.create_task(
-                self._push_initial_route(self._peer, self._fast_route_provider)
-            )
+        if self._fast_route_provider or self._advisor_route_provider:
+            task = asyncio.create_task(self._push_initial_routes(self._peer))
             self._hello_tasks.add(task)
             task.add_done_callback(self._hello_tasks.discard)
         return Empty().to_dict()
 
-    async def _push_initial_route(
-        self, peer: ch.RpcPeer | None, provider: Callable[[], ResolvedRoute]
-    ) -> None:
+    async def _push_initial_routes(self, peer: ch.RpcPeer | None) -> None:
         if self.connected and peer is self._peer:
-            await self.push_llm_route(provider())
+            if self._fast_route_provider:
+                await self.push_llm_route(self._fast_route_provider())
+            if self._advisor_route_provider and self.connected and peer is self._peer:
+                await self.push_llm_route(self._advisor_route_provider())
 
     def _receive_llm_status(self, status: dict[str, object]) -> None:
         if not self.connected or status.get("slot") != "fast_vlm":
@@ -241,7 +242,7 @@ class HostGameLink:
             if peer is not self._peer:
                 return ev.CommandAck(False, "disconnected")
             ack = await self._llm_request(Methods.LLM_ROUTE_SET, route.to_dict())
-            if peer is self._peer:
+            if peer is self._peer and route.slot == "fast_vlm":
                 self.synced_route = route if ack.accepted else None
             return ack
 
@@ -296,6 +297,8 @@ class HostGameLink:
                             "observation": event.observation[:140],
                         }
                     )
+                if event.action == "milestone" and event.status == "done" and self._on_event:
+                    self._on_event(event)
                 break
             return
         self.last_event = event

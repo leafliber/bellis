@@ -59,7 +59,7 @@ class SlowDirector:
         self._turn: asyncio.Task[DirectorResult] | None = None
         self._timer: asyncio.Task[None] | None = None
         self._idle_timer: asyncio.Task[None] | None = None
-        self._idle_streak = self._auto_nudge_streak = 0
+        self._idle_streak = 0
         self._votes: set[asyncio.Task[None]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread = get_ident()
@@ -74,7 +74,7 @@ class SlowDirector:
     def submit_danmaku(self, viewer_id: str, viewer_name: str, text: str) -> bool:
         if self._closed or not self.audience.ingest(viewer_id, viewer_name, text):
             return False
-        self._idle_streak = self._auto_nudge_streak = 0
+        self._idle_streak = 0
         self._wake_if_live()
         return True
 
@@ -89,10 +89,19 @@ class SlowDirector:
             return True
         if isinstance(event, SceneObserved | StepProgress):
             return True
+        # Read-only streamer bypass: during solo autonomous gameplay without viewers,
+        # never wake SlowDirector on routine game events (still wake for DecisionNeeded).
+        if (
+            self.game is not None
+            and self.game.is_autonomous_active()
+            and not isinstance(event, DecisionNeeded)
+            and not self.audience.pending_count()
+        ):
+            return True
         with self._events_lock:
             gid = self.game.link.snapshot().game_id if self.game else None
             self._game_events.append((gid, event))
-        self._idle_streak = self._auto_nudge_streak = 0
+        self._idle_streak = 0
         self._wake_if_live()
         return True
 
@@ -105,7 +114,7 @@ class SlowDirector:
             )
 
     def notify_vote_ended(self) -> None:
-        self._idle_streak = self._auto_nudge_streak = 0
+        self._idle_streak = 0
         if not self._closed and self.game and self.game.link.pending_decision is not None:
             self._vote_ended = True
             self._wake_if_live()
@@ -114,11 +123,11 @@ class SlowDirector:
 
     def notify_operator_hint(self) -> None:
         self._operator_hint = True
-        self._idle_streak = self._auto_nudge_streak = 0
+        self._idle_streak = 0
         self._wake_if_live()
 
     def notify_objective_resumed(self) -> None:
-        self._idle_streak = self._auto_nudge_streak = 0
+        self._idle_streak = 0
         if (
             not self._closed
             and self.game
@@ -139,32 +148,22 @@ class SlowDirector:
             or self._operator_hint
         )
 
-    def _quiet_mode(self) -> str | None:
-        if (
-            self._closed
-            or self.safety.snapshot().mode != HostMode.LIVE
-            or (self._turn or self._timer or self._idle_timer or self._has_work())
-        ):
-            return None
-        cfg = self.config
-        if (
-            cfg.auto_continue_interval_s > 0
-            and self._auto_nudge_streak < cfg.max_consecutive_auto_nudges
-            and self.game
-            and self.game.should_auto_advance()
-        ):
-            return "auto_advance"
-        if cfg.idle_interval_s > 0 and self._idle_streak < cfg.max_consecutive_idle:
-            return "idle"
-        return None
+    def _can_idle(self) -> bool:
+        return (
+            not self._closed
+            and self.config.idle_interval_s > 0
+            and self._idle_streak < self.config.max_consecutive_idle
+            and self.safety.snapshot().mode == HostMode.LIVE
+            and not (self._turn or self._timer or self._idle_timer or self._has_work())
+        )
 
     def notify_live(self) -> None:
         if self._loop and self._thread != get_ident():
             self._loop.call_soon_threadsafe(self.notify_live)
         elif self._operator_hint and self.safety.snapshot().mode == HostMode.LIVE:
             self._schedule()
-        elif mode := self._quiet_mode():
-            self._idle_timer = asyncio.create_task(self._after_quiet(mode))
+        elif self._can_idle():
+            self._idle_timer = asyncio.create_task(self._after_idle())
 
     def _wake_if_live(self) -> None:
         if self._closed or self.safety.snapshot().mode != HostMode.LIVE:
@@ -176,20 +175,10 @@ class SlowDirector:
         else:
             self.notify_live()
 
-    async def _after_quiet(self, mode: str) -> None:
-        cfg = self.config
-        await asyncio.sleep(
-            cfg.auto_continue_interval_s if mode == "auto_advance" else cfg.idle_interval_s
-        )
+    async def _after_idle(self) -> None:
+        await asyncio.sleep(self.config.idle_interval_s)
         self._idle_timer = None
-        if self._quiet_mode() != mode:
-            self.notify_live()
-            return
-        if mode == "auto_advance":
-            self._auto_nudge_streak += 1
-            await self.run_once(trigger="objective_resumed")
-            return
-        if self.game and self.game.voice_busy:
+        if not self._can_idle() or (self.game and self.game.voice_busy):
             self.notify_live()
             return
         self._idle_streak += 1
@@ -307,16 +296,12 @@ class SlowDirector:
     ) -> CommandAck | None:
         if not self.game or raw is None:
             return None
+        active = self.game.link.snapshot().active_goal_id is not None
         if (
-            trigger == "highlight"
-            and self.game.link.snapshot().active_goal_id is not None
-            and dllm.is_blocked_highlight_command(raw)
-        ):
+            self.game.has_active_continuous_goal() or (active and trigger == "highlight")
+        ) and dllm.is_blocked_highlight_command(raw):
             return None
-        ack = await self.game.dispatch_directive(raw, pending)
-        if ack and ack.accepted:
-            self._auto_nudge_streak = 0
-        return ack
+        return await self.game.dispatch_directive(raw, pending)
 
     async def _run_turn(
         self,

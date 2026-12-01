@@ -9,6 +9,7 @@ from .agent import (
     build_system_prompt,
     build_user_prompt,
 )
+from .autonomous import AdvisorDecision, AutonomousSession, SessionNotebook
 from .events import (
     ActionRecord,
     ControlReleased,
@@ -28,6 +29,8 @@ from .session import GameSession, GameSessionConfig
 
 __all__ = [
     "ActionRecord",
+    "AdvisorDecision",
+    "AutonomousSession",
     "ControlReleased",
     "DecisionNeeded",
     "DecisionResolved",
@@ -45,6 +48,7 @@ __all__ = [
     "LoopCore",
     "LoopOutcome",
     "SceneObserved",
+    "SessionNotebook",
     "StepProgress",
     "VisionModel",
     "build_system_prompt",

@@ -81,6 +81,99 @@ def test_executor_ignores_stale_generation_releases_only() -> None:
     assert same_gen.control_released
 
 
+def test_executor_preserves_focus_lost_over_followup_lease_revoked() -> None:
+    executor, _, _ = setup_executor(_rect_frame(2))
+    focus = rpc.InputReleasedParams(
+        10, 1, rpc.ReleaseReason.FOCUS_LOST, PRODUCER, 1000, rpc.ReleaseVerification.VERIFIED, ()
+    )
+    revoked = rpc.InputReleasedParams(
+        11,
+        1,
+        rpc.ReleaseReason.LEASE_REVOKED,
+        PRODUCER,
+        1005,
+        rpc.ReleaseVerification.VERIFIED,
+        (),
+    )
+    executor.on_released(focus)
+    executor.on_released(revoked)
+    assert executor.last_release is not None
+    assert executor.last_release.reason == rpc.ReleaseReason.FOCUS_LOST
+
+    # Fatal verification must still escalate over a latched focus_lost.
+    fatal = rpc.InputReleasedParams(
+        12,
+        1,
+        rpc.ReleaseReason.LEASE_REVOKED,
+        PRODUCER,
+        1010,
+        rpc.ReleaseVerification.RESIDUAL,
+        (),
+    )
+    executor.on_released(fatal)
+    assert executor.last_release.verification == rpc.ReleaseVerification.RESIDUAL
+
+
+async def test_focus_lost_echoed_lease_revoked_preserves_auto_resume(studio: Studio) -> None:
+    app, _ = studio
+    game = app.game_permit
+    async with pipe(game) as peer:
+        await start_capture(peer, game)
+        respond(peer, PermitMethods.LEASE_RENEW)
+        revoke = respond(peer, PermitMethods.LEASE_REVOKE)
+        game.set_auto_resume(True, idle_s=2.0)
+        token = await game.arm_input()
+        focus = rpc.InputReleasedParams(
+            20,
+            token,
+            rpc.ReleaseReason.FOCUS_LOST,
+            None,
+            1000,
+            rpc.ReleaseVerification.VERIFIED,
+            (),
+        )
+        peer.notify(PermitMethods.INPUT_RELEASED, focus.to_dict())
+        await until(lambda: revoke.called)
+        # Simulate realtime-core broadcasting LEASE_REVOKED right after Host's pause().
+        echoed = rpc.InputReleasedParams(
+            21,
+            token,
+            rpc.ReleaseReason.LEASE_REVOKED,
+            None,
+            1005,
+            rpc.ReleaseVerification.VERIFIED,
+            (),
+        )
+        peer.notify(PermitMethods.INPUT_RELEASED, echoed.to_dict())
+        await asyncio.sleep(0.05)
+        assert game.snapshot().last_release_reason == "focus_lost"
+        # Returning focus and idling must auto-resume cleanly.
+        focused = permit.HealthParams(
+            3,
+            permit.CaptureState.CAPTURING,
+            permit.CaptureState.IDLE,
+            False,
+            None,
+            None,
+            None,
+            permit.LeaseStatus.REVOKED,
+            0,
+            target_focused=True,
+            human_idle_ms=2500,
+        )
+        peer.notify(PermitMethods.HEALTH, focused.to_dict())
+        await until(lambda: game.armed)
+
+
+def test_vlm_parser_strips_think_block() -> None:
+    from bellis_game.perception.vlm import parse_strict_json_object
+
+    parsed = parse_strict_json_object(
+        '<think>locate target icon at 835,345</think>\n{"observation":"ok","action":"done"}'
+    )
+    assert parsed == {"observation": "ok", "action": "done"}
+
+
 async def test_replace_goal_survives_delayed_old_generation_release() -> None:
     model = Model((DONE, DONE))
     model.gate = asyncio.Event()
@@ -186,7 +279,9 @@ def test_parse_decision_tolerates_benign_metadata_and_empty_unused_fields() -> N
 async def test_arm_without_objective_starts_autonomous_play(studio: Studio) -> None:
     app, model = studio
     browser = await login(app.console)
-    async with agent(app, Model((DONE,))), pipe(app.game_permit) as peer:
+    fast = Model((DONE, DONE))
+    fast.gate = asyncio.Event()
+    async with agent(app, fast), pipe(app.game_permit) as peer:
         await start_capture(peer, app.game_permit)
         respond(peer, PermitMethods.LEASE_RENEW)
         respond(peer, PermitMethods.LEASE_REVOKE)
@@ -195,7 +290,8 @@ async def test_arm_without_objective_starts_autonomous_play(studio: Studio) -> N
         assert code == 200 and res["status"] == "waiting_focus"
         assert app.game.objective_snapshot() is None
 
-        # When game gains focus and human idles, permit arms and autonomous objective starts.
+        # When game gains focus and human idles, permit arms and directly dispatches continuous play
+        # to bellis_game WITHOUT waking SlowDirector!
         health = permit.HealthParams(
             2,
             permit.CaptureState.CAPTURING,
@@ -209,33 +305,31 @@ async def test_arm_without_objective_starts_autonomous_play(studio: Studio) -> N
             target_focused=True,
             human_idle_ms=3000,
         )
-        model.answers.append(
-            {
-                "action": "silence",
-                "reason": "autonomous start",
-                "game": {"command": "set_goal", "description": "打开每日实训", "max_steps": 6},
-            }
-        )
         peer.notify(PermitMethods.HEALTH, health.to_dict())
         await until(lambda: app.game_permit.armed)
-        await until(lambda: len(model.calls) >= 1)
+        await fast.called.wait()
+        assert len(model.calls) == 0
         obj = app.game.objective_snapshot()
         assert obj is not None
         assert obj["autonomous"] is True and obj["auto_continue"] is True
         assert obj["description"] == AUTONOMOUS_OBJECTIVE_DESC
-        assert "image_base64" in model.calls[0][-1]
 
-        # Disarming halts autonomous auto_continue; re-arming immediately with focus resumes it.
+        # Disarming halts autonomous auto_continue; cancelling/re-arming resumes directly.
         assert (await browser.api("/api/game/disarm", {}))[0] == 200
+        assert (await browser.api("/api/game/cancel", {}))[0] == 200
+        await until(lambda: app.game_link.snapshot().active_goal_id is None)
         obj = app.game.objective_snapshot()
         assert obj is not None and obj["auto_continue"] is False
 
-        calls_before = len(model.calls)
+        fast.called.clear()
         code, res = await browser.api("/api/game/arm", {"wait_for_focus": True})
         assert code == 200 and res["status"] == "armed"
-        await until(lambda: len(model.calls) > calls_before)
+        await fast.called.wait()
+        assert len(model.calls) == 0
         obj = app.game.objective_snapshot()
         assert obj is not None and obj["auto_continue"] is True
+        assert (await browser.api("/api/game/cancel", {}))[0] == 200
+        await until(lambda: app.game_link.snapshot().active_goal_id is None)
 
         # Passing auto_play=False does NOT start autonomous play when objective is cleared.
         assert (await browser.api("/api/game/objective", {"clear": True}))[0] == 200
@@ -244,6 +338,7 @@ async def test_arm_without_objective_starts_autonomous_play(studio: Studio) -> N
             0
         ] == 200
         assert app.game.objective_snapshot() is None
+        fast.gate.set()
 
 
 def test_stuck_retry_budget_and_hint_recovery(studio: Studio) -> None:
@@ -275,36 +370,59 @@ def test_stuck_retry_budget_and_hint_recovery(studio: Studio) -> None:
     assert (app.game.objective_snapshot() or {})["auto_continue"] is False
 
 
-async def test_autonomous_keepalive_nudge_is_bounded(
+async def test_autonomous_solo_events_bypass_director_while_viewers_stay_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model = TurnModel()
     cfg = HostConfig(
-        db_path=tmp_path / "nudge.sqlite3",
+        db_path=tmp_path / "solo.sqlite3",
         stage=StageConfig(port=0),
         console=ConsoleConfig(port=0),
         enable_obs=False,
         enable_watchdog=False,
-        director=DirectorConfig(
-            batch_window_s=0.01,
-            auto_continue_interval_s=0.04,
-            max_consecutive_auto_nudges=2,
-        ),
+        director=DirectorConfig(batch_window_s=0.01),
     )
     app = HostApp(cfg, tts=Voice(), llm=model)
     await app.start()
     try:
         app.safety.start_live()
-        async with agent(app, Model((DONE,))):
+        browser = await login(app.console)
+        fast = Model((DONE,))
+        fast.gate = asyncio.Event()
+        async with agent(app, fast):
             monkeypatch.setattr(type(app.game_permit), "armed", property(lambda _: True))
-            app.game.set_objective("自主探索", auto_continue=True, max_auto_steps=5)
-            # SlowDirector returns silence without dispatching a goal; should nudge exactly twice.
-            app.director.notify_live()
-            await until(lambda: len(model.calls) >= 2, timeout=2.0)
-            await asyncio.sleep(0.15)
-            assert len(model.calls) == 2
-            assert all("image_base64" in call[-1] for call in model.calls)
-            assert model.context()["trigger"] == "objective_resumed"
+            # Continuous objective dispatches directly to game-agent with 0 SlowDirector calls.
+            code, _ = await browser.api(
+                "/api/game/objective",
+                {"description": "自主探索", "auto_continue": True, "max_auto_steps": 5},
+            )
+            assert code == 200
+            await fast.called.wait()
+            active_id = app.game_link.snapshot().active_goal_id
+            assert active_id is not None
+
+            # Solo HighlightObserved & live operator hint bypass SlowDirector completely.
+            app.director.submit_game_event(ev.HighlightObserved(active_id, "发现宝箱", 1, 1))
+            hint_code, _ = await browser.api("/api/game/hint", {"text": "优先开宝箱"})
+            assert hint_code == 200
+            await asyncio.sleep(0.08)
+            assert len(model.calls) == 0
+
+            # Real viewer danmaku STILL wakes SlowDirector as a read-only narrator,
+            # but any set_goal/replace_goal attempt during autonomous play is blocked!
+            model.answers.append(
+                {
+                    "action": "silence",
+                    "reason": "chat",
+                    "game": {"command": "replace_goal", "description": "抢占", "goal_id": "hijack"},
+                }
+            )
+            assert app.audience.ingest("v1", "观众", "这是哪里呀")
+            res = await app.director.run_once()
+            assert res.action == "silence" and res.game_ack is None
+            assert app.game_link.snapshot().active_goal_id == active_id
+            assert (await browser.api("/api/game/cancel", {}))[0] == 200
+            fast.gate.set()
     finally:
         await app.close()
 

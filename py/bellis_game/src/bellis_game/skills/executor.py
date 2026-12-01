@@ -167,7 +167,17 @@ class ActionExecutor:
             self._final_releases[rel.release_id] = rel
             if len(self._final_releases) > 32:
                 del self._final_releases[next(iter(self._final_releases))]
-        if self._last_release is None or rel.release_id >= self._last_release.release_id:
+        preserve_primary = (
+            self._last_release is not None
+            and self._last_release.reason
+            in (rpc.ReleaseReason.FOCUS_LOST, rpc.ReleaseReason.TAKEOVER)
+            and self._last_release.verification not in _FATAL_VERIFICATIONS
+            and rel.reason == rpc.ReleaseReason.LEASE_REVOKED
+            and rel.verification not in _FATAL_VERIFICATIONS
+        )
+        if not preserve_primary and (
+            self._last_release is None or rel.release_id >= self._last_release.release_id
+        ):
             self._last_release = rel
         if self._signal is not None and not self._signal.done():
             self._signal.set_result(rel)

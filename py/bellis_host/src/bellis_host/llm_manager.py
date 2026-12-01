@@ -165,6 +165,7 @@ class HostLlmManager:
     async def _push(self) -> None:
         if self.game_link and self.game_link.connected:
             await self.game_link.push_llm_route(self.resolve_slot("fast_vlm"))
+            await self.game_link.push_llm_route(self.resolve_slot("slow_director"))
 
     def _provider(self, provider_id: str) -> LlmProvider:
         for provider in self.config.providers:

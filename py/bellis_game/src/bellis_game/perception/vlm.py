@@ -123,13 +123,16 @@ def _finite(text: str) -> float:
     return value
 
 
+_THINK_PREFIX = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+
+
 def parse_strict_json_object(
     text: str,
     *,
     required_keys: frozenset[str] = frozenset(),
     allowed_keys: frozenset[str] | None = None,
 ) -> dict[str, object]:
-    text = text.strip()
+    text = _THINK_PREFIX.sub("", text).strip()
     fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL | re.IGNORECASE)
     try:
         obj: object = json.loads(

@@ -37,10 +37,14 @@ class PendingClick:
     expected_effect: str
     change_level: str
 
-    def to_prompt_dict(self) -> dict[str, object]:
+    def to_prompt_dict(self, *, thousand_scale: bool = False) -> dict[str, object]:
+        coords: dict[str, object] = (
+            {"x": round(self.nx * 1000), "y": round(self.ny * 1000)}
+            if thousand_scale
+            else {"nx": self.nx, "ny": self.ny}
+        )
         return {
-            "nx": self.nx,
-            "ny": self.ny,
+            **coords,
             "target": self.target[:160],
             "expected_effect": self.expected_effect[:160],
             "change_level": self.change_level,
@@ -139,11 +143,16 @@ class SessionGuards:
         )
         return markers
 
-    def prompt_dead_points(self, sig: bytes) -> list[dict[str, object]]:
+    def prompt_dead_points(
+        self, sig: bytes, *, thousand_scale: bool = False
+    ) -> list[dict[str, object]]:
         return [
             {
-                "nx": p.nx,
-                "ny": p.ny,
+                **(
+                    {"x": round(p.nx * 1000), "y": round(p.ny * 1000)}
+                    if thousand_scale
+                    else {"nx": p.nx, "ny": p.ny}
+                ),
                 "target": p.target[:160],
                 "failures": p.failures,
                 "reason": p.reason,
@@ -161,7 +170,7 @@ class StateLoopTracker:
         self.same_screen_threshold = same_screen_threshold
         self.max_no_progress = max_no_progress
         self.no_progress = 0
-        self._states: deque[bytes] = deque(maxlen=8)
+        self._states: deque[bytes] = deque(maxlen=12)
 
     def observe_transition(
         self, before_sig: bytes, after_sig: bytes, *, action: str, status: str, change_level: str
@@ -181,12 +190,14 @@ class StateLoopTracker:
             self._states.clear()
             self._states.append(before_sig)
         self._states.append(after_sig)
-        if len(self._states) >= 4:
-            a, b, c, d = list(self._states)[-4:]
-            if (
-                signature_distance(a, c) <= threshold
-                and signature_distance(b, d) <= threshold
-                and signature_distance(a, b) > threshold
-            ):
+        states = list(self._states)
+        for period in (2, 3, 4):
+            if len(states) < period * 2:
+                continue
+            first = states[-period * 2 : -period]
+            second = states[-period:]
+            if all(
+                signature_distance(a, b) <= threshold for a, b in zip(first, second, strict=True)
+            ) and any(signature_distance(first[0], s) > threshold for s in first[1:]):
                 return "state_loop"
         return None

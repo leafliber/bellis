@@ -65,10 +65,19 @@ class GameConsoleApi:
                     and snap.game_id
                     and self.knowledge.learn(snap.game_id, text, source="operator")
                 )
-            if self.director:
-                self.director.notify_operator_hint()
-            elif replace_active and (goal_id := self.game.link.snapshot().active_goal_id):
-                await self._dispatch(GoalCancel(goal_id, "operator_hint"))
+            pushed = await self.game.push_hint_if_active((text,))
+            if (
+                not pushed
+                and self.game.is_autonomous_active()
+                and self.game_permit is not None
+                and self.game_permit.armed
+            ):
+                pushed = self.game.dispatch_objective_queued()
+            if not pushed:
+                if self.director:
+                    self.director.notify_operator_hint()
+                elif replace_active and (goal_id := self.game.link.snapshot().active_goal_id):
+                    await self._dispatch(GoalCancel(goal_id, "operator_hint"))
         return {**result, "hints": list(self.game.operator_hints())}
 
     def handle_knowledge(self, method: str, path: str, data: Data) -> Data:
@@ -137,10 +146,8 @@ class GameConsoleApi:
             if status == "armed" and wait_focus and self.game is not None:
                 if (queued := self.game.take_queued_goal()) is not None:
                     self.game.dispatch_queued(queued)
-                elif self.director is not None and self.game.activate_on_arm(
-                    allow_autonomous=auto_play
-                ):
-                    self.director.notify_objective_resumed()
+                elif self.game.activate_on_arm(allow_autonomous=auto_play):
+                    self.game.dispatch_objective_queued()
             if wait_focus:
                 return {"ok": True, "status": status, "token": token}
             return {"ok": True, "token": token}
@@ -221,13 +228,12 @@ class GameConsoleApi:
         )
         if (
             obj.auto_continue
-            and self.director is not None
             and self.game_permit is not None
             and self.game_permit.armed
             and self.game.link.connected
             and self.game.link.snapshot().active_goal_id is None
         ):
-            self.director.notify_objective_resumed()
+            self.game.dispatch_objective_queued()
         return {"ok": True, "objective": asdict(obj)}
 
     async def _game_command(self, action: str, data: Data) -> Data:

@@ -81,22 +81,16 @@ class DirectorConfig:
     max_speak_chars: int = 200
     idle_interval_s: float = 0.0
     max_consecutive_idle: int = 2
-    auto_continue_interval_s: float = 6.0
-    max_consecutive_auto_nudges: int = 2
 
     def __post_init__(self) -> None:
-        for name, val in (
-            ("idle_interval_s", self.idle_interval_s),
-            ("auto_continue_interval_s", self.auto_continue_interval_s),
+        if (
+            type(self.idle_interval_s) not in (float, int)
+            or not math.isfinite(self.idle_interval_s)
+            or self.idle_interval_s < 0
         ):
-            if type(val) not in (float, int) or not math.isfinite(val) or val < 0:
-                raise ValueError(f"{name} must be finite and non-negative")
-        for name, val in (
-            ("max_consecutive_idle", self.max_consecutive_idle),
-            ("max_consecutive_auto_nudges", self.max_consecutive_auto_nudges),
-        ):
-            if type(val) is not int or val < 0:
-                raise ValueError(f"{name} must be a non-negative integer")
+            raise ValueError("idle_interval_s must be finite and non-negative")
+        if type(self.max_consecutive_idle) is not int or self.max_consecutive_idle < 0:
+            raise ValueError("max_consecutive_idle must be a non-negative integer")
 
 
 class IntentScanner:
@@ -328,12 +322,8 @@ def build_messages(
             "当 game.snapshot.voice_state 为 busy 时说明游戏角色正在配音，"
             "非紧急闲聊应尽量简短或沉默避让，不要抢话。"
             "解说时可结合 game.snapshot.screen_kind 与 recent_narrative 保持与画面台词一致，"
-            "绝不编造未出现的剧情。当 game.objective 非空且 auto_continue 为 true、"
-            "当前无活动目标且 game.permit_armed 为 true 时，你必须主动持续游玩："
-            "收到 objective_resumed、goal_completed 或可恢复的 goal_stuck 后，"
-            "结合当前截图立即拆解并下发下一步具体有界短目标（set_goal，建议 max_steps 8–12）；"
-            "遇到 goal_stuck 时必须换策略（如先按 esc 退子界面、换热键或改做其他可玩任务），"
-            "不要重复失败路径，也不要以休息闲聊中断游玩；仅当可玩任务均完成或连续卡死时停止。"
+            "绝不编造未出现的剧情。当 game.objective 正在自主游玩时，游戏端会自行连续规划并执行，"
+            "你作为只读旁观解说员与观众互动或响应 decision_needed，不要用 set_goal 覆盖自主游玩。"
         )
     if image is not None:
         rules += " 解说和游戏指令只能依据截图中可见的内容，不可编造未显示的菜单或路径。"

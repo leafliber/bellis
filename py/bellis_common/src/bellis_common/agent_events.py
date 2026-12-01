@@ -98,12 +98,15 @@ class GoalSet(TaggedModel):
     hints: tuple[str, ...] = ()
     avoid: tuple[str, ...] = ()
     replace_active: bool = False
+    continuous: bool = False
 
     def __post_init__(self) -> None:
         _text(self.goal_id)
         _text(self.description)
         if type(self.replace_active) is not bool:
             raise ProtocolError("replace_active must be boolean")
+        if type(self.continuous) is not bool:
+            raise ProtocolError("continuous must be boolean")
         for constraints in (self.hints, self.avoid):
             if type(constraints) is not tuple or len(constraints) > 8:
                 raise ProtocolError("expected at most 8 goal constraints")
@@ -117,6 +120,22 @@ class GoalSet(TaggedModel):
             raise ProtocolError("max_steps must be a positive integer")
         if not positive_time(self.timeout_s):
             raise ProtocolError("timeout_s must be finite and positive")
+
+
+@dataclass(frozen=True, slots=True)
+class HintUpdate(TaggedModel):
+    TAG = "hint_update"
+    hints: tuple[str, ...] = ()
+    avoid: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for constraints in (self.hints, self.avoid):
+            if type(constraints) is not tuple or len(constraints) > 8:
+                raise ProtocolError("expected at most 8 hint constraints")
+            for item in constraints:
+                _text(item)
+                if len(item) > 160 or item != item.strip():
+                    raise ProtocolError("expected a stripped hint constraint of at most 160 chars")
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +272,15 @@ VALID_SCREEN_KINDS: Final = frozenset(
     {"dialogue", "choice", "menu", "overworld", "combat", "loading", "cutscene", "unknown"}
 )
 VALID_STEP_PHASES: Final = frozenset(
-    {"transition_wait", "thinking", "voice_wait", "acting", "decision_wait", "step_done"}
+    {
+        "transition_wait",
+        "advising",
+        "thinking",
+        "voice_wait",
+        "acting",
+        "decision_wait",
+        "step_done",
+    }
 )
 
 
@@ -313,7 +340,7 @@ class StepProgress(TaggedModel):
                 raise ProtocolError("expected string step progress field")
 
 
-type SlowCommand = GoalSet | GoalCancel | PacingPause | PacingResume | DecisionResolved
+type SlowCommand = GoalSet | GoalCancel | PacingPause | PacingResume | DecisionResolved | HintUpdate
 type LoopOutcome = GoalCompleted | GoalStuck | ControlReleased
 type FastEvent = (
     LoopOutcome
@@ -329,9 +356,20 @@ def parse_slow_command(raw: object) -> SlowCommand:
     if isinstance(raw, dict):
         raw = cast(dict[str, object], raw)
         if raw.get("type") == GoalSet.TAG:
-            raw = {"trace_id": None, "hints": [], "avoid": [], "replace_active": False, **raw}
+            raw = {
+                "trace_id": None,
+                "hints": [],
+                "avoid": [],
+                "replace_active": False,
+                "continuous": False,
+                **raw,
+            }
+        elif raw.get("type") == HintUpdate.TAG:
+            raw = {"hints": [], "avoid": [], **raw}
     return decode_tagged(
-        raw, (GoalSet, GoalCancel, PacingPause, PacingResume, DecisionResolved), "host.command"
+        raw,
+        (GoalSet, GoalCancel, PacingPause, PacingResume, DecisionResolved, HintUpdate),
+        "host.command",
     )
 
 

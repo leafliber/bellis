@@ -27,12 +27,8 @@ from .events import (
     GoalStuck,
     LoopOutcome,
 )
-from .events import (
-    LoopConfig as LoopConfig,
-)
-from .events import (
-    LoopControl as LoopControl,
-)
+from .events import LoopConfig as LoopConfig
+from .events import LoopControl as LoopControl
 from .events import VoiceMonitor as VoiceMonitor
 from .events import build_system_prompt as build_system_prompt
 from .events import build_user_prompt as build_user_prompt
@@ -139,25 +135,24 @@ class FastLoop:
                 self._on_progress(ev)
 
     async def run_goal(
-        self,
-        goal: GoalSet,
-        *,
-        control: LoopControl | None = None,
+        self, goal: GoalSet, *, control: LoopControl | None = None,
         next_producer: Callable[[], Producer] | None = None,
-    ) -> LoopOutcome:
+        shared_history: deque[ActionRecord] | None = None,
+        session_context: dict[str, object] | None = None,
+    ) -> LoopOutcome:  # fmt: skip
         if self._work is not None or self._cleanup is not None:
             raise RuntimeError("this producer generation has already been used")
-        start = perf_counter()
-        self._trace = goal.trace_id or new_trace_id()
+        start, self._trace = perf_counter(), goal.trace_id or new_trace_id()
         control = control or LoopControl()
         cancelled = asyncio.create_task(control.cancel_event.wait())
-        signal = self._executor.release_signal()
-        budget = asyncio.timeout(goal.timeout_s)
+        signal, budget = self._executor.release_signal(), asyncio.timeout(goal.timeout_s)
         try:
             if not (control.paused or control.cancelled or signal.done()):
                 self._heartbeat = asyncio.create_task(self._beat())
             self._work = asyncio.create_task(
-                self._drive(goal, control, next_producer, budget, start)
+                self._drive(
+                    goal, control, next_producer, budget, start, shared_history, session_context
+                )
             )
             with suppress(TimeoutError):
                 async with budget:
@@ -181,10 +176,9 @@ class FastLoop:
             await asyncio.gather(cancelled, return_exceptions=True)
         reason = outcome.reason if isinstance(outcome, (GoalStuck, ControlReleased)) else "done"
         attrs = dict(
-            outcome=type(outcome).__name__,
-            steps=outcome.steps_taken,
+            outcome=type(outcome).__name__, steps=outcome.steps_taken,
             reason="model_stop" if outcome is self._model_stop else reason,
-        )
+        )  # fmt: skip
         self._span("loop.goal", start, isinstance(outcome, GoalCompleted), **attrs)
         return outcome
 
@@ -241,7 +235,12 @@ class FastLoop:
         return prev
 
     async def _observe(
-        self, goal: GoalSet, step: int, history: deque[ActionRecord], system: str
+        self,
+        goal: GoalSet,
+        step: int,
+        history: deque[ActionRecord],
+        system: str,
+        session_context: dict[str, object] | None = None,
     ) -> tuple[RingFrame, bytes, vision.EncodedFrame, vision.VlmJsonResult] | GoalStuck:
         frame = await self._stable_frame()
         if frame is None:
@@ -255,11 +254,15 @@ class FastLoop:
             overlay_grid=self._config.overlay_grid,
             markers=self._guards.markers_for(sig, self._pending),
         )  # fmt: skip
+        thousand = not self._config.overlay_grid
         prompt = build_user_prompt(
             goal, frame_width=frame.width, frame_height=frame.height,
             step_index=step, history=list(history),
-            dead_points=self._guards.prompt_dead_points(sig),
-            last_click=self._pending.to_prompt_dict() if self._pending else None,
+            dead_points=self._guards.prompt_dead_points(sig, thousand_scale=thousand),
+            last_click=self._pending.to_prompt_dict(thousand_scale=thousand)
+            if self._pending
+            else None,
+            session_context=session_context,
         )  # fmt: skip
         result = await self._vlm.complete_json(
             system_prompt=system, user_text=prompt, image=image, trace_id=self._trace,
@@ -268,20 +271,22 @@ class FastLoop:
         return frame, sig, image, result
 
     async def _drive(
-        self,
-        goal: GoalSet,
-        control: LoopControl,
-        next_producer: Callable[[], Producer] | None,
-        budget: asyncio.Timeout,
-        goal_start: float,
-    ) -> LoopOutcome | None:
-        history: deque[ActionRecord] = deque(maxlen=self._config.history_limit)
+        self, goal: GoalSet, control: LoopControl, next_producer: Callable[[], Producer] | None,
+        budget: asyncio.Timeout, goal_start: float,
+        shared_history: deque[ActionRecord] | None = None,
+        session_context: dict[str, object] | None = None,
+    ) -> LoopOutcome | None:  # fmt: skip
+        history: deque[ActionRecord] = (
+            shared_history
+            if shared_history is not None
+            else deque(maxlen=self._config.history_limit)
+        )
         errors = no_change = dead_blocks = 0
         tracker = StateLoopTracker(same_screen_threshold=self._guards.same_screen_threshold)
         voice_waited = False
         first_input = True
         scenes = events.SceneUpdates(self._on_event)
-        system = build_system_prompt(self._profile)
+        system = build_system_prompt(self._profile, overlay_grid=self._config.overlay_grid)
         clock = asyncio.get_running_loop().time
         while self._steps < goal.max_steps:
             if control.take_pause():
@@ -301,7 +306,9 @@ class FastLoop:
             try:
                 self._progress(goal, step, "thinking")
                 try:
-                    observed = await control.until_pause(self._observe(goal, step, history, system))
+                    observed = await control.until_pause(
+                        self._observe(goal, step, history, system, session_context)
+                    )
                     if observed is None or control.paused:
                         self._steps = step - 1
                         status = "paused"

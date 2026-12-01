@@ -311,15 +311,23 @@ class HostGamePermit:
         fatal = rel.verification in permit.FATAL_VERIFICATIONS
         routine_after_revoke = (
             self._revocation_latched
-            and rel.token is None
             and not fatal
-            and rel.reason in _ROUTINE_CLEANUP
+            and (
+                (rel.token is None and rel.reason in _ROUTINE_CLEANUP)
+                or (
+                    rel.reason == ReleaseReason.LEASE_REVOKED
+                    and self._last_release is not None
+                    and self._last_release.reason
+                    in (ReleaseReason.FOCUS_LOST, ReleaseReason.TAKEOVER)
+                    and (rel.token is None or rel.token == self._issued)
+                )
+            )
         )
         if not routine_after_revoke and (
             self._last_release is None or rel.release_id >= self._last_release.release_id
         ):
             self._last_release = rel
-        if self._closed or rel.reason == ReleaseReason.CORE_START:
+        if self._closed or rel.reason == ReleaseReason.CORE_START or routine_after_revoke:
             return
         reason = f"game_permit:{rel.reason.value}"
         if rel.reason in _EMERGENCIES or fatal:
@@ -340,13 +348,14 @@ class HostGamePermit:
         elif (rel.token is None or rel.token >= self._issued) and (
             rel.reason in permit.REVOKING_REASONS or rel.reason == ReleaseReason.FOCUS_LOST
         ):
+            was_latched = self._revocation_latched
             self._revocation_latched = True
             if rel.reason in {ReleaseReason.TAKEOVER, ReleaseReason.FOCUS_LOST}:
                 self._auto_resume_eligible = self._auto_resume
             else:
                 self._auto_resume_eligible = False
             self._revoke(reason)
-            if rel.reason == ReleaseReason.FOCUS_LOST:
+            if rel.reason == ReleaseReason.FOCUS_LOST and not was_latched:
                 self._server.cancel_renewal()
                 token = self._issued
                 self._schedule(lambda: self._pause(token))
