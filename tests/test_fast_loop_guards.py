@@ -54,10 +54,10 @@ def test_signatures_and_validation() -> None:
 
 def test_markers_on_encoded_pixels() -> None:
     frame = screen()
-    plain = encode_frame(frame, image_format="png", overlay_grid=True)
+    plain = encode_frame(frame, image_format="png")
     markers = [FrameMarker(0.25, 0.5, "last_click"), FrameMarker(0.75, 0.5, "dead_point")]
-    marked = encode_frame(frame, image_format="png", overlay_grid=True, markers=markers)
-    assert plain == encode_frame(frame, image_format="png", overlay_grid=True, markers=())
+    marked = encode_frame(frame, image_format="png", markers=markers)
+    assert plain == encode_frame(frame, image_format="png", markers=())
     assert marked.transform == plain.transform
     with Image.open(BytesIO(marked.data)) as pixels:
         assert pixels.getpixel((25, 50)) == (255, 0, 0)

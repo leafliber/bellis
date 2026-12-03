@@ -18,7 +18,7 @@ from bellis_common.llm import LlmConfigStore, ResolvedRoute
 from bellis_common.telemetry import JsonlTelemetry
 
 from bellis_game.io import AudioRing, CoreClient, CoreClientOptions, FrameRing, find_core_executable
-from bellis_game.io.protocol import InputReleasedParams, Producer
+from bellis_game.io.protocol import Producer
 from bellis_game.perception import (
     GameProfile,
     VlmClient,
@@ -32,8 +32,7 @@ from bellis_game.perception import (
 from bellis_game.skills import ActionExecutor
 
 from .agent import FastLoop, VoiceMonitor
-from .autonomous import AutonomousSession
-from .events import ActionRecord, ControlReleased, GoalCompleted, GoalSet, LoopControl, LoopOutcome
+from .events import ActionRecord, ControlReleased, GoalCompleted, GoalSet, LoopOutcome
 from .session import GameSession, GameSessionConfig
 
 _AUDIO_SAMPLE_RATE = 48_000
@@ -145,6 +144,7 @@ async def open_loop(
     vlm: VlmClient,
     telemetry: JsonlTelemetry | None,
     *,
+    advisor: VlmClient | None = None,
     audio_ring: AudioRing | None = None,
     voice: VoiceMonitor | None = None,
     on_step: Callable[[ActionRecord], None] | None = None,
@@ -162,6 +162,7 @@ async def open_loop(
         executor,
         profile,
         producer,
+        advisor=advisor,
         telemetry=telemetry,
         voice=voice,
         on_step=on_step,
@@ -326,47 +327,28 @@ async def _run(args: argparse.Namespace) -> int:
     options = core_options(args)
     async with AsyncExitStack() as stack:
         telemetry, vlm, ring, audio_ring = await _resources(stack, args, profile)
-        advisor = await stack.enter_async_context(
-            VlmClient(advisor_route(args), telemetry=telemetry)
+        advisor = (
+            await stack.enter_async_context(VlmClient(advisor_route(args), telemetry=telemetry))
+            if continuous
+            else None
         )
         voice = _build_voice_monitor(audio_ring, args.vad_model)
-        if continuous:
-            gen = 0
-            active_exec: ActionExecutor | None = None
-
-            def next_prod() -> Producer:
-                nonlocal gen
-                gen += 1
-                return Producer(GAME_AGENT_ROLE, generation=gen)
-
-            def bind(ex: ActionExecutor | None) -> None:
-                nonlocal active_exec
-                active_exec = ex
-
-            def on_released(rel: InputReleasedParams) -> None:
-                if active_exec is not None:
-                    active_exec.on_released(rel)
-                runner.notify_released(rel)
-
-            core = CoreClient(
-                options,
-                on_receipt=lambda rec: active_exec.on_receipt(rec) if active_exec else None,
-                on_released=on_released,
-            )
-            await _start_core(stack, core, ring, profile, audio_ring=audio_ring)
-            _start_voice_monitor(stack, voice)
-            runner = AutonomousSession(
-                core, ring, vlm, profile, advisor=advisor, next_producer=next_prod,
-                bind_executor=bind, voice=voice, telemetry=telemetry,
-                on_step=lambda record: _log_json("[step]", record.to_prompt_dict()),
-            )  # fmt: skip
-            outcome = await runner.run(goal, control=LoopControl())
-        else:
-            loop = await open_loop(
-                stack, options, ring, profile, vlm, telemetry, audio_ring=audio_ring, voice=voice
-            )
-            _start_voice_monitor(stack, voice)
-            outcome = await loop.run_goal(goal)
+        loop = await open_loop(
+            stack,
+            options,
+            ring,
+            profile,
+            vlm,
+            telemetry,
+            advisor=advisor,
+            audio_ring=audio_ring,
+            voice=voice,
+            on_step=(lambda record: _log_json("[step]", record.to_prompt_dict()))
+            if continuous
+            else None,
+        )
+        _start_voice_monitor(stack, voice)
+        outcome = await loop.run_goal(goal)
     return report_outcome(outcome)
 
 

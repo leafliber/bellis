@@ -24,7 +24,7 @@ from bellis_game.skills import (
 )
 from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, StageConfig
 from bellis_host.director_llm import should_attach_vision
-from bellis_host.game_knowledge import AUTONOMOUS_OBJECTIVE_DESC, MAX_CONSECUTIVE_STUCK
+from bellis_host.game_knowledge import AUTONOMOUS_OBJECTIVE_DESC
 from bellis_host.memory import is_transient_gameplay_log
 from test_director_vision_and_replace import Studio, TurnModel, login
 from test_director_vision_and_replace import studio as studio
@@ -341,33 +341,33 @@ async def test_arm_without_objective_starts_autonomous_play(studio: Studio) -> N
         fast.gate.set()
 
 
-def test_stuck_retry_budget_and_hint_recovery(studio: Studio) -> None:
+def test_objective_progress_fail_closed_stuck_and_hint_recovery(studio: Studio) -> None:
     app, _ = studio
     app.game.set_objective("推进日常", auto_continue=True, max_auto_steps=5)
-    for attempt in range(1, MAX_CONSECUTIVE_STUCK):
-        app.game.on_game_event(replace(STUCK, detail=f"try {attempt}"))
-        snap = app.game.objective_snapshot()
-        assert snap is not None
-        assert snap["auto_continue"] is True and snap["consecutive_stuck"] == attempt
-    # A completion resets the stuck counter.
-    app.game.on_game_event(COMPLETED)
+    # Milestone done advances progress while staying active.
+    app.game.on_game_event(
+        ev.StepProgress("g1", 1, 5, "step_done", "milestone", "完成里程碑 1", "done")
+    )
     snap = app.game.objective_snapshot()
-    assert snap is not None and snap["consecutive_stuck"] == 0 and snap["completed_steps"] == 1
-    # Hitting MAX_CONSECUTIVE_STUCK halts auto_continue fail-closed.
-    for attempt in range(1, MAX_CONSECUTIVE_STUCK + 1):
-        app.game.on_game_event(replace(STUCK, detail=f"fail {attempt}"))
+    assert snap is not None and snap["completed_steps"] == 1 and snap["auto_continue"] is True
+    # Any non-replaced GoalStuck halts auto_continue immediately (fail-closed).
+    app.game.on_game_event(replace(STUCK, detail="advisor exhausted"))
     snap = app.game.objective_snapshot()
-    assert snap is not None
-    assert snap["auto_continue"] is False and snap["consecutive_stuck"] == MAX_CONSECUTIVE_STUCK
-    # Operator hint clears stuck streak and re-arms auto_continue.
+    assert snap is not None and snap["auto_continue"] is False
+    # Operator hint re-arms auto_continue when below max_auto_steps.
     app.game.add_operator_hint("先按 esc 退回主界面")
     snap = app.game.objective_snapshot()
-    assert snap is not None and snap["auto_continue"] is True and snap["consecutive_stuck"] == 0
+    assert snap is not None and snap["auto_continue"] is True
     # Replaced cancel keeps auto_continue; operator_stop cancel halts immediately.
     app.game.on_game_event(replace(STUCK, reason="cancelled", detail="replaced"))
     assert (app.game.objective_snapshot() or {})["auto_continue"] is True
     app.game.on_game_event(replace(STUCK, reason="cancelled", detail="operator_stop"))
     assert (app.game.objective_snapshot() or {})["auto_continue"] is False
+    # GoalCompleted finishes the objective and preserves completed milestones.
+    app.game.add_operator_hint("继续")
+    app.game.on_game_event(COMPLETED)
+    snap = app.game.objective_snapshot()
+    assert snap is not None and snap["completed_steps"] == 1 and snap["auto_continue"] is False
 
 
 async def test_autonomous_throttled_commentary_and_read_only_director(

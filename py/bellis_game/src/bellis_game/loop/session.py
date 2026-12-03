@@ -20,7 +20,6 @@ from bellis_game.perception import GameProfile, encode_frame
 from bellis_game.skills import ActionExecutor, FrameReader
 
 from .agent import FastLoop, LoopConfig, LoopControl, LoopCore, VisionModel, VoiceMonitor
-from .autonomous import AutonomousSession
 from .events import ActionRecord
 from .guards import SessionGuards
 
@@ -103,7 +102,7 @@ class GameSession:
         self._generation = 0
         self._guards = SessionGuards()
         self._executor: ActionExecutor | None = None
-        self._autonomous: AutonomousSession | None = None
+        self._loop: FastLoop | None = None
         self._control: LoopControl | None = None
         self._active_task: asyncio.Task[None] | None = None
         self._goal_id: str | None = None
@@ -127,8 +126,6 @@ class GameSession:
     def on_released(self, rel: InputReleasedParams) -> None:
         if self._executor:
             self._executor.on_released(rel)
-        if self._autonomous:
-            self._autonomous.notify_released(rel)
 
     def on_voice_changed(self, state: str, reason: str = "") -> None:
         self._last_voice = ev.GameVoiceChanged(state, reason)
@@ -292,7 +289,6 @@ class GameSession:
                 max_long_edge=edge,
                 image_format="jpeg",
                 jpeg_quality=quality,
-                overlay_grid=False,
             )
             if len(image.base64_data) <= ev.MAX_SNAPSHOT_BASE64:
                 return ev.FrameSnapshotResult(
@@ -334,36 +330,20 @@ class GameSession:
             if self._paused:
                 self._control.pause()
             self._goal_id = cmd.goal_id
-            if cmd.continuous:
-                runner = AutonomousSession(
-                    self._core, self._frames, self._vlm, self._profile, advisor=self._advisor,
-                    config=self._config.loop_config, guards=self._guards,
-                    next_producer=self._next_producer,
-                    bind_executor=lambda ex: setattr(self, "_executor", ex),
-                    voice=self._voice, telemetry=self._telemetry,
-                    on_step=lambda record: _observe(self._on_step, record),
-                    on_event=self._emit_event, on_progress=self._send_event,
-                )  # fmt: skip
-                self._autonomous = runner
-                self._active_task = goals.create_task(
-                    self._run_autonomous(cmd, runner, self._control)
-                )
-            else:
-                producer = self._next_producer()
-                self._executor = ActionExecutor(self._core, self._frames, self._profile, producer)
-                loop = FastLoop(
-                    self._core, self._frames, self._vlm, self._executor, self._profile, producer,
-                    config=self._config.loop_config, telemetry=self._telemetry, voice=self._voice,
-                    guards=self._guards,
-                    on_step=lambda record: _observe(self._on_step, record),
-                    on_event=self._emit_event,
-                    on_progress=self._send_event,
-                )  # fmt: skip
-                self._active_task = goals.create_task(self._run_goal(cmd, loop, self._control))
+            producer = self._next_producer()
+            self._executor = ActionExecutor(self._core, self._frames, self._profile, producer)
+            loop = FastLoop(
+                self._core, self._frames, self._vlm, self._executor, self._profile, producer,
+                advisor=self._advisor, config=self._config.loop_config, telemetry=self._telemetry,
+                voice=self._voice, guards=self._guards,
+                on_step=lambda record: _observe(self._on_step, record),
+                on_event=self._emit_event, on_progress=self._send_event,
+            )  # fmt: skip
+            self._loop = loop
+            self._active_task = goals.create_task(self._run_goal(cmd, loop, self._control))
         elif isinstance(cmd, ev.HintUpdate):
-            if self._autonomous is None:
+            if self._loop is None or not self._loop.update_hints(cmd.hints, cmd.avoid):
                 return ev.CommandAck(False, "idle")
-            self._autonomous.update_hints(cmd.hints, cmd.avoid)
         elif isinstance(cmd, ev.GoalCancel | ev.DecisionResolved):
             if self._control is None:
                 return ev.CommandAck(False, "idle")
@@ -389,19 +369,7 @@ class GameSession:
             outcome = ev.GoalStuck(goal.goal_id, "loop_error", type(exc).__name__, 0, None)
         finally:
             if self._goal_id == goal.goal_id:
-                self._control = self._executor = self._goal_id = self._active_task = None
-        self._emit_event(outcome)
-
-    async def _run_autonomous(
-        self, goal: ev.GoalSet, runner: AutonomousSession, control: LoopControl
-    ) -> None:
-        try:
-            outcome = await runner.run(goal, control=control)
-        except Exception as exc:
-            outcome = ev.GoalStuck(goal.goal_id, "loop_error", type(exc).__name__, 0, None)
-        finally:
-            if self._goal_id == goal.goal_id:
-                self._autonomous = self._control = self._executor = None
+                self._loop = self._control = self._executor = None
                 self._goal_id = self._active_task = None
         self._emit_event(outcome)
 

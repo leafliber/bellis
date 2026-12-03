@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 from bellis_common import agent_events as ev
-from bellis_host.director_llm import extract_game_tip
 from bellis_host.game_knowledge import (
     GameKnowledgeConfig,
     GameKnowledgeService,
@@ -18,9 +17,8 @@ from bellis_host.store import HostStore
 from test_director_vision_and_replace import Studio, login
 from test_director_vision_and_replace import studio as studio
 from test_fast_loop import DONE, Model
-from test_game_agent_session import COMPLETED, GOAL, STUCK
-from test_host_game_integration import acknowledge, agent, hear
-from test_stage_and_speech import page
+from test_game_agent_session import GOAL, STUCK
+from test_host_game_integration import agent
 
 TIP = "每日实训里的进行中是状态说明不是按钮,要点前往或领取"
 AVOID = "进行中标签只显示状态,避免反复点击"
@@ -185,76 +183,27 @@ async def test_fastloop_receives_screened_ordered_constraints_and_advisor_lesson
         assert prompt["avoid"] == ["右侧", AVOID]
 
 
-@pytest.mark.parametrize(
-    "ground",
-    [
-        "completed",
-        "stuck",
-        "operator_hint",
-        "viewer_objective",
-        "viewer_stuck",
-        "viewer_lobby",
-        "idle",
-        "disconnected",
-    ],
-)
-async def test_director_learns_only_from_grounded_turns(studio: Studio, ground: str) -> None:
+async def test_director_cannot_write_game_tip_and_reads_advisor_knowledge(
+    studio: Studio,
+) -> None:
     app, model = studio
-    model.answers.append({"action": "silence", "game_tip": {"content": AVOID, "kind": "avoid"}})
-    if ground == "disconnected":
-        assert (await app.director.run_once("operator_hint")).action == "silence"
-        assert not app.game_knowledge.list_recent()
-        return
     async with agent(app, Model(())):
-        if ground == "completed":
-            app.director.submit_game_event(COMPLETED)
-        if ground == "stuck":
-            app.director.submit_game_event(STUCK)
-        if ground == "viewer_stuck":
-            app.game.on_game_event(STUCK)
-        if ground in ("viewer_objective", "idle"):
-            app.game.set_objective("每日实训")
-        if ground.startswith("viewer") or ground == "idle":
-            assert app.audience.ingest("1", "小茶", AVOID)
-        if ground == "operator_hint":
-            app.director.notify_operator_hint()
-        result = await app.director.run_once("idle" if ground == "idle" else "danmaku")
-        assert result.action == "silence"
-        entries = app.game_knowledge.list_recent()
-        if ground in ("idle", "viewer_lobby"):
-            assert not entries
-        else:
-            (item,) = entries
-            assert (item.game_id, item.content, item.source, item.kind) == (
-                app.game_link.snapshot().game_id,
-                AVOID,
-                "director",
-                "avoid",
-            )
-            assert (await app.director.run_once("idle")).action == "silence"
-            assert model.context()["game"]["knowledge"] == [
-                {"content": AVOID, "kind": "avoid", "source": "director"}
-            ]
-        assert not app.memory.list_recent()
-
-
-@pytest.mark.parametrize("interrupted", [False, True])
-async def test_tip_waits_for_completed_speech(studio: Studio, interrupted: bool) -> None:
-    app, model = studio
-    model.answers.append({"action": "speak", "text": "看看指南", "game_tip": TIP})
-    async with agent(app, Model(())), page(app.stage) as ws:
-        app.director.submit_game_event(COMPLETED)
-        turn = asyncio.create_task(app.director.run_once())
-        sid = await hear(ws, "看看指南")
+        gid = app.game_link.snapshot().game_id
+        assert gid is not None
+        # Director is strictly read-only for game_knowledge: unexpected game_tip fails validation.
+        model.answers.append({"action": "silence", "game_tip": {"content": AVOID, "kind": "avoid"}})
+        result = await app.director.run_once("operator_hint")
+        assert result.action == "error"
         assert not app.game_knowledge.list_recent()
-        if interrupted:
-            app.director.interrupt()
-        await acknowledge(ws, sid, interrupted=interrupted)
-        result = await turn
-        assert result.action == ("interrupted" if interrupted else "speak")
-        assert [x.content for x in app.game_knowledge.list_recent()] == (
-            [] if interrupted else [TIP]
-        )
+
+        # Knowledge persisted by advisor/operator IS visible in read-only director context.
+        app.director.submit_game_event(ev.LessonLearned("g1", AVOID, "avoid"))
+        model.answers.append({"action": "silence", "reason": "watching"})
+        assert (await app.director.run_once("idle")).action == "silence"
+        assert model.context()["game"]["knowledge"] == [
+            {"content": AVOID, "kind": "avoid", "source": "advisor"}
+        ]
+        assert not app.memory.list_recent()
 
 
 async def test_queued_evidence_is_scoped_to_its_game(
@@ -266,17 +215,11 @@ async def test_queued_evidence_is_scoped_to_its_game(
         switched = replace(app.game_link.snapshot(), game_id="other-game")
         monkeypatch.setattr(app.game_link, "snapshot", lambda: switched)
         assert app.audience.ingest("1", "小茶", "看看地图")
-        model.answers.append({"action": "silence", "game_tip": TIP})
+        model.answers.append({"action": "silence", "reason": "other"})
         assert (await app.director.run_once()).action == "silence"
         game = model.context()["game"]
         assert not game["events"]
         assert not app.game_knowledge.list_recent()
-
-
-def test_game_tip_shape() -> None:
-    assert extract_game_tip({"game_tip": TIP}) == (TIP, "tip")
-    for invalid in (None, {}, 1, " ", "x" * 121, {"content": TIP, "kind": "bad"}):
-        assert extract_game_tip({"game_tip": invalid}) is None
 
 
 async def test_console_knowledge_management(studio: Studio) -> None:

@@ -1,4 +1,4 @@
-"""Tests for single-loop AutonomousSession, SessionNotebook, on-demand advisor, and HintUpdate."""
+"""Tests for unified FastLoop continuous mode, SessionNotebook, advisor rescue, and HintUpdate."""
 
 from __future__ import annotations
 
@@ -13,29 +13,22 @@ import pytest
 from bellis_common import agent_events as ev
 from bellis_common import launcher
 from bellis_common.llm import default_llm_config
-from bellis_game.io import protocol as rpc
+from bellis_common.telemetry import JsonlTelemetry
 from bellis_game.loop import (
-    AutonomousSession,
+    FastLoop,
     GameSession,
     GameSessionConfig,
     LoopControl,
     SessionNotebook,
 )
+from bellis_game.loop.advisor import parse_advisor_decision
 from bellis_game.perception import EncodedFrame, VlmClient, VlmError, VlmJsonResult
-from bellis_game.skills import ExecutionConfig
+from bellis_game.skills import ClickProposal, KeyProposal
 from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, HostStore, StageConfig
 from test_director_vision_and_replace import TurnModel, login
-from test_fast_loop import CONFIG, DONE, KEY, PROFILE, WAIT, Model, Session
+from test_fast_loop import CONFIG, DONE, KEY, PRODUCER, PROFILE, WAIT, Model, Session
 from test_game_agent_session import ACK, running
 from test_stage_and_speech import Voice
-
-FAST_EXEC = ExecutionConfig(
-    post_action_delay_s=0.001,
-    verify_timeout_s=0.05,
-    poll_interval_s=0.001,
-    settle_window_s=0.001,
-    settle_timeout_s=0.01,
-)
 
 CLICK_BOX: dict[str, object] = {
     "action": "click",
@@ -97,9 +90,10 @@ def test_session_notebook_tracks_completed_failed_and_deduped_constraints() -> N
     assert list(nb.avoid) == ["勿点工具", "勿点公告"]
 
 
-async def test_autonomous_session_runs_milestones_and_calls_advisor_on_demand() -> None:
+async def test_unified_fastloop_continuous_runs_single_producer_and_on_demand_advisor() -> None:
     # Step 1 (milestone 1): KEY -> DONE; Step 2 (milestone 2): CLICK_BOX -> DONE.
     # Advisor is called on start (plans 2 milestones) and after plan empties (marks done).
+    # Single Producer generation stays alive across all milestones without teardown!
     s = Session(KEY, DONE, CLICK_BOX, DONE)
     advisor = FakeAdvisor(
         {
@@ -114,109 +108,218 @@ async def test_autonomous_session_runs_milestones_and_calls_advisor_on_demand() 
             "evidence": "每日实训已全部领取",
         },
     )
-    gen = 0
-
-    def next_prod() -> rpc.Producer:
-        nonlocal gen
-        gen += 1
-        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
-
     progress: list[ev.StepProgress] = []
-    runner = AutonomousSession(
+    loop = FastLoop(
         s,
         s.frames,
         s.model,
+        s.executor,
         PROFILE,
+        PRODUCER,
         advisor=advisor,
         config=CONFIG,
-        execution_config=FAST_EXEC,
-        next_producer=next_prod,
-        bind_executor=lambda ex: setattr(s, "executor", ex),
+        on_step=s.records.append,
         on_progress=progress.append,
     )
     goal = ev.GoalSet("auto-1", "自主清日常", max_steps=6, timeout_s=30.0, continuous=True)
-    outcome = await runner.run(goal, control=LoopControl())
+    outcome = await loop.run_goal(goal, control=LoopControl())
 
     assert isinstance(outcome, ev.GoalCompleted)
     assert outcome.evidence == "每日实训已全部领取"
     assert outcome.steps_taken == 4
+    # Single producer generation across the whole continuous run (revoked once on completion)!
+    assert s.revoked == [PRODUCER.generation]
     # Advisor called ONLY twice (start + next_milestone), NOT on every single step!
     assert [p["trigger"] for p in advisor.prompts] == ["start", "next_milestone"]
     assert len(advisor.prompts[1]["notebook"]["completed"]) == 2
-    # Local VLM received session context + rolling history across milestones!
+    # Local VLM received compact session context (active milestone omitted from upcoming_plan).
+    first_local_prompt = json.loads(s.model.prompts[0])
+    assert first_local_prompt["goal"] == "按 f4 打开指南"
+    assert first_local_prompt["session"]["upcoming_plan"] == ["点击领取奖励"]
     last_local_prompt = json.loads(s.model.prompts[-1])
     assert last_local_prompt["session"]["completed"][0].startswith("按 f4 打开指南 -> ")
+    assert "upcoming_plan" not in last_local_prompt["session"]
     assert len(last_local_prompt["history"]) >= 3
     assert any(p.phase == "advising" for p in progress)
     assert sum(1 for p in progress if p.action == "milestone" and p.status == "done") == 2
 
 
-async def test_autonomous_session_consults_advisor_on_stuck_and_recovers() -> None:
-    # Milestone 1 triggers need_advisor -> advisor proposes recovery plan -> local finishes!
+async def test_unified_fastloop_consults_advisor_on_stuck_and_executes_rescue_action(
+    tmp_path: Path,
+) -> None:
+    # Milestone 1 triggers need_advisor -> advisor proposes recovery plan + 1-step click rescue!
+    # Rescue executes through ActionExecutor, logs advisor_rescue telemetry, then local finishes!
     need_help: dict[str, object] = {
         "action": "stop",
         "reason": "need_advisor",
         "detail": "陌生弹窗",
     }
+    path = tmp_path / "rescue.jsonl"
     s = Session(need_help, DONE)
     advisor = FakeAdvisor(
         {"observation": "start", "status": "continue", "plan": ["点开活动"]},
         {
             "observation": "popup visible",
             "status": "continue",
-            "plan": ["按 esc 关闭弹窗"],
+            "plan": ["确认弹窗已关闭"],
             "avoid": ["勿点弹窗外链"],
+            "next_action": {
+                "action": "click",
+                "bbox_2d": [760, 340, 860, 400],
+                "target": "传送",
+                "expected_effect": "进入副本",
+            },
         },
         {"observation": "done", "status": "done", "evidence": "已安全关闭并完成"},
     )
-    gen = 0
-
-    def next_prod() -> rpc.Producer:
-        nonlocal gen
-        gen += 1
-        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
-
-    runner = AutonomousSession(
-        s,
-        s.frames,
-        s.model,
-        PROFILE,
-        advisor=advisor,
-        config=replace(CONFIG, max_frame_age_s=5.0),
-        next_producer=next_prod,
-        bind_executor=lambda ex: setattr(s, "executor", ex),
-    )
-    goal = ev.GoalSet("auto-2", "自主探索", max_steps=5, timeout_s=30.0, continuous=True)
-    outcome = await runner.run(goal, control=LoopControl())
+    with JsonlTelemetry(path) as telemetry:
+        loop = FastLoop(
+            s,
+            s.frames,
+            s.model,
+            s.executor,
+            PROFILE,
+            PRODUCER,
+            advisor=advisor,
+            config=replace(CONFIG, max_frame_age_s=5.0),
+            telemetry=telemetry,
+            on_step=s.records.append,
+        )
+        goal = ev.GoalSet("auto-2", "自主探索", max_steps=5, timeout_s=30.0, continuous=True)
+        outcome = await loop.run_goal(goal, control=LoopControl())
 
     assert isinstance(outcome, ev.GoalCompleted)
     assert [p["trigger"] for p in advisor.prompts] == ["start", "need_advisor", "next_milestone"]
     assert "need_advisor: 陌生弹窗" in advisor.prompts[1]["stuck_reason"]
     assert "勿点弹窗外链" in json.loads(s.model.prompts[-1])["avoid"]
+    # Rescue click executed via ActionExecutor and appears in local VLM history + telemetry!
+    assert len(s.blocks) == 1
+    assert [r.action for r in s.records] == ["stop", "click", "done"]
+    spans = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+    assert any(
+        row["span"] == "loop.step" and row["attrs"].get("advisor_rescue") is True for row in spans
+    )
+    assert any(
+        row["span"] == "loop.advisor" and row["attrs"].get("has_next_action") is True
+        for row in spans
+    )
 
 
-async def test_autonomous_session_degrades_gracefully_when_advisor_fails() -> None:
-    s = Session(DONE, DONE)
-    advisor = FakeAdvisor(VlmError("timeout", "cloud timed out"), VlmError("network_error", "down"))
-    gen = 0
+def test_parse_advisor_next_action_validation_and_safety_filters() -> None:
+    # Valid click & key_press rescue actions parse through skills.parse_agent_decision.
+    click_adv = parse_advisor_decision(
+        {
+            "observation": "survival index",
+            "status": "continue",
+            "plan": ["进入副本"],
+            "next_action": {"action": "click", "bbox_2d": [700, 300, 800, 360], "target": "传送"},
+        }
+    )
+    assert click_adv is not None and click_adv.next_action is not None
+    assert isinstance(click_adv.next_action.proposal, ClickProposal)
+    assert click_adv.next_action.proposal.nx == pytest.approx(0.75)
 
-    def next_prod() -> rpc.Producer:
-        nonlocal gen
-        gen += 1
-        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
+    key_adv = parse_advisor_decision(
+        {
+            "observation": "menu",
+            "status": "continue",
+            "plan": ["退回大世界"],
+            "next_action": {"action": "key_press", "key": "esc"},
+        }
+    )
+    assert key_adv is not None and key_adv.next_action is not None
+    assert key_adv.next_action.proposal == KeyProposal("esc")
 
-    runner = AutonomousSession(
+    # Disallowed actions (done/stop/ask_decision) or invalid coords are dropped safely while
+    # preserving the rest of the advisor plan.
+    for bad in (
+        {"action": "done", "evidence": "fake"},
+        {"action": "stop", "reason": "bad"},
+        {"action": "ask_decision", "question": "q", "options": ["a", "b"]},
+        {"action": "click", "x": 5000, "y": 500, "target": "oob"},
+        "not-a-dict",
+    ):
+        adv = parse_advisor_decision(
+            {"observation": "screen", "status": "continue", "plan": ["继续"], "next_action": bad}
+        )
+        assert adv is not None and adv.next_action is None and adv.plan == ("继续",)
+
+
+async def test_unified_fastloop_policy_blocks_unsafe_rescue_without_crashing() -> None:
+    # Advisor next_action clicking top-right excluded zone is blocked by GameProfile policy;
+    # the session records policy_blocked and lets local VLM proceed cleanly on the plan.
+    s = Session(DONE)
+    advisor = FakeAdvisor(
+        {
+            "observation": "menu",
+            "status": "continue",
+            "plan": ["安全推进"],
+            "next_action": {"action": "click", "x": 990, "y": 5, "target": "close-corner"},
+        },
+        {"observation": "ok", "status": "done", "evidence": "安全完成"},
+    )
+    loop = FastLoop(
         s,
         s.frames,
         s.model,
+        s.executor,
         PROFILE,
+        PRODUCER,
         advisor=advisor,
         config=replace(CONFIG, max_frame_age_s=5.0),
-        next_producer=next_prod,
-        bind_executor=lambda ex: setattr(s, "executor", ex),
+        on_step=s.records.append,
+    )
+    outcome = await loop.run_goal(
+        ev.GoalSet("safe-1", "安全测试", max_steps=3, timeout_s=30.0, continuous=True)
+    )
+    assert isinstance(outcome, ev.GoalCompleted)
+    assert not s.blocks
+    assert s.records[0].status == "policy_blocked"
+
+
+async def test_unified_fastloop_detects_cross_milestone_state_loop() -> None:
+    # A -> B (milestone 1 done) -> A (milestone 2 done) -> B triggers state_loop across
+    # milestones because StateLoopTracker persists inside the single FastLoop!
+    s = Session(KEY, DONE, KEY, DONE, KEY, DONE)
+    advisor = FakeAdvisor(
+        {"observation": "start", "status": "continue", "plan": ["里程碑1", "里程碑2", "里程碑3"]},
+        {"observation": "looping", "status": "continue", "plan": ["换新策略"]},
+        {"observation": "done", "status": "done", "evidence": "跨里程碑环路已纠偏完成"},
+    )
+    loop = FastLoop(
+        s,
+        s.frames,
+        s.model,
+        s.executor,
+        PROFILE,
+        PRODUCER,
+        advisor=advisor,
+        config=replace(CONFIG, max_frame_age_s=5.0),
+    )
+    outcome = await loop.run_goal(
+        ev.GoalSet("loop-1", "跨里程碑检测", max_steps=6, timeout_s=30.0, continuous=True)
+    )
+    assert isinstance(outcome, ev.GoalCompleted)
+    assert [p["trigger"] for p in advisor.prompts] == ["start", "stuck", "next_milestone"]
+    assert "state_loop" in advisor.prompts[1]["stuck_reason"]
+    assert s.revoked == [PRODUCER.generation]
+
+
+async def test_unified_fastloop_degrades_gracefully_when_advisor_fails() -> None:
+    s = Session(DONE, DONE)
+    advisor = FakeAdvisor(VlmError("timeout", "cloud timed out"), VlmError("network_error", "down"))
+    loop = FastLoop(
+        s,
+        s.frames,
+        s.model,
+        s.executor,
+        PROFILE,
+        PRODUCER,
+        advisor=advisor,
+        config=replace(CONFIG, max_frame_age_s=5.0),
     )
     goal = ev.GoalSet("auto-3", "单本地推进", max_steps=2, timeout_s=30.0, continuous=True)
-    outcome = await runner.run(goal, control=LoopControl())
+    outcome = await loop.run_goal(goal, control=LoopControl())
     assert isinstance(outcome, ev.GoalCompleted) and outcome.steps_taken == 2
 
 
@@ -313,25 +416,17 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
         VlmError("http_503", "busy", status_code=503),
     )
     adv_err = FakeAdvisor({"observation": "start", "status": "continue", "plan": ["打开指南"]})
-    gen = 0
-
-    def next_prod() -> rpc.Producer:
-        nonlocal gen
-        gen += 1
-        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
-
-    runner = AutonomousSession(
+    loop_err = FastLoop(
         s_err,
         s_err.frames,
         s_err.model,
+        s_err.executor,
         PROFILE,
+        PRODUCER,
         advisor=adv_err,
         config=CONFIG,
-        execution_config=FAST_EXEC,
-        next_producer=next_prod,
-        bind_executor=lambda ex: setattr(s_err, "executor", ex),
     )
-    out = await runner.run(
+    out = await loop_err.run_goal(
         ev.GoalSet("err-1", "日常", max_steps=4, timeout_s=30.0, continuous=True),
         control=LoopControl(),
     )
@@ -352,18 +447,17 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
         {"observation": "recovered", "status": "continue", "plan": ["完成"]},
         {"observation": "all done", "status": "done", "evidence": "恢复并完成"},
     )
-    runner_rec = AutonomousSession(
+    loop_rec = FastLoop(
         s_schema,
         s_schema.frames,
         s_schema.model,
+        s_schema.executor,
         PROFILE,
+        PRODUCER,
         advisor=adv_recover,
         config=replace(CONFIG, max_frame_age_s=5.0),
-        execution_config=FAST_EXEC,
-        next_producer=next_prod,
-        bind_executor=lambda ex: setattr(s_schema, "executor", ex),
     )
-    out_rec = await runner_rec.run(
+    out_rec = await loop_rec.run_goal(
         ev.GoalSet("rec-1", "日常", max_steps=4, timeout_s=30.0, continuous=True),
         control=LoopControl(),
     )
@@ -388,20 +482,19 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
     )
     emitted: list[ev.FastEvent] = []
     progress: list[ev.StepProgress] = []
-    runner2 = AutonomousSession(
+    loop2 = FastLoop(
         s_zero,
         s_zero.frames,
         s_zero.model,
+        s_zero.executor,
         PROFILE,
+        PRODUCER,
         advisor=adv_zero,
         config=CONFIG,
-        execution_config=FAST_EXEC,
-        next_producer=next_prod,
-        bind_executor=lambda ex: setattr(s_zero, "executor", ex),
         on_event=emitted.append,
         on_progress=progress.append,
     )
-    out2 = await runner2.run(
+    out2 = await loop2.run_goal(
         ev.GoalSet("zero-1", "日常", max_steps=6, timeout_s=30.0, continuous=True),
         control=LoopControl(),
     )

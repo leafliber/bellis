@@ -17,14 +17,12 @@ from bellis_common.wire_codec import ProtocolError
 
 from .game_knowledge import (
     AUTONOMOUS_OBJECTIVE_DESC,
-    MAX_CONSECUTIVE_STUCK,
     GameKnowledge,
     GameKnowledgeService,
     apply_objective_event,
     build_director_context,
     build_objective_goal,
     merge_goal_knowledge,
-    select_grounded_game_id,
 )
 from .game_knowledge import SessionObjective as SessionObjective
 from .game_knowledge import parse_game_directive as parse_game_directive
@@ -55,12 +53,9 @@ class GameController:
         self._admission = asyncio.Lock()
         self._objective: SessionObjective | None = None
         self._knowledge = knowledge
-        self._working_game_id: str | None = None
-        self._has_recent_stuck = False
         self._operator_hints: deque[str] = deque(maxlen=6)
         self._last_dispatch: dict[str, object] | None = None
         self._paused_for_takeover = False
-        self._consecutive_stuck = 0
         self._auto_play_on_arm = False
         self._emergency_halted = False
         self._active_continuous = False
@@ -131,7 +126,7 @@ class GameController:
             if self._closed:
                 raise SafetyError("closed")
             if isinstance(command, ev.GoalSet):
-                entries = self._recall(self._game_snapshot(), [command.description, *command.hints])
+                entries = self._recall(self.link.snapshot(), [command.description, *command.hints])
                 command = merge_goal_knowledge(command, self._operator_hints, entries)
             stopping = isinstance(command, ev.GoalCancel | ev.PacingPause)
             caps = frozenset({"game.stop" if stopping else "game.control"})
@@ -230,10 +225,8 @@ class GameController:
         self, description: str, *, auto_continue: bool = True, max_auto_steps: int = 12
     ) -> SessionObjective:
         self._paused_for_takeover = False
-        self._consecutive_stuck = 0
         self._auto_play_on_arm = False
         self._emergency_halted = False
-        self._has_recent_stuck = False
         self._objective = SessionObjective(
             description.strip(), auto_continue=auto_continue, max_auto_steps=max_auto_steps
         )
@@ -242,10 +235,8 @@ class GameController:
     def clear_objective(self) -> None:
         self.clear_operator_hints()
         self._paused_for_takeover = False
-        self._consecutive_stuck = 0
         self._auto_play_on_arm = False
         self._emergency_halted = False
-        self._has_recent_stuck = False
         self._objective = None
         self._queued_goal = None
 
@@ -255,7 +246,6 @@ class GameController:
             raise ValueError("operator hint must be non-empty")
         hint.encode("utf-8")
         self._operator_hints.append(hint)
-        self._consecutive_stuck = 0
         obj = self._objective
         if (
             obj is not None
@@ -315,8 +305,6 @@ class GameController:
         return {
             **asdict(self._objective),
             "paused_for_takeover": self._paused_for_takeover,
-            "consecutive_stuck": self._consecutive_stuck,
-            "max_consecutive_stuck": MAX_CONSECUTIVE_STUCK,
         }
 
     def resume_objective_after_takeover(self) -> bool:
@@ -326,7 +314,6 @@ class GameController:
             return False
         if self._paused_for_takeover:
             self._paused_for_takeover = False
-            self._consecutive_stuck = 0
             self._objective = replace(obj, auto_continue=True)
             return True
         return obj.auto_continue and self.link.snapshot().active_goal_id is None
@@ -341,7 +328,6 @@ class GameController:
             if obj.autonomous and not self._emergency_halted and not obj.auto_continue:
                 completed = 0 if obj.completed_steps >= obj.max_auto_steps else obj.completed_steps
                 self._paused_for_takeover = False
-                self._consecutive_stuck = 0
                 self._objective = replace(obj, completed_steps=completed, auto_continue=True)
                 return self.link.snapshot().active_goal_id is None
             return self.resume_objective_after_takeover()
@@ -352,8 +338,6 @@ class GameController:
             and self.link.snapshot().active_goal_id is None
         ):
             self._paused_for_takeover = False
-            self._consecutive_stuck = 0
-            self._has_recent_stuck = False
             self._objective = SessionObjective(
                 AUTONOMOUS_OBJECTIVE_DESC,
                 auto_continue=True,
@@ -392,7 +376,7 @@ class GameController:
 
     def on_game_event(self, event: ev.FastEvent) -> None:
         if isinstance(event, ev.LessonLearned):
-            snap = self._game_snapshot()
+            snap = self.link.snapshot()
             if self._knowledge and snap.connected and snap.game_id:
                 kind = "avoid" if event.kind == "avoid" else "tip"
                 with suppress(StoreError, ValueError):
@@ -403,11 +387,6 @@ class GameController:
             and event.reason == "cancelled"
             and event.detail in ("replaced", "operator_hint")
         )
-        if isinstance(event, ev.GoalCompleted):
-            self._has_recent_stuck = False
-        elif isinstance(event, ev.GoalStuck) and not replaced:
-            self._game_snapshot()
-            self._has_recent_stuck = True
         fatal = isinstance(event, ev.ControlReleased) and (
             event.reason == ReleaseReason.EMERGENCY_STOP
             or event.verification in FATAL_VERIFICATIONS
@@ -415,16 +394,12 @@ class GameController:
         if fatal:
             self._emergency_halted = True
             self._auto_play_on_arm = False
-        was_continuous = self._active_continuous
         if isinstance(event, ev.GoalCompleted | ev.GoalStuck | ev.ControlReleased) and not replaced:
             self._active_continuous = False
         if self._objective is not None:
-            self._objective, self._paused_for_takeover, self._consecutive_stuck = (
-                apply_objective_event(
-                    self._objective, event, was_continuous=was_continuous, replaced=replaced,
-                    fatal=fatal, paused_for_takeover=self._paused_for_takeover,
-                    consecutive_stuck=self._consecutive_stuck,
-                )
+            self._objective, self._paused_for_takeover = apply_objective_event(
+                self._objective, event, replaced=replaced, fatal=fatal,
+                paused_for_takeover=self._paused_for_takeover,
             )  # fmt: skip
 
     async def cancel_for_stop(self, reason: str = "host_stopped") -> None:
@@ -444,14 +419,6 @@ class GameController:
     def voice_busy(self) -> bool:
         return self.link.voice_busy
 
-    def _game_snapshot(self) -> GameLinkSnapshot:
-        snap = self.link.snapshot()
-        if snap.game_id and snap.game_id != self._working_game_id:
-            if self._working_game_id is not None:
-                self._has_recent_stuck = False
-            self._working_game_id = snap.game_id
-        return snap
-
     def _recall(self, snap: GameLinkSnapshot, texts: Sequence[str]) -> tuple[GameKnowledge, ...]:
         if self._knowledge and snap.game_id:
             queries = [
@@ -464,18 +431,8 @@ class GameController:
                 return self._knowledge.recall(snap.game_id, query_texts=queries)
         return ()
 
-    def grounded_game_id(
-        self, trigger: str, events: Sequence[ev.FastEvent], has_viewers: bool
-    ) -> str | None:
-        snap = self._game_snapshot()
-        playing = bool(self._objective or snap.active_goal_id or self._has_recent_stuck)
-        return select_grounded_game_id(
-            connected=snap.connected, game_id=snap.game_id, trigger=trigger,
-            events=events, has_viewers=has_viewers, playing=playing,
-        )  # fmt: skip
-
     def director_context(self, events: Sequence[ev.FastEvent]) -> dict[str, object]:
-        snap = self._game_snapshot()
+        snap = self.link.snapshot()
         obs = [event.to_dict() for event in events]
         texts = [v for event in obs for v in event.values() if isinstance(v, str)]
         return build_director_context(

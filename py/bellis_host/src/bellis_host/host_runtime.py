@@ -264,7 +264,7 @@ class HostApp:
         stack.push_async_callback(self.game.close)
         self.director = SlowDirector(
             self.safety, self.audience, self.speech, model, config=cfg.director, game=self.game,
-            memory=self.memory, knowledge=self.game_knowledge, vts=self.vts, telemetry=telemetry,
+            memory=self.memory, vts=self.vts, telemetry=telemetry,
         )  # fmt: skip
         stack.push_async_callback(self.director.close)
         self.bilibili = None

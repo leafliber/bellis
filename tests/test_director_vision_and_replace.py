@@ -104,7 +104,7 @@ async def test_snapshot_rpc_pixels_downgrade_and_failures(monkeypatch: pytest.Mo
         with Image.open(BytesIO(base64.b64decode(snap.base64_data, validate=True))) as image:
             assert image.format == "JPEG" and image.size == (768, 384)
             assert image.getpixel((0, 0)) == image.getpixel((384, 192))
-        expected = encode_frame(frame, max_long_edge=768, jpeg_quality=78, overlay_grid=False)
+        expected = encode_frame(frame, max_long_edge=768, jpeg_quality=78)
         assert expected.base64_data == snap.base64_data
         frames.torn = True
         assert await link.request_frame_snapshot() is None

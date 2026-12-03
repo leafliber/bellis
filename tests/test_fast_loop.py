@@ -8,7 +8,6 @@ from pathlib import Path
 from time import perf_counter_ns
 from unittest.mock import Mock
 
-import bellis_game.perception as vision
 import pytest
 from bellis_common.cred import DEFAULT_SESSION_TARGET
 from bellis_common.telemetry import JsonlTelemetry
@@ -24,17 +23,16 @@ from bellis_game.io import protocol as rpc
 from bellis_game.loop import (
     ActionRecord,
     ControlReleased,
-    DecisionNeeded,
     FastLoop,
     GoalCompleted,
     GoalSet,
     GoalStuck,
     HighlightObserved,
     LoopConfig,
-    SceneObserved,
     build_system_prompt,
     cli,
 )
+from bellis_game.loop.events import DecisionEvent
 from bellis_game.perception import EncodedFrame, VlmError, VlmJsonResult, load_game_profile
 from bellis_game.skills import (
     DECISION_REQUIRED_KEYS,
@@ -98,10 +96,7 @@ class Model:
         allowed_keys: frozenset[str] | None = None,
         trace_id: str | None = None,
     ) -> VlmJsonResult:
-        assert system_prompt in (
-            build_system_prompt(PROFILE, overlay_grid=False),
-            build_system_prompt(PROFILE, overlay_grid=True),
-        )
+        assert system_prompt == build_system_prompt(PROFILE)
         self.last_system_prompt = system_prompt
         assert image.media_type == "image/jpeg"
         assert required_keys == DECISION_REQUIRED_KEYS and allowed_keys is None
@@ -128,8 +123,7 @@ class Session:
         *answers: Answer,
         config: LoopConfig = CONFIG,
         telemetry: JsonlTelemetry | None = None,
-        on_event: Callable[[DecisionNeeded | HighlightObserved | SceneObserved], None]
-        | None = None,
+        on_event: Callable[[DecisionEvent], None] | None = None,
     ) -> None:
         self.frames, self.model = Frames(), Model(answers)
         self.beats: list[int] = []
@@ -264,7 +258,7 @@ async def test_highlight_delivery_failure_preserves_action() -> None:
 
 
 async def test_highlight_throttling() -> None:
-    events: list[DecisionNeeded | HighlightObserved | SceneObserved] = []
+    events: list[DecisionEvent] = []
     session = Session(
         dict(WAIT, highlight="first"),
         dict(WAIT, highlight="adjacent"),
@@ -634,10 +628,6 @@ def test_system_prompt_scopes_actions_and_logical_keys() -> None:
         and "f4: open Interastral Peace Guide" in prompt
         and "游戏工具" in prompt
     )
-    grid_prompt = build_system_prompt(PROFILE, overlay_grid=True)
-    for grid_rule in ("coordinate grid", "0.05", "minor lines", ".x,.y", "nx ticks", "ny ticks"):
-        assert grid_rule in grid_prompt
-    assert "[0.0, 1.0]" in grid_prompt
     restricted = replace(
         PROFILE,
         input_policy=replace(PROFILE.input_policy, scroll=False, hold_keys=(), max_hold_ms=None),
@@ -650,29 +640,10 @@ def test_system_prompt_scopes_actions_and_logical_keys() -> None:
     assert (click["action"], done["action"]) == ("click", "done")
     assert set(click) == {"observation", "action", "bbox_2d", "target"}
     assert set(done) == {"observation", "action", "evidence"}
-    grid_click, _ = (json.loads(line) for line in grid_prompt.splitlines() if line.startswith("{"))
-    assert set(grid_click) == {"observation", "action", "nx", "ny", "target"}
-
-
-@pytest.mark.parametrize("overlay_grid", [True, False])
-async def test_grid_option_reaches_encoder(
-    overlay_grid: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    assert CONFIG.overlay_grid is False
-    encoder = Mock(wraps=vision.encode_frame)
-    monkeypatch.setattr(vision, "encode_frame", encoder)
-    s = Session(DONE, config=replace(CONFIG, overlay_grid=overlay_grid))
-    assert isinstance(await s.loop.run_goal(GOAL), GoalCompleted)
-    assert encoder.call_args.kwargs["overlay_grid"] is overlay_grid
-    assert s.model.last_system_prompt == build_system_prompt(PROFILE, overlay_grid=overlay_grid)
 
 
 def test_validation() -> None:
     for field in fields(CONFIG):
-        if field.name == "overlay_grid":
-            with pytest.raises(ValueError):
-                replace(CONFIG, overlay_grid=1)  # pyright: ignore[reportArgumentType]
-            continue
         for value in (0, -1, True, float("nan"), float("inf")):
             with pytest.raises(ValueError):
                 replace(CONFIG, **{field.name: value})

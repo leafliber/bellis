@@ -96,52 +96,6 @@ def test_crop_coordinates() -> None:
         norm_rect_to_pixels(NormRect(0, 1, 1, 0), 2, 2)
 
 
-@pytest.mark.parametrize("edge", [320, 63])
-def test_grid_on_encoded_crop(edge: int) -> None:
-    frame = solid(800, 400)
-    plain = encode_frame(frame, crop=RIGHT, max_long_edge=edge, image_format="png")
-    grid = encode_frame(
-        frame, crop=RIGHT, max_long_edge=edge, image_format="png", overlay_grid=True
-    )
-    assert plain.transform == grid.transform
-    with Image.open(BytesIO(plain.data)) as original, Image.open(BytesIO(grid.data)) as marked:
-        assert marked.format == "PNG" and marked.mode == "RGB"
-        assert marked.size == original.size == (edge, edge)
-        if edge < 64:
-            assert marked.tobytes() == original.tobytes()
-        else:
-            assert original.getbbox() is None
-            for tick in range(edge // 10, edge, edge // 10):
-                assert marked.getpixel((tick, 150)) != original.getpixel((tick, 150))
-                assert marked.getpixel((150, tick)) != original.getpixel((150, tick))
-                for box in (
-                    (tick - 12, 0, tick + 12, 14),
-                    (tick - 12, edge - 14, tick + 12, edge),
-                    (0, tick - 7, 24, tick + 7),
-                    (edge - 24, tick - 7, edge, tick + 7),
-                ):
-                    assert (255, 255, 255) in marked.crop(box).get_flattened_data()
-            assert marked.getpixel((150, 150)) == original.getpixel((150, 150))
-    assert frame.pixels == bytes(frame.row_stride * frame.height)
-
-
-@pytest.mark.parametrize(("w", "h"), [(80, 64), (400, 319), (400, 320)])
-def test_grid_minor_lines_and_interior_tags(w: int, h: int) -> None:
-    encoded = encode_frame(solid(w, h), image_format="png", overlay_grid=True)
-    with Image.open(BytesIO(encoded.data)) as image:
-        # Sample both axes between grid lines, away from pills.
-        x, y = w // 2 + 1, h // 2 + 1
-        for i in range(3, 18):
-            expected = (34, 43, 45) if i % 2 else (78, 101, 105)
-            assert image.getpixel((i * w // 20, y)) == expected
-            assert image.getpixel((x, i * h // 20)) == expected
-        for i in (2, 4, 6, 8):
-            for j in (2, 4, 6, 8):
-                cx, cy = i * w // 10, j * h // 10
-                pixels = image.crop((cx - 6, cy - 4, cx + 6, cy + 4)).get_flattened_data()
-                assert ((255, 255, 255) in pixels) == (min(w, h) >= 320)
-
-
 def test_frame_diff() -> None:
     before = solid(4, 2)
     white = bytes([255] * 4)

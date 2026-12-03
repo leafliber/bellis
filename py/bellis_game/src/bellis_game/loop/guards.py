@@ -1,21 +1,34 @@
 """Screen-local click evidence for a session and transition tracking for a single goal."""
 
+import asyncio
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from math import hypot, isfinite
+from typing import Any, Protocol
 
-from bellis_game.io import FrameRingTornError
-from bellis_game.perception import FrameMarker, frame_signature, signature_distance
+from bellis_game.io import FrameRingTornError, RingFrame, frame_age_ns
+from bellis_game.perception import (
+    FrameMarker,
+    FrameTransform,
+    detect_transition,
+    frame_signature,
+    signature_distance,
+)
 from bellis_game.skills import (
+    ActionExecutor,
     ClickProposal,
     ExecutionOutcome,
     ExecutionStatus,
     FrameReader,
     HoldKeyProposal,
+    InputProposal,
     KeyProposal,
     ScrollProposal,
+    WaitProposal,
 )
+from bellis_game.skills.actions import describe_input
 
 _MENU_TOGGLE_KEYS = frozenset({"key:f4", "key:esc", "key:m", "key:j", "key:v"})
 type ActionKey = str | tuple[str, float, float]
@@ -52,6 +65,47 @@ def after_signature(outcome: ExecutionOutcome, frames: FrameReader, before_sig: 
     return frame_signature(frame) if frame else before_sig
 
 
+class FrameTiming(Protocol):
+    @property
+    def max_frame_age_s(self) -> float: ...
+    @property
+    def frame_wait_timeout_s(self) -> float: ...
+    @property
+    def frame_poll_interval_s(self) -> float: ...
+    @property
+    def max_transition_wait_s(self) -> float: ...
+
+
+async def fresh_frame(frames: FrameReader, cfg: FrameTiming) -> RingFrame | None:
+    max_age = cfg.max_frame_age_s * 1e9
+    with suppress(TimeoutError):
+        async with asyncio.timeout(cfg.frame_wait_timeout_s):
+            while True:
+                with suppress(FrameRingTornError):
+                    frame = frames.read_latest()
+                    if frame and frame_age_ns(frame.capture_ns) <= max_age:
+                        return frame
+                await asyncio.sleep(cfg.frame_poll_interval_s)
+    return None
+
+
+async def stable_frame(frames: FrameReader, cfg: FrameTiming) -> RingFrame | None:
+    frame = await fresh_frame(frames, cfg)
+    if frame is None or detect_transition(frame) is None:
+        return frame
+    clock = asyncio.get_running_loop().time
+    deadline, prev = clock() + cfg.max_transition_wait_s, frame
+    while clock() < deadline:
+        await asyncio.sleep(min(0.15, max(0.0, deadline - clock())))
+        nxt = await fresh_frame(frames, cfg)
+        if nxt is None:
+            return None
+        if detect_transition(nxt, prev) is None:
+            return nxt
+        prev = nxt
+    return prev
+
+
 @dataclass(frozen=True, slots=True)
 class DeadPoint:
     signature: bytes
@@ -71,14 +125,10 @@ class PendingClick:
     expected_effect: str
     change_level: str
 
-    def to_prompt_dict(self, *, thousand_scale: bool = False) -> dict[str, object]:
-        coords: dict[str, object] = (
-            {"x": round(self.nx * 1000), "y": round(self.ny * 1000)}
-            if thousand_scale
-            else {"nx": self.nx, "ny": self.ny}
-        )
+    def to_prompt_dict(self) -> dict[str, object]:
         return {
-            **coords,
+            "x": round(self.nx * 1000),
+            "y": round(self.ny * 1000),
             "target": self.target[:160],
             "expected_effect": self.expected_effect[:160],
             "change_level": self.change_level,
@@ -177,16 +227,11 @@ class SessionGuards:
         )
         return markers
 
-    def prompt_dead_points(
-        self, sig: bytes, *, thousand_scale: bool = False
-    ) -> list[dict[str, object]]:
+    def prompt_dead_points(self, sig: bytes) -> list[dict[str, object]]:
         return [
             {
-                **(
-                    {"x": round(p.nx * 1000), "y": round(p.ny * 1000)}
-                    if thousand_scale
-                    else {"nx": p.nx, "ny": p.ny}
-                ),
+                "x": round(p.nx * 1000),
+                "y": round(p.ny * 1000),
                 "target": p.target[:160],
                 "failures": p.failures,
                 "reason": p.reason,
@@ -206,6 +251,12 @@ class StateLoopTracker:
         self.no_progress = 0
         self._states: deque[bytes] = deque(maxlen=12)
         self._actions: deque[ActionKey] = deque(maxlen=12)
+        self.last_loop = ""
+
+    def clear(self) -> None:
+        self.no_progress = 0
+        self._states.clear()
+        self._actions.clear()
         self.last_loop = ""
 
     def _detect_action_loop(self, action_key: ActionKey) -> bool:
@@ -272,3 +323,160 @@ class StateLoopTracker:
         if self._detect_action_loop(action_key):
             return "action_loop"
         return None
+
+
+def record_execution_guards(
+    guards: SessionGuards,
+    tracker: StateLoopTracker,
+    frames: FrameReader,
+    before_sig: bytes,
+    proposal: object,
+    execution: ExecutionOutcome,
+    *,
+    action: str,
+    expected_effect: str,
+) -> tuple[PendingClick | None, str | None]:
+    after_sig = after_signature(execution, frames, before_sig)
+    pending = (
+        guards.record_click_attempt(
+            before_sig,
+            after_sig,
+            proposal.nx,
+            proposal.ny,
+            proposal.target,
+            status=execution.status,
+            change_level=execution.change_level,
+            expected_effect=expected_effect,
+        )
+        if isinstance(proposal, ClickProposal)
+        else None
+    )
+    reason = tracker.observe_transition(
+        before_sig,
+        after_sig,
+        action=action,
+        status=execution.status,
+        change_level=execution.change_level,
+        action_key=action_fingerprint(proposal),
+    )
+    return pending, reason
+
+
+_EXECUTED_STATUSES = (
+    ExecutionStatus.VERIFIED_CHANGED,
+    ExecutionStatus.NO_VISUAL_CHANGE,
+    ExecutionStatus.NO_NEW_FRAME,
+)
+
+
+async def run_proposal_step(
+    executor: ActionExecutor,
+    guards: SessionGuards,
+    tracker: StateLoopTracker,
+    frames: FrameReader,
+    sig: bytes,
+    proposal: InputProposal | WaitProposal,
+    frame: RingFrame,
+    transform: FrameTransform,
+    *,
+    attrs: dict[str, object],
+    on_acting: Callable[..., None],
+    no_change: int,
+    max_no_change: int,
+) -> tuple[str, str, str, ExecutionOutcome, PendingClick | None, int, tuple[str, str] | None]:
+    if isinstance(proposal, WaitProposal):
+        action, summary, expected = "wait", f"{proposal.duration_ms} ms", ""
+        execution = await executor.execute_wait(proposal, before_frame=frame)
+    else:
+        action, summary = describe_input(proposal)
+        if isinstance(proposal, ClickProposal):
+            attrs["nx"], attrs["ny"] = round(proposal.nx, 3), round(proposal.ny, 3)
+        elif isinstance(proposal, KeyProposal | HoldKeyProposal):
+            attrs["key"] = proposal.key
+        expected = proposal.expected_effect
+        on_acting(action=action, summary=summary)
+        execution = await executor.execute_input(proposal, before_frame=frame, transform=transform)
+        if execution.status == ExecutionStatus.VERIFIED_CHANGED:
+            await executor.wait_for_settle()
+            if (release := executor.last_release) is not None:
+                execution = execution.with_release(release)
+    pending: PendingClick | None = None
+    loop_reason: str | None = None
+    if execution.status in _EXECUTED_STATUSES:
+        attrs["change_level"] = execution.change_level
+        pending, loop_reason = record_execution_guards(
+            guards,
+            tracker,
+            frames,
+            sig,
+            proposal,
+            execution,
+            action=action,
+            expected_effect=expected,
+        )
+    no_change, stuck = evaluate_step_stuck(
+        execution,
+        no_change=no_change,
+        max_no_change=max_no_change,
+        loop_reason=loop_reason,
+        loop_detail=tracker.last_loop or summary,
+    )
+    return action, summary, expected, execution, pending, no_change, stuck
+
+
+def evaluate_step_stuck(
+    execution: ExecutionOutcome,
+    *,
+    no_change: int,
+    max_no_change: int,
+    loop_reason: str | None,
+    loop_detail: str,
+) -> tuple[int, tuple[str, str] | None]:
+    status = execution.status
+    stuck: tuple[str, str] | None = None
+    if status == ExecutionStatus.VERIFIED_CHANGED:
+        no_change = 0
+    elif status in (ExecutionStatus.NO_NEW_FRAME, ExecutionStatus.NO_VISUAL_CHANGE):
+        no_change += 1
+        if no_change >= max_no_change:
+            stuck = (status.value, execution.detail)
+    elif status != ExecutionStatus.WAITED:
+        stuck = (status.value, execution.detail)
+    if loop_reason and stuck is None:
+        stuck = (loop_reason, loop_detail)
+    return no_change, stuck
+
+
+async def wait_voice_turn(
+    wait_fn: Callable[[Any, float, Any], Any],
+    voice: Any,
+    release_signal: Any,
+    *,
+    max_wait_s: float,
+    deadline: float,
+    on_wait: Callable[[], None],
+) -> bool:
+    on_wait()
+    rem = min(max_wait_s, deadline - asyncio.get_running_loop().time())
+    await wait_fn(voice, rem, release_signal)
+    return asyncio.get_running_loop().time() >= deadline
+
+
+def record_step_entry(
+    history: Any,
+    on_step: Callable[[Any], None] | None,
+    progress_fn: Callable[..., None],
+    goal: Any,
+    step: int,
+    rec: Any,
+    *,
+    append: bool = True,
+) -> None:
+    if append:
+        history.append(rec)
+    if on_step is not None:
+        on_step(rec)
+    progress_fn(
+        goal, step, "step_done", action=rec.action, summary=rec.summary,
+        status=str(rec.status), observation=rec.observation,
+    )  # fmt: skip

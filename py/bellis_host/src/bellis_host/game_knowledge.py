@@ -30,7 +30,6 @@ from .store import HostStore
 
 type KnowledgeKind = Literal["tip", "avoid"]
 AUTONOMOUS_OBJECTIVE_DESC = "自主观察当前游戏画面，自行规划并持续推进安全可玩的日常、任务或探索内容"
-MAX_CONSECUTIVE_STUCK = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,37 +67,30 @@ def apply_objective_event(
     obj: SessionObjective,
     event: FastEvent,
     *,
-    was_continuous: bool,
     replaced: bool,
     fatal: bool,
     paused_for_takeover: bool,
-    consecutive_stuck: int,
-) -> tuple[SessionObjective, bool, int]:
+) -> tuple[SessionObjective, bool]:
     if isinstance(event, StepProgress) and event.action == "milestone" and event.status == "done":
         completed = min(obj.max_auto_steps, obj.completed_steps + 1)
-        return replace(obj, completed_steps=completed), paused_for_takeover, 0
+        return replace(obj, completed_steps=completed), paused_for_takeover
     if isinstance(event, GoalCompleted):
         completed = (
             obj.completed_steps
-            if was_continuous and obj.completed_steps > 0
+            if obj.completed_steps > 0
             else min(obj.max_auto_steps, obj.completed_steps + 1)
         )
-        auto = False if was_continuous else obj.auto_continue and completed < obj.max_auto_steps
-        return replace(obj, completed_steps=completed, auto_continue=auto), False, 0
+        return replace(obj, completed_steps=completed, auto_continue=False), False
     if isinstance(event, ControlReleased):
         recoverable = (
             event.reason in (ReleaseReason.TAKEOVER, ReleaseReason.FOCUS_LOST)
             and not fatal
             and obj.auto_continue
         )
-        return replace(obj, auto_continue=False), recoverable, consecutive_stuck
+        return replace(obj, auto_continue=False), recoverable
     if isinstance(event, GoalStuck) and not replaced:
-        if was_continuous or event.reason == "cancelled":
-            return replace(obj, auto_continue=False), False, consecutive_stuck
-        stuck = consecutive_stuck + 1
-        auto = obj.auto_continue and stuck < MAX_CONSECUTIVE_STUCK
-        return replace(obj, auto_continue=auto), False, stuck
-    return obj, paused_for_takeover, consecutive_stuck
+        return replace(obj, auto_continue=False), False
+    return obj, paused_for_takeover
 
 
 def parse_game_directive(
@@ -242,7 +234,7 @@ class GameKnowledgeService:
         )
 
     def learn(
-        self, game_id: str, content: str, *, kind: KnowledgeKind = "tip", source: str = "director"
+        self, game_id: str, content: str, *, kind: KnowledgeKind = "tip", source: str = "operator"
     ) -> GameKnowledge | None:
         if not _GAME_ID.fullmatch(game_id):
             raise ValueError("invalid game_id")
@@ -291,30 +283,6 @@ class GameKnowledgeService:
         if type(entry_id) is not int or entry_id < 1:
             raise ValueError("expected positive integer knowledge id")
         return entry_id <= sys.maxsize and self.store.delete_game_knowledge(entry_id)
-
-
-def select_grounded_game_id(
-    *,
-    connected: bool,
-    game_id: str | None,
-    trigger: str,
-    events: Sequence[FastEvent],
-    has_viewers: bool,
-    playing: bool,
-) -> str | None:
-    if trigger == "idle" or not connected:
-        return None
-    if (
-        trigger == "operator_hint"
-        or (has_viewers and playing)
-        or any(
-            isinstance(event, GoalCompleted | GoalStuck)
-            or (isinstance(event, StepProgress) and event.action == "milestone")
-            for event in events
-        )
-    ):
-        return game_id
-    return None
 
 
 def build_director_context(

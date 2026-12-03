@@ -30,7 +30,6 @@ from .director_llm import LlmStreamer as LlmStreamer
 from .director_llm import RoutedDirectorLlm as RoutedDirectorLlm
 from .director_llm import build_messages as build_messages
 from .game_control import GameController
-from .game_knowledge import GameKnowledgeService
 from .memory import PublicMemoryService
 from .safety import HostMode, SafetyCore
 from .speech import SpeechArbiter, SpeechRequest
@@ -45,14 +44,13 @@ class SlowDirector:
         llm: LlmStreamer, *, config: DirectorConfig = _DEFAULT_CONFIG,
         game: GameController | None = None,
         memory: PublicMemoryService | None = None,
-        knowledge: GameKnowledgeService | None = None,
         vts: VtsClient | None = None,
         telemetry: JsonlTelemetry | None = None,
     ):  # fmt: skip
         self._telemetry = telemetry
         self.safety, self.audience, self.speech = safety, audience, speech
         self.llm, self.config, self.game, self.vts = llm, config, game, vts
-        self.memory, self.knowledge = memory, knowledge
+        self.memory = memory
         self._game_events: deque[tuple[str | None, FastEvent]] = deque(maxlen=8)
         self._events_lock = Lock()
         self._vote_ended = False
@@ -316,7 +314,6 @@ class SlowDirector:
         narrative = self.game.link.snapshot().recent_narrative if self.game and game else ()
         memories = dllm.recall_memories(self.memory, candidates, narrative)
         viewers = {c.candidate_id: c.viewer_name for c in candidates}
-        gid = self.game.grounded_game_id(trigger, events, bool(candidates)) if self.game else None
         allow_memory = dllm.can_record_public_memory(
             trigger,
             has_danmaku=bool(candidates),
@@ -325,12 +322,8 @@ class SlowDirector:
         )
 
         def remember(obj: dict[str, object], reply_to: str | None = None) -> None:
-            snap = self.game.link.snapshot() if self.game else None
             dllm.record_turn_notes(
                 obj,
-                knowledge=self.knowledge,
-                grounded_game_id=gid,
-                connected_game_id=snap.game_id if snap and snap.connected else None,
                 memory=self.memory,
                 allow_memory=allow_memory,
                 viewer_name=viewers.get(reply_to or "", ""),
@@ -388,7 +381,7 @@ class SlowDirector:
                     if image is None:
                         break
                     continue
-                action_fields = obj.keys() - {"game", "memory", "emotion", "game_tip"}
+                action_fields = obj.keys() - {"game", "memory", "emotion"}
                 if playback and action_fields <= {"action", "replyTo", "text"}:
                     if reply != scanner.reply_to or obj.get("text") != scanner.text:
                         raise ValueError("inconsistent speech intent")

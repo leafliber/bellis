@@ -200,10 +200,7 @@
         ? (auto ? "自主游玩中" : "总目标推进中")
         : (obj.paused_for_takeover ? "接管暂缓" : (auto ? "自主已停" : "总目标已停"));
       lBadge.dataset.state = obj.auto_continue ? "ok" : (obj.paused_for_takeover ? "warn" : "off");
-      const retry = obj.consecutive_stuck
-        ? " · 换路重试 " + obj.consecutive_stuck + "/" + (obj.max_consecutive_stuck || 3)
-        : "";
-      lCount.textContent = "已完成 " + obj.completed_steps + "/" + obj.max_auto_steps + " 轮" + retry;
+      lCount.textContent = "已完成 " + obj.completed_steps + "/" + obj.max_auto_steps + " 轮";
       lGoal.textContent = obj.description;
     } else {
       lBadge.textContent = "空闲"; lBadge.dataset.state = "off";

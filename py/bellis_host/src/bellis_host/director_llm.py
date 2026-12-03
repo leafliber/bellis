@@ -24,7 +24,6 @@ from bellis_common.llm import LlmMessage, RoutedLlmClient
 from bellis_common.telemetry import JsonlTelemetry, current_trace_id
 
 from .audience import DanmakuCandidate, VoteSnapshot
-from .game_knowledge import GameKnowledgeService
 from .memory import PublicMemoryService
 from .speech import SpeechArbiter, SpeechOutcome, SpeechRequest
 from .store import StoreError
@@ -212,21 +211,10 @@ def can_record_public_memory(
 def record_turn_notes(
     obj: Mapping[str, object],
     *,
-    knowledge: GameKnowledgeService | None,
-    grounded_game_id: str | None,
-    connected_game_id: str | None,
     memory: PublicMemoryService | None,
     allow_memory: bool,
     viewer_name: str = "",
 ) -> None:
-    if (
-        grounded_game_id
-        and knowledge
-        and connected_game_id == grounded_game_id
-        and (tip := extract_game_tip(obj))
-    ):
-        with suppress(StoreError, ValueError):
-            knowledge.learn(grounded_game_id, tip[0], kind=tip[1], source="director")
     value = obj.get("memory")
     if allow_memory and memory and isinstance(value, str) and value.strip():
         with suppress(StoreError):
@@ -245,21 +233,6 @@ async def trigger_vts_emotion(
     ):
         with suppress(Exception):
             await vts.trigger_expression(emotion)
-
-
-def extract_game_tip(obj: Mapping[str, object]) -> tuple[str, Literal["tip", "avoid"]] | None:
-    value = obj.get("game_tip")
-    kind = "tip"
-    if isinstance(value, dict):
-        fields = cast(dict[str, object], value)
-        if fields.keys() - {"content", "kind"}:
-            return None
-        value, kind = fields.get("content"), fields.get("kind", "tip")
-    if not isinstance(value, str) or not value.strip() or len(value) > 120:
-        return None
-    if kind == "avoid":
-        return value, "avoid"
-    return (value, "tip") if kind == "tip" else None
 
 
 def build_messages(
@@ -315,9 +288,7 @@ def build_messages(
             "当 game.permit_armed 为 false 时说明尚未开启代打，仅做只读解说或等待操作员开启。"
             "当 game.snapshot.voice_state 为 busy 时说明游戏角色正在配音，"
             "非紧急闲聊应尽量简短或沉默避让，不要抢话。"
-            'speak 和 silence 可附加 game_tip，值为字符串或 {"content":"…","kind":"tip"}'
-            '（kind 也可为 "avoid"），最多 120 字，仅记录经操作或纠偏证据核实的可复用界面与'
-            "导航规则，严禁记录临时状态、计划或商城、抽卡、跃迁、充值、删除、改设置等不可逆操作。"
+            "严禁建议或诱导商城、抽卡、跃迁、充值、删除、改设置等不可逆操作。"
         )
     if image is not None:
         rules += " 解说和游戏指令只能依据截图中可见的内容，不可编造未显示的菜单或路径。"
