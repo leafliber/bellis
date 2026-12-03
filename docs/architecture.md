@@ -31,9 +31,9 @@ bellis/
 │ 【确定性安全与媒体底座】                                               │
 │   安全核（闸门 · 单调 Lease 令牌 · 监督模式 · 急停） · SQLite WAL      │
 │   操作台 / CLI（直连安全核） · OBS 应急连接 · 媒体管线(TTS→Stage→VTS)  │
-│ 【慢主 Agent 事件流循环（~0.2–1Hz / 事件驱动）】                        │
+│ 【慢主 Agent 事件流循环（~0.2–1Hz / 事件驱动，只读解说与观众互动）】     │
 │   弹幕/投票 · 公开记忆（SQLite 轻量表） · 播放游标回执 · 游戏离散事件   │
-│   ──► 口播文本流(→媒体管线) · 游戏高层目标/暂停/选项决策(→快循环)        │
+│   ──► 口播文本流(→媒体管线) · 仅选项决策/节奏暂缓(→快循环，禁下发目标)   │
 └────────────────────────┬─────────────────────────────▲────────────────┘
                          │ 极简本机通道(Py↔Py)          │ 许可续约/急停直连
                          ▼                             │（不经快循环转手）
@@ -60,7 +60,7 @@ bellis/
 - **启动模式**：统一由极简启动入口支持 3 种模式：`game`（独立练游戏：`Game Agent` + `Realtime Core` + 独立许可控制台）、`live`（纯直播：`Host` + `Watchdog`）、`all`（边玩边播：四进程齐开）。
 - **进程拉起与连接交付**：`Watchdog` 由启动器并列拉起（不做 Host 子进程）；`Realtime Core` 不提权时直接拉起，游戏需要提权时沿用已验证的按需计划任务；跨进程一次性会话密钥与管道名经 Windows 凭据管理器交付。
 - **模型与本地 TTS 路由**：LLM/VLM 与 TTS 均通过薄客户端接口支持多供应商配置、健康冷却与主备回退路由；其中 TTS 同时支持云端 MiniMax WebSocket 与本机/局域网 OpenAI-PCM HTTP 流式服务，不向仓库引入 PyTorch/CUDA 依赖。
-- **可选直播外设与三层记忆**：B 站开放平台弹幕接入（启用时凭据缺失硬拦开播、WS 断线告警重连，文本经 `AudienceHub` 清洗过滤）与本机环回 VTube Studio 形象联动（可选伴生设备不阻塞开播；口型按 Stage 播放游标对齐，急停/暂停/静音走独立路径立即闭嘴并复位表情；白名单表情热键）均默认关闭按配置启用；记忆按生命周期拆分为三层——内存目标级工作黑板（`WorkingBlackboard`，阶段完成即清理旧卡点记录、随目标清空）、SQLite 直播公开记忆表（`public_memories`，仅基于真实观众发言或投票记录长期偏好/梗，单人游玩与闲聊零弹幕时禁写、屏蔽瞬态游戏流水账）与按 `game_id` 隔离的长期游戏经验表（`game_knowledge`，经隐私/注入/危险操作/瞬态四重确定性网关双侧筛选，支持操作员与经实证的慢循环自动写入、操作台删改，并同时召回进快慢双循环）。
+- **可选直播外设与两层持久化记忆 + 游戏端会话笔记本**：B 站开放平台弹幕接入（启用时凭据缺失硬拦开播、WS 断线告警重连，文本经 `AudienceHub` 清洗过滤）与本机环回 VTube Studio 形象联动（可选伴生设备不阻塞开播；口型按 Stage 播放游标对齐，急停/暂停/静音走独立路径立即闭嘴并复位表情；白名单表情热键）均默认关闭按配置启用；记忆按生命周期隔离——游戏端同进程维护会话级工作记忆（`SessionNotebook`，记录当前计划、已完成里程碑、失败尝试与实时操作员提示，随会话结束清理），宿主 SQLite 仅保存两张业务表：直播公开记忆表（`public_memories`，仅基于真实观众发言或投票记录长期偏好/梗，单人游玩与闲聊零弹幕时禁写、屏蔽瞬态游戏流水账）与按 `game_id` 隔离的长期游戏经验表（`game_knowledge`，经隐私/注入/危险操作/瞬态四重确定性网关双侧筛选，支持操作员、云端会诊 `LessonLearned` 与经实证的慢循环写入、操作台删改，并自动召回注入游戏端）；提供按需清空历史能力（启动参数 `--reset-memory`/`--reset-all` 与操作台非直播态 `/api/control/reset-history`），只清理业务记忆表并追加审计事件，绝不破坏 `events` 追加日志与 `lease_tokens` 单调租约表。
 
 ## 三、不可妥协的 5 条安全底线
 
@@ -77,15 +77,15 @@ bellis/
 - **游戏端单循环自主 Agent（`bellis_game`，游玩主体）**：
   - 画面走共享内存**最新值覆盖（按需拉取）**，绝不将视频帧排入事件队列；仅离散控制/目标事件走有界队列。
   - 内部严格单向分层：`io`（帧/音频读端与实时核提交）→ `perception`（无状态算子、原生无遮挡截图与视觉指纹/标记叠加）→ `skills`（基础动作原语、原生 `0–1000` `bbox_2d`/`x,y` 与兼容 `[0,1]` 坐标解析、带上限的基线降噪分级新帧核验、`focus_lost`/`takeover` 主因保护与旧代号延迟释放过滤）→ `loop`（`FastLoop` 单步执行与 `AutonomousSession` 单循环连续游玩）。
-  - **本地主打 + 云端按需会诊（`AutonomousSession` + `SessionNotebook`）**：开启代打或设置连续目标时，Host 直接下发单条 `GoalSet(continuous=True)`，游戏端同进程维护跨里程碑滚动动作历史、已完成里程碑、失败记录与实时操作员提示（`HintUpdate`），默认由本地多模态模型（`fast_vlm` 槽位，无网格原生 `0–1000` 定位）高频推进，仅在开局/计划耗尽、卡死或周期 2–4 环路、或本地模型主动回报 `need_advisor` 时按需调用云端强模型（同步自 `slow_director` 槽位）规划或破局；云端不可用时自动退回纯本地推进。
+  - **本地主打 + 云端按需会诊（`AutonomousSession` + `SessionNotebook`）**：开启代打或设置连续目标时，Host 直接下发单条 `GoalSet(continuous=True)`，游戏端同进程维护跨里程碑滚动动作历史、已完成里程碑、失败记录与实时操作员提示（`HintUpdate`），默认由本地多模态模型（`fast_vlm` 槽位，缺省锁定 `temperature=0.0`、无网格原生 `0–1000` 定位且不传入原始 4K 像素尺寸以免混淆坐标系）高频推进；仅在开局/计划耗尽、卡死或周期 2–4 环路、连续零动作伪完成、或本地模型主动回报 `need_advisor` 时按需调用云端强模型（同步自 `slow_director` 槽位）规划、破局并提炼可复用 `LessonLearned` 经验回写宿主 `game_knowledge`（本地模型 `vlm_error` 不触发云端会诊）；云端不可用时自动退回纯本地推进。
   - **面向未来实时战斗的清晰接缝**：游戏端单进程直接共享 `FrameRing`/`AudioRing` 与 `realtime-core` 的 `producer.generation` 交接机制，后续接入毫秒级实时战斗控制器可在 `bellis_game/loop/` 内同进程切换，无需跨进程请示宿主主播。
-- **宿主慢主 Agent（`SlowDirector`，直播互动与只读解说旁路）**：
+- **宿主慢主 Agent（`SlowDirector`，彻底单轨化的只读解说与观众互动旁路）**：
   - 消费合并后的弹幕事件、投票事件、播放游标结果与游戏离散事件；按需经 `game.frame_snapshot` RPC 拉取单张轻量 JPEG 快照辅助解说，绝不将视频流排入队列。
-  - **单人自主游玩只读隔离**：自主连续目标运行且无观众弹幕时，宿主直接经 `GameController` 完成目标启动、失焦/接管恢复续跑与 `HintUpdate` 实时提示透传，不唤醒 `SlowDirector` 空转口播，并在代码层确定性禁止 `SlowDirector` 用 `set_goal`/`replace_goal`/`cancel_goal` 抢占运行中的连续游玩；有真实观众弹幕、投票或 `DecisionNeeded` 分支时，`SlowDirector` 仍可异步互动解说并驱动投票/分支决议。
+  - **彻底单轨与限流非阻塞解说**：`GameController.dispatch_directive` 在代码层无条件拒绝来自 `SlowDirector` 的 `set_goal`/`replace_goal`/`cancel_goal`（返回 `director_read_only`），仅保留操作员控制台下发/取消目标的写权限；`SlowDirector` 仅可只读解说、驱动观众投票与 `resolve_decision`/`pause_pacing`/`resume_pacing`。自主游玩期间通过 `GameLinkSnapshot`（实时同步 `current_plan`、`recent_milestones`、`recent_steps`、`screen_kind`、`recent_narrative`、`last_highlight`、`last_outcome`）配合里程碑/亮点解说冷却（`commentary_cooldown_s`，缺省 35s）触发非阻塞口播与自动配图，既不断播也不阻塞或干扰游戏控制。
   - 弹幕采用时间窗合并与有界丢旧；高优打断直接取消当前在途推理。
 - **宿主 ↔ 游戏端最小事件与快照契约（纯 Python dataclass，按需演进）**：
-  - 宿主 → 游戏端：`GoalSet`（含 `hints`/`avoid`/`replace_active`/`continuous`）、`HintUpdate`、`GoalCancel`、`PacingPause`、`PacingResume`、`DecisionResolved`，以及 `host.llm_route`（同步 `fast_vlm` 与 `slow_director` 双槽位）和按需只读 RPC `game.frame_snapshot`
-  - 游戏端 → 宿主：`GoalCompleted`、`GoalStuck`、`DecisionNeeded`、`HighlightObserved`、`ControlReleased`、`GameVoiceChanged`、`SceneObserved`、`StepProgress`（含 `advising` 会诊态与里程碑完成进度）
+  - 宿主 → 游戏端：`GoalSet`（含 `hints`/`avoid`/`replace_active`/`continuous`，仅操作员/宿主编排下发）、`HintUpdate`、`GoalCancel`、`PacingPause`、`PacingResume`、`DecisionResolved`，以及 `host.llm_route`（同步 `fast_vlm` 与 `slow_director` 双槽位）和按需只读 RPC `game.frame_snapshot`
+  - 游戏端 → 宿主：`GoalCompleted`、`GoalStuck`、`DecisionNeeded`、`HighlightObserved`、`LessonLearned`、`ControlReleased`、`GameVoiceChanged`、`SceneObserved`、`StepProgress`（含 `advising`/`plan` 计划同步与 `milestone` 里程碑完成进度）
   - 同仓共享同一份 Python 定义，零代码生成，后续需要增删字段直接同提交修改。
 
 ## 五、统一单套实时核协议与轻量化边界
