@@ -379,6 +379,7 @@ async def test_vlm_payload_and_close(options: bool, tmp_path: Path) -> None:
     assert payload == {
         "model": CONFIG.model,
         "max_tokens": 4096,
+        "temperature": 0.0,
         "messages": [
             {"role": "system", "content": "private-system"},
             {

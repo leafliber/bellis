@@ -212,6 +212,7 @@
     }
 
     const outcomes = {goal_completed: "上次结果：目标已完成", goal_stuck: "上次结果：已停住", control_released: "上次结果：控制已释放"};
+    el("game-plan").textContent = game.current_plan ? "当前计划：" + game.current_plan : "";
     el("live-outcome").textContent = game.last_outcome
       ? [outcomes[game.last_outcome] || game.last_outcome, tReason(game.last_outcome_detail)].filter(Boolean).join(" · ")
       : "";

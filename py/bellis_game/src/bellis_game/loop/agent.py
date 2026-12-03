@@ -302,7 +302,7 @@ class FastLoop:
             action, status = "none", "interrupted"
             ratio = number = None
             attrs: dict[str, object] = {}
-            change_level = expected_effect = ""
+            change_level = expected_effect = summary = ""
             try:
                 self._progress(goal, step, "thinking")
                 try:
@@ -410,16 +410,19 @@ class FastLoop:
                             )
                             voice_waited = True
                             if (
-                                self._executor.control_released
-                                or control.cancelled
+                                self._executor.control_released or control.cancelled
                                 or clock() >= deadline
-                            ):
+                            ):  # fmt: skip
                                 return None
                             self._steps = step - 1
                             status = "paused" if control.paused else "voice_wait"
                             continue
                         voice_waited = False
                         action, summary = describe_input(proposal)
+                        if isinstance(proposal, skills.ClickProposal):
+                            attrs["nx"], attrs["ny"] = round(proposal.nx, 3), round(proposal.ny, 3)
+                        elif isinstance(proposal, skills.KeyProposal | skills.HoldKeyProposal):
+                            attrs["key"] = proposal.key
                         expected_effect = proposal.expected_effect
                         self._progress(goal, step, "acting", action=action, summary=summary)
                         execution = await self._executor.execute_input(
@@ -460,15 +463,10 @@ class FastLoop:
                                 status=status, change_level=change_level,
                                 expected_effect=expected_effect,
                             )  # fmt: skip
-                        if (
-                            reason := tracker.observe_transition(
-                                sig,
-                                after_sig,
-                                action=action,
-                                status=status,
-                                change_level=change_level,
-                            )
-                        ) and terminal is None:
+                        reason = tracker.observe_transition(
+                            sig, after_sig, action=action, status=status, change_level=change_level
+                        )
+                        if reason and terminal is None:
                             terminal = self._stuck(goal, reason, summary)
                 if status == "resolved" or change_level == "major":
                     dead_blocks = 0

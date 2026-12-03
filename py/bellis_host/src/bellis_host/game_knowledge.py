@@ -1,9 +1,8 @@
-"""Objective-scoped working state and per-game, reusable UI knowledge."""
+"""Objective state and per-game, reusable UI knowledge."""
 
 import re
 import sqlite3
 import sys
-from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import islice
@@ -308,7 +307,11 @@ def select_grounded_game_id(
     if (
         trigger == "operator_hint"
         or (has_viewers and playing)
-        or any(isinstance(event, GoalCompleted | GoalStuck) for event in events)
+        or any(
+            isinstance(event, GoalCompleted | GoalStuck)
+            or (isinstance(event, StepProgress) and event.action == "milestone")
+            for event in events
+        )
     ):
         return game_id
     return None
@@ -320,7 +323,6 @@ def build_director_context(
     permit_armed: bool,
     objective: dict[str, object] | None,
     events: Sequence[dict[str, object]],
-    working_state: dict[str, object] | None,
     knowledge: Sequence[GameKnowledge],
     operator_hints: Sequence[str],
     last_dispatch: dict[str, object] | None,
@@ -331,7 +333,6 @@ def build_director_context(
         "permit_armed": permit_armed,
         "objective": objective,
         "events": list(events),
-        **({"working_state": working_state} if working_state else {}),
         **({"knowledge": entries} if entries else {}),
         **({"operator_hints": list(operator_hints)} if operator_hints else {}),
         **({"last_dispatch": last_dispatch} if last_dispatch else {}),
@@ -360,44 +361,3 @@ def merge_goal_knowledge(
         hints=constraints(operator_hints, goal.hints, tips),
         avoid=constraints(goal.avoid, avoid),
     )
-
-
-class WorkingBlackboard:
-    def __init__(self) -> None:
-        self.latest_progress = ""
-        self.last_stuck = ""
-        self.failed_approaches: deque[str] = deque(maxlen=4)
-        self._goal_desc = ""
-
-    def clear(self) -> None:
-        self.latest_progress = self.last_stuck = self._goal_desc = ""
-        self.failed_approaches.clear()
-
-    def on_goal_dispatched(self, desc: str) -> None:
-        self._goal_desc = clean_memory_text(desc, 120)
-
-    def on_event(self, event: FastEvent, active_desc: str | None) -> None:
-        if isinstance(event, GoalCompleted):
-            self.latest_progress = event.evidence
-            self.last_stuck = ""
-            # Moving past a completed step retires failed attempts from the prior obstacle.
-            self.failed_approaches.clear()
-        elif isinstance(event, GoalStuck):
-            if event.reason == "cancelled" and event.detail == "replaced":
-                return
-            self.last_stuck = f"{event.reason}: {event.detail}"
-            desc = active_desc or self._goal_desc
-            failure = clean_memory_text(self.last_stuck, 120)
-            approach = f"{desc[:120]} — {failure}" if desc else failure
-            if approach in self.failed_approaches:
-                self.failed_approaches.remove(approach)
-            self.failed_approaches.append(approach)
-
-    def snapshot(self) -> dict[str, object] | None:
-        if not (self.latest_progress or self.last_stuck or self.failed_approaches):
-            return None
-        return {
-            "latest_progress": self.latest_progress,
-            "last_stuck": self.last_stuck,
-            "failed_approaches": list(self.failed_approaches),
-        }

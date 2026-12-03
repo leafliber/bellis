@@ -75,6 +75,10 @@ def _live(cfg: HostConfig, args: argparse.Namespace) -> int:
             options.append(f"--{flag}={path}")
     if not cfg.enable_obs:
         options.append("--no-obs")
+    if cfg.reset_knowledge_on_start:
+        options.append("--reset-all")
+    elif cfg.reset_memory_on_start:
+        options.append("--reset-memory")
     group = subprocess.CREATE_NEW_PROCESS_GROUP
     wd_env = {**os.environ, **channel_env, watchdog.ENV_OBS_PASSWORD: resolve_obs_password(obs)}
     wd = subprocess.Popen(command, env=wd_env, creationflags=group)
@@ -115,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("--link-cred")
         sub.add_argument("--no-link-cred", action="store_true")
         sub.add_argument("--no-obs", action="store_true")
+        sub.add_argument("--reset-memory", action="store_true")
+        sub.add_argument("--reset-all", action="store_true")
         sub.add_argument("--console-port", type=int)
         sub.add_argument("--stage-port", type=int)
         if name == "serve":
@@ -146,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
             telemetry_path=args.telemetry or cfg.telemetry_path,
             llm_config_path=args.llm_config or cfg.llm_config_path,
             tts_config_path=args.tts_config or cfg.tts_config_path,
+            reset_memory_on_start=cfg.reset_memory_on_start or args.reset_memory or args.reset_all,
+            reset_knowledge_on_start=cfg.reset_knowledge_on_start or args.reset_all,
         )  # fmt: skip
         if args.console_port is not None:
             cfg = replace(cfg, console=replace(cfg.console, port=args.console_port))

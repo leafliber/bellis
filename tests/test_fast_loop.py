@@ -222,7 +222,6 @@ async def test_completion_history_heartbeat_and_redaction(tmp_path: Path) -> Non
             "goal": SECRET,
             "step": i + 1,
             "max_steps": GOAL.max_steps,
-            "frame": {"width": 8, "height": 4},
             "history": [r.to_prompt_dict() for r in s.records[:i]],
         }
     raw = path.read_text("utf-8")
@@ -234,6 +233,11 @@ async def test_completion_history_heartbeat_and_redaction(tmp_path: Path) -> Non
     assert all(row["ok"] and row["trace_id"] == s.model.traces[0] for row in rows)
     assert all(t == s.model.traces[0] for t in s.model.traces)
     for row, record in zip(rows[1:4], s.records, strict=True):
+        extra: dict[str, object] = {}
+        if record.action == "key_press":
+            extra["key"] = "esc"
+        elif record.action == "click":
+            extra.update(nx=0.5, ny=0.5)
         assert row["attrs"] == dict(
             step=record.step,
             frame_number=record.frame_number,
@@ -241,6 +245,7 @@ async def test_completion_history_heartbeat_and_redaction(tmp_path: Path) -> Non
             status=record.status,
             diff_ratio=record.diff_ratio,
             **({"change_level": "major"} if record.action != "done" else {}),
+            **extra,
         )
     assert rows[-1]["attrs"] == {"outcome": "GoalCompleted", "reason": "done", "steps": 3}
 

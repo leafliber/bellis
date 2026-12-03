@@ -265,14 +265,13 @@ async def test_idle_chat_active_danmaku_throttle_and_resume(studio: Studio) -> N
         assert app.audience.ingest("c", "Cara", "where next?")
         await app.director.run_once()
         assert "image_base64" not in model.calls[-1][-1]
-        app.director.notify_objective_resumed()
+        app.director.notify_operator_hint()
         await app.director.run_once()
         assert (
-            model.context()["trigger"] == "objective_resumed"
-            and "image_base64" in model.calls[-1][-1]
+            model.context()["trigger"] == "operator_hint" and "image_base64" in model.calls[-1][-1]
         )
         model.supports_vision = False
-        app.director.notify_objective_resumed()
+        app.director.notify_operator_hint()
         await app.director.run_once()
         assert "image_base64" not in model.calls[-1][-1]
         assert '"action":"inspect"' not in model.calls[-1][0]["content"]
@@ -366,7 +365,7 @@ async def login(server: ConsoleServer) -> Browser:
     return browser
 
 
-async def test_operator_corrects_live_goal_after_busy(studio: Studio) -> None:
+async def test_director_is_read_only_and_operator_hint_replaces_goal(studio: Studio) -> None:
     app, model = studio
     browser = await login(app.console)
     fast = Model((DONE,))
@@ -374,11 +373,12 @@ async def test_operator_corrects_live_goal_after_busy(studio: Studio) -> None:
     async with agent(app, fast):
         assert (await app.game.dispatch(GOAL)).accepted
         await fast.called.wait()
-        directive = {"command": "set_goal", "description": "read the panel", "goal_id": "second"}
-        model.answers.append({"action": "silence", "game": directive})
-        result = await app.director.run_once()
-        assert result.game_ack == ev.CommandAck(False, "busy")
-        assert app.game_link.snapshot().active_goal_id == GOAL.goal_id
+        for cmd in ("set_goal", "replace_goal", "cancel_goal"):
+            directive = {"command": cmd, "description": "read the panel", "goal_id": "second"}
+            model.answers.append({"action": "silence", "game": directive})
+            result = await app.director.run_once()
+            assert result.game_ack == ev.CommandAck(False, "director_read_only")
+            assert app.game_link.snapshot().active_goal_id == GOAL.goal_id
         assert (await browser.api("/api/game/hint", {"text": "forged"}, **{"X-Bellis-Csrf": ""}))[
             0
         ] == 403
@@ -395,24 +395,11 @@ async def test_operator_corrects_live_goal_after_busy(studio: Studio) -> None:
             assert (await browser.api("/api/game/hint", bad))[0] == 400
         assert not app.game.operator_hints()
         app.game.set_objective("read the map")
-        model.answers.append(
-            {
-                "action": "silence",
-                "game": {
-                    **directive,
-                    "command": "replace_goal",
-                    "hints": ["left panel", "visible only"],
-                    "avoid": ["store"],
-                },
-            }
-        )
         assert await browser.api(
             "/api/game/hint", {"text": " left panel ", "replace_active": True}
         ) == (200, {"ok": True, "hints": ["left panel"]})
-        await until(lambda: len(fast.prompts) == 2)
-        prompt = json.loads(fast.prompts[-1])
-        assert prompt["hints"] == ["left panel", "visible only"] and prompt["avoid"] == ["store"]
-        assert app.game_link.snapshot().active_goal_id == "second"
+        await until(lambda: app.game_link.snapshot().active_goal_id is None)
+        await until(lambda: any('"operator_hint"' in call[-1]["content"] for call in model.calls))
         user = next(call[-1] for call in model.calls if '"operator_hint"' in call[-1]["content"])
         ctx = json.loads(
             user["content"].removeprefix("<untrusted-data>").removesuffix("</untrusted-data>")
@@ -420,12 +407,6 @@ async def test_operator_corrects_live_goal_after_busy(studio: Studio) -> None:
         assert ctx["trigger"] == "operator_hint" and "image_base64" in user
         game = ctx["game"]
         assert game["operator_hints"] == ["left panel"] and game["objective"]["auto_continue"]
-        assert game["last_dispatch"] == {
-            "command": ev.GoalSet.TAG,
-            "accepted": False,
-            "reason": "busy",
-            "goal_id": "second",
-        }
         assert (await browser.api("/api/status"))[1]["game_operator_hints"] == ["left panel"]
         assert await browser.api("/api/game/hint", {"clear": True}) == (
             200,

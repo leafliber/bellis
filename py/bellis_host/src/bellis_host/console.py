@@ -255,6 +255,21 @@ class ConsoleServer:
                 raise HttpError(502)
         elif path == "/api/control/clear-emergency":
             self.safety.clear_emergency(actor="operator")
+        elif path == "/api/control/reset-history":
+            clear_knowledge = data.get("clear_knowledge", False)
+            if data.keys() - {"clear_knowledge"} or type(clear_knowledge) is not bool:
+                raise HttpError(400)
+            if self.safety.snapshot().mode == HostMode.LIVE:
+                raise HttpError(409, "reset_requires_not_live")
+            if self.memory is None:
+                raise HttpError(503, "memory_unavailable")
+            try:
+                cleared = self.memory.store.clear_memories(
+                    clear_knowledge=clear_knowledge, source="operator"
+                )
+            except StoreError:
+                raise HttpError(500, "store_unavailable") from None
+            return {"ok": True, "cleared": cleared}
         elif path == "/api/speech/say":
             return await self._say(require_text(data, "text"))
         elif path == "/api/speech/interrupt" and controls:

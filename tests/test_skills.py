@@ -229,7 +229,7 @@ def test_action_specific_fields() -> None:
     assert {"action", "observation"} == DECISION_REQUIRED_KEYS
     payloads = [
         dict(action="click", nx=0, ny=0, target="ok", expected_effect="open", reason=""),
-        dict(action="key_press", key="esc", reason="", expected_effect="exit"),
+        dict(action="key_press", key="esc", target="menu", reason="", expected_effect="exit"),
         dict(
             action="scroll",
             nx=0.5,
@@ -239,7 +239,14 @@ def test_action_specific_fields() -> None:
             expected_effect="down",
             reason="",
         ),
-        dict(action="hold_key", key="w", duration_ms=300, reason="", expected_effect="move"),
+        dict(
+            action="hold_key",
+            key="w",
+            duration_ms=300,
+            target="move",
+            reason="",
+            expected_effect="move",
+        ),
         dict(action="wait", duration_ms=100, reason="", expected_effect=""),
         dict(action="done", evidence="proof", reason=""),
         dict(action="stop", reason="unknown", detail=""),

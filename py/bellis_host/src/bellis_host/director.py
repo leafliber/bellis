@@ -13,6 +13,8 @@ from bellis_common.agent_events import (
     DecisionNeeded,
     FastEvent,
     GameVoiceChanged,
+    HighlightObserved,
+    LessonLearned,
     SceneObserved,
     StepProgress,
 )
@@ -54,8 +56,9 @@ class SlowDirector:
         self._game_events: deque[tuple[str | None, FastEvent]] = deque(maxlen=8)
         self._events_lock = Lock()
         self._vote_ended = False
-        self._objective_resumed = self._operator_hint = False
+        self._operator_hint = False
         self._last_vision_at: float = -1e9
+        self._last_commentary_at: float = -1e9
         self._turn: asyncio.Task[DirectorResult] | None = None
         self._timer: asyncio.Task[None] | None = None
         self._idle_timer: asyncio.Task[None] | None = None
@@ -78,6 +81,14 @@ class SlowDirector:
         self._wake_if_live()
         return True
 
+    @staticmethod
+    def _is_commentary_event(event: FastEvent) -> bool:
+        return isinstance(event, HighlightObserved) or (
+            isinstance(event, StepProgress)
+            and event.action == "milestone"
+            and event.status == "done"
+        )
+
     def submit_game_event(self, event: FastEvent) -> bool:
         if self._closed:
             return False
@@ -87,15 +98,17 @@ class SlowDirector:
             if event.state != "busy":
                 self._wake_if_live()
             return True
-        if isinstance(event, SceneObserved | StepProgress):
+        if isinstance(event, LessonLearned | SceneObserved):
             return True
-        # Read-only streamer bypass: during solo autonomous gameplay without viewers,
-        # never wake SlowDirector on routine game events (still wake for DecisionNeeded).
+        if isinstance(event, StepProgress) and not self._is_commentary_event(event):
+            return True
+        # Non-blocking read-only narrator throttle: let milestones and highlights trigger
+        # periodic live commentary without spamming or ever blocking/controlling bellis_game.
         if (
-            self.game is not None
-            and self.game.is_autonomous_active()
-            and not isinstance(event, DecisionNeeded)
+            self._is_commentary_event(event)
             and not self.audience.pending_count()
+            and self.config.commentary_cooldown_s > 0
+            and time.monotonic() - self._last_commentary_at < self.config.commentary_cooldown_s
         ):
             return True
         with self._events_lock:
@@ -126,25 +139,11 @@ class SlowDirector:
         self._idle_streak = 0
         self._wake_if_live()
 
-    def notify_objective_resumed(self) -> None:
-        self._idle_streak = 0
-        if (
-            not self._closed
-            and self.game
-            and self.game.link.connected
-            and self.game.link.snapshot().active_goal_id is None
-        ):
-            self._objective_resumed = True
-            self._wake_if_live()
-        else:
-            self.notify_live()
-
     def _has_work(self) -> bool:
         return bool(
             self.audience.pending_count()
             or self._game_events
             or self._vote_ended
-            or self._objective_resumed
             or self._operator_hint
         )
 
@@ -224,9 +223,6 @@ class SlowDirector:
         elif self._operator_hint:
             self._operator_hint = False
             trigger = "operator_hint"
-        elif self._objective_resumed:
-            self._objective_resumed = False
-            trigger = "objective_resumed"
         if trigger != "idle":
             self._idle_streak = 0
         self._turn = asyncio.create_task(self._respond(trigger, self._cancel))
@@ -292,14 +288,9 @@ class SlowDirector:
         return None
 
     async def _dispatch_game(
-        self, raw: object, trigger: str, pending: DecisionNeeded | None
+        self, raw: object, pending: DecisionNeeded | None
     ) -> CommandAck | None:
         if not self.game or raw is None:
-            return None
-        active = self.game.link.snapshot().active_goal_id is not None
-        if (
-            self.game.has_active_continuous_goal() or (active and trigger == "highlight")
-        ) and dllm.is_blocked_highlight_command(raw):
             return None
         return await self.game.dispatch_directive(raw, pending)
 
@@ -313,6 +304,8 @@ class SlowDirector:
     ) -> DirectorResult:
         if dllm.is_highlight_only(events, has_danmaku=bool(candidates), trigger=trigger):
             trigger = "highlight"
+        if trigger == "highlight" or any(self._is_commentary_event(e) for e in events):
+            self._last_commentary_at = time.monotonic()
         votes = self.audience.active_vote(), self.audience.last_ended_vote()
         game = (
             self.game.director_context(events)
@@ -400,9 +393,7 @@ class SlowDirector:
                     if reply != scanner.reply_to or obj.get("text") != scanner.text:
                         raise ValueError("inconsistent speech intent")
                     if self.game and obj.get("game") is not None:
-                        game_task = asyncio.create_task(
-                            self._dispatch_game(obj["game"], trigger, pending)
-                        )
+                        game_task = asyncio.create_task(self._dispatch_game(obj["game"], pending))
                     try:
                         await self._express(obj.get("emotion"), cancel)
                         outcome = await asyncio.shield(playback)
@@ -414,6 +405,7 @@ class SlowDirector:
                     if cancel.is_set():
                         return DirectorResult("interrupted")
                     if outcome.status == "completed":
+                        self._last_commentary_at = time.monotonic()
                         remember(obj, reply)
                         return DirectorResult(
                             "speak", scanner.text[:sent], scanner.reply_to, game_ack=game_ack
@@ -423,7 +415,7 @@ class SlowDirector:
                 if scanner.action == "silence" and action_fields <= {"action", "reason"}:
                     reason = obj.get("reason", "")
                     if isinstance(reason, str):
-                        ack = await self._dispatch_game(obj.get("game"), trigger, pending)
+                        ack = await self._dispatch_game(obj.get("game"), pending)
                         if cancel.is_set():
                             return DirectorResult("interrupted")
                         await self._express(obj.get("emotion"), cancel)

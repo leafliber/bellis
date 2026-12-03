@@ -65,12 +65,7 @@ def _spawn_python(
     argv, executable, env = python_command(module, args)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
     return popen(
-        argv,
-        executable=executable,
-        stdin=stdin,
-        stdout=stdout,
-        env=env,
-        creationflags=flags,
+        argv, executable=executable, stdin=stdin, stdout=stdout, env=env, creationflags=flags
     )
 
 
@@ -121,6 +116,8 @@ def _add_host_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--db", type=Path)
     parser.add_argument("--no-obs", action="store_true")
+    parser.add_argument("--reset-memory", action="store_true")
+    parser.add_argument("--reset-all", action="store_true")
     parser.add_argument("--console-port", type=int)
     parser.add_argument("--stage-port", type=int)
     parser.add_argument("--watchdog-timeout-ms", type=int)
@@ -203,18 +200,19 @@ def _host_live_args(args: argparse.Namespace) -> list[str]:
             out.extend([flag, str(value)])
     if args.no_obs:
         out.append("--no-obs")
+    if args.reset_all:
+        out.append("--reset-all")
+    elif args.reset_memory:
+        out.append("--reset-memory")
     return out
 
 
 def _game_common_args(args: argparse.Namespace) -> list[str]:
     out = [
-        "--profile",
-        str(args.profile),
-        "--permit-cred",
-        args.permit_cred,
-        "--emergency-hotkey",
-        args.emergency_hotkey,
-    ]
+        "--profile", str(args.profile),
+        "--permit-cred", args.permit_cred,
+        "--emergency-hotkey", args.emergency_hotkey,
+    ]  # fmt: skip
     if args.core_task:
         out.extend(["--core-task", args.core_task, "--core-cred", args.core_cred])
     elif args.core_exe is not None:

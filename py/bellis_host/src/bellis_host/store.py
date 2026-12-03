@@ -309,6 +309,16 @@ class HostStore:
         with self._access() as db:
             return bool(db.execute("DELETE FROM game_knowledge WHERE id=?", (entry_id,)).rowcount)
 
+    def clear_memories(
+        self, *, clear_knowledge: bool = False, source: str = "operator"
+    ) -> dict[str, int]:
+        with self._access() as db:
+            mem = db.execute("DELETE FROM public_memories").rowcount
+            know = db.execute("DELETE FROM game_knowledge").rowcount if clear_knowledge else 0
+            counts = {"public_memories": mem, "game_knowledge": know}
+            self._event("memory.reset", {**counts, "clear_knowledge": clear_knowledge}, source)
+            return counts
+
     def next_lease_token(self, resource: str) -> int:
         with self._access() as db:
             return db.execute(

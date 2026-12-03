@@ -22,6 +22,7 @@ from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, Stag
 from bellis_host.speech import TtsSynthesizer
 from test_console_and_slow_agent import Browser
 from test_fast_loop import CONFIG, DONE, GOAL, WAIT, Session
+from test_host_game_permit import until
 
 
 def _frame(w: int, h: int, gray: int, *, num: int = 1, ts: int | None = None) -> RingFrame:
@@ -173,14 +174,27 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         assert snap.screen_kind == "dialogue"
         assert snap.recent_narrative == ("开拓者，出发吧！",)
 
-        # Milestone progress updates objective count without waking SlowDirector
+        # Plan progress updates snapshot quietly without waking SlowDirector
+        app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
+            ev.StepProgress("g1", 0, 2, "advising", "plan", "打开指南 → 领取奖励").to_dict()
+        )
+        assert app.game_link.snapshot().current_plan == "打开指南 → 领取奖励"
+        await asyncio.sleep(0.05)
+        assert not llm.contexts
+
+        # First milestone wakes SlowDirector once for read-only commentary;
+        # a follow-up milestone inside cooldown is throttled without waking SlowDirector.
         app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
             ev.StepProgress("g1", 1, 2, "step_done", "milestone", "完成第一步", "done").to_dict()
         )
         obj = app.game.objective_snapshot()
         assert obj is not None and obj["completed_steps"] == 1 and obj["auto_continue"] is True
-        await asyncio.sleep(0.05)
-        assert not llm.contexts
+        assert app.game_link.snapshot().recent_milestones == ("完成第一步",)
+        await until(lambda: len(llm.contexts) == 1)
+        assert llm.contexts[0]["trigger"] == "highlight"
+        assert '"current_plan": "打开指南 → 领取奖励"' in json.dumps(
+            llm.contexts[0], ensure_ascii=False
+        )
 
         # ControlReleased (takeover) halts auto_continue immediately, marking paused_for_takeover
         app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
@@ -191,6 +205,8 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
         obj = app.game.objective_snapshot()
         assert obj is not None and obj["auto_continue"] is False
         assert obj["paused_for_takeover"] is True
+        await until(lambda: len(llm.contexts) == 2)
+        turns_before_resume = len(llm.contexts)
 
         # When permit auto-resumes after takeover, objective resumes & dispatches continuous goal
         # directly to game-agent (without needing SlowDirector to mediate!)
@@ -203,7 +219,7 @@ async def test_narrative_history_objective_continuation_and_fail_closed_halt(
             cmd.get("description") == "完成今日每日实训" and cmd.get("continuous") is True
             for cmd in sent_commands
         )
-        assert not llm.contexts
+        assert len(llm.contexts) == turns_before_resume
 
         # Emergency stop permanently clears paused_for_takeover (never auto-resumes)
         app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]

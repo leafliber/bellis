@@ -63,6 +63,8 @@ class HostConfig:
     memory: MemoryConfig = MemoryConfig()
     bilibili: BilibiliConfig = BilibiliConfig()
     vts: VtsConfig = VtsConfig()
+    reset_memory_on_start: bool = False
+    reset_knowledge_on_start: bool = False
 
     def registry_path(self, explicit: Path | None, filename: str) -> Path | None:
         return explicit or (
@@ -110,6 +112,8 @@ class HostConfig:
             cfg.obs.stop_stream,
             cfg.bilibili.enabled,
             cfg.vts.enabled,
+            cfg.reset_memory_on_start,
+            cfg.reset_knowledge_on_start,
         )
         if any(type(value) is not bool for value in switches):
             raise ValueError("Host and OBS switches require TOML booleans")
@@ -161,6 +165,10 @@ class HostApp:
     def _wire(self) -> None:
         cfg, stack = self.config, self._stack
         self.store = stack.enter_context(HostStore(cfg.db_path))
+        if cfg.reset_memory_on_start or cfg.reset_knowledge_on_start:
+            self.store.clear_memories(
+                clear_knowledge=cfg.reset_knowledge_on_start, source="startup"
+            )
         telemetry = (
             stack.enter_context(JsonlTelemetry(cfg.telemetry_path)) if cfg.telemetry_path else None
         )

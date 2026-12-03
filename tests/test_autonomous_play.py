@@ -370,7 +370,7 @@ def test_stuck_retry_budget_and_hint_recovery(studio: Studio) -> None:
     assert (app.game.objective_snapshot() or {})["auto_continue"] is False
 
 
-async def test_autonomous_solo_events_bypass_director_while_viewers_stay_read_only(
+async def test_autonomous_throttled_commentary_and_read_only_director(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model = TurnModel()
@@ -380,7 +380,7 @@ async def test_autonomous_solo_events_bypass_director_while_viewers_stay_read_on
         console=ConsoleConfig(port=0),
         enable_obs=False,
         enable_watchdog=False,
-        director=DirectorConfig(batch_window_s=0.01),
+        director=DirectorConfig(batch_window_s=0.01, commentary_cooldown_s=30.0),
     )
     app = HostApp(cfg, tts=Voice(), llm=model)
     await app.start()
@@ -400,16 +400,29 @@ async def test_autonomous_solo_events_bypass_director_while_viewers_stay_read_on
             await fast.called.wait()
             active_id = app.game_link.snapshot().active_goal_id
             assert active_id is not None
-
-            # Solo HighlightObserved & live operator hint bypass SlowDirector completely.
-            app.director.submit_game_event(ev.HighlightObserved(active_id, "发现宝箱", 1, 1))
-            hint_code, _ = await browser.api("/api/game/hint", {"text": "优先开宝箱"})
-            assert hint_code == 200
-            await asyncio.sleep(0.08)
             assert len(model.calls) == 0
 
-            # Real viewer danmaku STILL wakes SlowDirector as a read-only narrator,
-            # but any set_goal/replace_goal attempt during autonomous play is blocked!
+            # Live operator hint injects directly into bellis_game without waking SlowDirector.
+            hint_code, _ = await browser.api("/api/game/hint", {"text": "优先开宝箱"})
+            assert hint_code == 200
+            await asyncio.sleep(0.05)
+            assert len(model.calls) == 0
+
+            # First highlight/milestone wakes SlowDirector for non-blocking read-only commentary
+            # (with vision attached), while a second highlight inside cooldown is throttled!
+            app.director.submit_game_event(ev.HighlightObserved(active_id, "发现宝箱", 1, 1))
+            await until(lambda: len(model.calls) == 1)
+            assert model.context()["trigger"] == "highlight"
+            assert "image_base64" in model.calls[-1][-1]
+
+            app.director.submit_game_event(
+                ev.StepProgress(active_id, 1, 5, "step_done", "milestone", "完成 1/5", "done")
+            )
+            await asyncio.sleep(0.05)
+            assert len(model.calls) == 1
+
+            # Real viewer danmaku STILL wakes SlowDirector immediately, and any set_goal/
+            # replace_goal/cancel_goal attempt is deterministically rejected (director_read_only).
             model.answers.append(
                 {
                     "action": "silence",
@@ -419,7 +432,8 @@ async def test_autonomous_solo_events_bypass_director_while_viewers_stay_read_on
             )
             assert app.audience.ingest("v1", "观众", "这是哪里呀")
             res = await app.director.run_once()
-            assert res.action == "silence" and res.game_ack is None
+            assert res.action == "silence"
+            assert res.game_ack == ev.CommandAck(False, "director_read_only")
             assert app.game_link.snapshot().active_goal_id == active_id
             assert (await browser.api("/api/game/cancel", {}))[0] == 200
             fast.gate.set()
@@ -451,7 +465,8 @@ async def test_highlight_blocks_goal_collision_and_solo_turns_block_fake_memory(
         )
         app.director.submit_game_event(ev.HighlightObserved(GOAL.goal_id, "合出软糖", 2, 2))
         result = await app.director.run_once()
-        assert result.action == "silence" and result.game_ack is None
+        assert result.action == "silence"
+        assert result.game_ack == ev.CommandAck(False, "director_read_only")
         assert model.context()["trigger"] == "highlight"
         assert app.game_link.snapshot().active_goal_id == GOAL.goal_id
         assert not app.memory.list_recent()

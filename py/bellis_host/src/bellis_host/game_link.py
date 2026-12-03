@@ -51,6 +51,8 @@ class GameLinkSnapshot:
     current_step: int = 0
     max_steps: int = 0
     recent_steps: tuple[dict[str, object], ...] = ()
+    current_plan: str = ""
+    recent_milestones: tuple[str, ...] = ()
 
 
 class HostGameLink:
@@ -87,6 +89,8 @@ class HostGameLink:
         self._current_step = 0
         self._max_steps = 0
         self._recent_steps: deque[dict[str, object]] = deque(maxlen=8)
+        self._current_plan = ""
+        self._recent_milestones: deque[str] = deque(maxlen=6)
         self._progress_goal: ev.GoalSet | None = None
         self.last_event: ev.FastEvent | None = None
         self._paused = self._closed = False
@@ -271,6 +275,8 @@ class HostGameLink:
             self._current_step = 0
             self._max_steps = goal.max_steps
             self._recent_steps.clear()
+            self._current_plan = ""
+            self._recent_milestones.clear()
 
     def _receive_event(self, raw: object) -> None:
         if not self.connected:
@@ -287,6 +293,8 @@ class HostGameLink:
                 self._phase = event.phase
                 self._current_step = event.step
                 self._max_steps = event.max_steps
+                if event.action == "plan" and event.summary:
+                    self._current_plan = event.summary[:120]
                 if event.phase == "step_done":
                     self._recent_steps.append(
                         {
@@ -297,9 +305,16 @@ class HostGameLink:
                             "observation": event.observation[:140],
                         }
                     )
-                if event.action == "milestone" and event.status == "done" and self._on_event:
-                    self._on_event(event)
+                if event.action == "milestone" and event.status == "done":
+                    if event.summary:
+                        self._recent_milestones.append(event.summary[:120])
+                    if self._on_event:
+                        self._on_event(event)
                 break
+            return
+        if isinstance(event, ev.LessonLearned):
+            if self._on_event:
+                self._on_event(event)
             return
         self.last_event = event
         if isinstance(event, ev.GameVoiceChanged):
@@ -349,6 +364,8 @@ class HostGameLink:
         self._phase = "idle"
         self._current_step = self._max_steps = 0
         self._recent_steps.clear()
+        self._current_plan = ""
+        self._recent_milestones.clear()
         self._progress_goal = None
         self._paused = False
         self.llm_status = self.synced_route = None
@@ -417,6 +434,7 @@ class HostGameLink:
             event and event.TAG, detail, self._pending_decision, self._last_highlight,
             self._voice_state, self._screen_kind, tuple(self._narrative),
             self._phase, self._current_step, self._max_steps, tuple(self._recent_steps),
+            self._current_plan, tuple(self._recent_milestones),
         )  # fmt: skip
 
     def _unpublish(self, target: str) -> None:

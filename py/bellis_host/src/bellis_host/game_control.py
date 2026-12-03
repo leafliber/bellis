@@ -20,7 +20,6 @@ from .game_knowledge import (
     MAX_CONSECUTIVE_STUCK,
     GameKnowledge,
     GameKnowledgeService,
-    WorkingBlackboard,
     apply_objective_event,
     build_director_context,
     build_objective_goal,
@@ -32,6 +31,8 @@ from .game_knowledge import parse_game_directive as parse_game_directive
 from .game_link import GameLinkSnapshot, HostGameLink
 from .safety import EmergencySummary, HostMode, IntentRequest, SafetyCore, SafetyError
 from .store import HostStore, IntentSource, IntentState, StoreError
+
+_DIRECTOR_READ_ONLY_DENIED = frozenset({"set_goal", "replace_goal", "cancel_goal"})
 
 
 class GameController:
@@ -54,8 +55,8 @@ class GameController:
         self._admission = asyncio.Lock()
         self._objective: SessionObjective | None = None
         self._knowledge = knowledge
-        self._blackboard = WorkingBlackboard()
         self._working_game_id: str | None = None
+        self._has_recent_stuck = False
         self._operator_hints: deque[str] = deque(maxlen=6)
         self._last_dispatch: dict[str, object] | None = None
         self._paused_for_takeover = False
@@ -162,11 +163,11 @@ class GameController:
             )
             if ack.accepted and isinstance(command, ev.GoalSet):
                 self._active_continuous = command.continuous
-                self._blackboard.on_goal_dispatched(command.description)
             if isinstance(command, ev.GoalCancel) and source == IntentSource.OPERATOR:
                 self._queued_goal = None
                 self._paused_for_takeover = False
-                self.halt_auto_continue()
+                if command.reason != "operator_hint":
+                    self.halt_auto_continue()
             return ack
 
     async def dispatch_directive(
@@ -177,6 +178,8 @@ class GameController:
         if not isinstance(raw_game, dict):
             return ev.CommandAck(False, "invalid_game_directive")
         fields = cast(dict[str, object], raw_game)
+        if fields.get("command") in _DIRECTOR_READ_ONLY_DENIED:
+            return ev.CommandAck(False, "director_read_only")
         try:
             if fields.get("command") == "resolve_decision":
                 pending = self.link.pending_decision
@@ -230,19 +233,19 @@ class GameController:
         self._consecutive_stuck = 0
         self._auto_play_on_arm = False
         self._emergency_halted = False
+        self._has_recent_stuck = False
         self._objective = SessionObjective(
             description.strip(), auto_continue=auto_continue, max_auto_steps=max_auto_steps
         )
-        self._blackboard.clear()
         return self._objective
 
     def clear_objective(self) -> None:
-        self._blackboard.clear()
         self.clear_operator_hints()
         self._paused_for_takeover = False
         self._consecutive_stuck = 0
         self._auto_play_on_arm = False
         self._emergency_halted = False
+        self._has_recent_stuck = False
         self._objective = None
         self._queued_goal = None
 
@@ -350,13 +353,13 @@ class GameController:
         ):
             self._paused_for_takeover = False
             self._consecutive_stuck = 0
+            self._has_recent_stuck = False
             self._objective = SessionObjective(
                 AUTONOMOUS_OBJECTIVE_DESC,
                 auto_continue=True,
                 max_auto_steps=30,
                 autonomous=True,
             )
-            self._blackboard.clear()
             return True
         return False
 
@@ -388,15 +391,23 @@ class GameController:
         return False
 
     def on_game_event(self, event: ev.FastEvent) -> None:
+        if isinstance(event, ev.LessonLearned):
+            snap = self._game_snapshot()
+            if self._knowledge and snap.connected and snap.game_id:
+                kind = "avoid" if event.kind == "avoid" else "tip"
+                with suppress(StoreError, ValueError):
+                    self._knowledge.learn(snap.game_id, event.content, kind=kind, source="advisor")
+            return
         replaced = (
             isinstance(event, ev.GoalStuck)
             and event.reason == "cancelled"
-            and event.detail == "replaced"
+            and event.detail in ("replaced", "operator_hint")
         )
-        if isinstance(event, ev.GoalCompleted | ev.GoalStuck) and not replaced:
-            snap = self._game_snapshot()
-            desc = snap.active_goal_description if snap.active_goal_id == event.goal_id else None
-            self._blackboard.on_event(event, desc)
+        if isinstance(event, ev.GoalCompleted):
+            self._has_recent_stuck = False
+        elif isinstance(event, ev.GoalStuck) and not replaced:
+            self._game_snapshot()
+            self._has_recent_stuck = True
         fatal = isinstance(event, ev.ControlReleased) and (
             event.reason == ReleaseReason.EMERGENCY_STOP
             or event.verification in FATAL_VERIFICATIONS
@@ -410,15 +421,11 @@ class GameController:
         if self._objective is not None:
             self._objective, self._paused_for_takeover, self._consecutive_stuck = (
                 apply_objective_event(
-                    self._objective,
-                    event,
-                    was_continuous=was_continuous,
-                    replaced=replaced,
-                    fatal=fatal,
-                    paused_for_takeover=self._paused_for_takeover,
+                    self._objective, event, was_continuous=was_continuous, replaced=replaced,
+                    fatal=fatal, paused_for_takeover=self._paused_for_takeover,
                     consecutive_stuck=self._consecutive_stuck,
                 )
-            )
+            )  # fmt: skip
 
     async def cancel_for_stop(self, reason: str = "host_stopped") -> None:
         self._paused_for_takeover = False
@@ -440,8 +447,9 @@ class GameController:
     def _game_snapshot(self) -> GameLinkSnapshot:
         snap = self.link.snapshot()
         if snap.game_id and snap.game_id != self._working_game_id:
+            if self._working_game_id is not None:
+                self._has_recent_stuck = False
             self._working_game_id = snap.game_id
-            self._blackboard.clear()
         return snap
 
     def _recall(self, snap: GameLinkSnapshot, texts: Sequence[str]) -> tuple[GameKnowledge, ...]:
@@ -460,7 +468,7 @@ class GameController:
         self, trigger: str, events: Sequence[ev.FastEvent], has_viewers: bool
     ) -> str | None:
         snap = self._game_snapshot()
-        playing = bool(self._objective or snap.active_goal_id or self._blackboard.last_stuck)
+        playing = bool(self._objective or snap.active_goal_id or self._has_recent_stuck)
         return select_grounded_game_id(
             connected=snap.connected, game_id=snap.game_id, trigger=trigger,
             events=events, has_viewers=has_viewers, playing=playing,
@@ -475,7 +483,6 @@ class GameController:
             permit_armed=bool(self._permit_armed and self._permit_armed()),
             objective=self.objective_snapshot(),
             events=obs,
-            working_state=self._blackboard.snapshot(),
             knowledge=self._recall(snap, texts),
             operator_hints=tuple(self._operator_hints),
             last_dispatch=self._last_dispatch,

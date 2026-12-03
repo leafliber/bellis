@@ -8,7 +8,7 @@ from time import perf_counter_ns
 
 import pytest
 from bellis_common import launcher
-from bellis_common.agent_events import CommandAck, GoalCompleted
+from bellis_common.agent_events import CommandAck, GoalCompleted, GoalSet
 from bellis_common.channel import ChannelCredentials
 from bellis_common.telemetry import JsonlTelemetry, current_trace_id
 from bellis_game.io import protocol as rpc
@@ -18,6 +18,7 @@ from bellis_host import (
     DirectorConfig,
     HostApp,
     HostConfig,
+    IntentSource,
     MinimaxConfig,
     MiniMaxTtsClient,
     SpeechRequest,
@@ -99,8 +100,7 @@ async def test_cross_process_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             tts=MinimaxConfig(endpoint=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"),
         )
         model = Model()
-        goal = dict(command="set_goal", goal_id="map", description="Open the map")
-        model.parts = ["", json.dumps(dict(action="speak", text=sentence * 2, game=goal))]
+        model.parts = ["", json.dumps(dict(action="speak", text=sentence * 2))]
         model.release.set()
         app = HostApp(cfg, llm=model)
         await app.start()
@@ -119,7 +119,13 @@ async def test_cross_process_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                     assert denied.status == "denied" and current_trace_id.get() is None
                     app.safety.start_live()
                     turn = await app.director.run_once()
-                    assert turn.action == "speak" and turn.game_ack == CommandAck(True)
+                    assert turn.action == "speak" and turn.game_ack is None
+                    ack = await app.game.dispatch(
+                        GoalSet("map", "Open the map"),
+                        source=IntentSource.OPERATOR,
+                        holder="operator",
+                    )
+                    assert ack == CommandAck(True)
                     await until(lambda: isinstance(app.game_link.last_event, GoalCompleted), 6)
                 finally:
                     playback.cancel()
@@ -151,7 +157,9 @@ async def test_cross_process_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert len(early) == 1 and early[0]["span"] == "speech.utterance" and not early[0]["ok"]
     spans = [row for row in rows if row["span"] in expected and row["trace_id"] != "early"]
     assert Counter(row["span"] for row in spans) == expected
-    assert len({row["trace_id"] for row in spans}) == 1
+    game_span_names = {"game.dispatch", "game.first_action", "loop.step", "loop.goal"}
+    assert len({row["trace_id"] for row in spans if row["span"] in game_span_names}) == 1
+    assert len({row["trace_id"] for row in spans if row["span"] not in game_span_names}) == 1
     assert all(row["trace_id"] and row["ok"] and row["dur_ms"] >= 0 for row in spans)
     assert secret not in raw and sentence not in raw
     attrs = {row["span"]: row["attrs"] for row in spans}

@@ -183,6 +183,7 @@
             <span id="live-step-count" class="muted"></span>
           </div>
           <p id="live-goal" class="goal-line">当前无活动任务</p>
+          <p id="game-plan" class="note"></p>
           <p id="live-outcome" class="muted"></p>
           <p id="game-highlight" class="note"></p>
           <p id="game-narrative" class="note"></p>
@@ -233,7 +234,11 @@
 
     <details class="debug-drawer" id="memories">
       <summary>公开记忆</summary>
-      <button type="button" id="refresh-memories">刷新</button>
+      <div class="controls">
+        <button type="button" id="refresh-memories">刷新</button>
+        <button type="button" id="btn-reset-history" disabled>清空公开记忆</button>
+        <label class="inline-row"><input type="checkbox" id="reset-include-knowledge"><span>同时清空游戏长期经验</span></label>
+      </div>
       <ul id="memory-list" aria-live="polite"></ul>
     </details>
     <details class="debug-drawer">

@@ -74,10 +74,10 @@ class GameConsoleApi:
             ):
                 pushed = self.game.dispatch_objective_queued()
             if not pushed:
+                if replace_active and (goal_id := self.game.link.snapshot().active_goal_id):
+                    await self._dispatch(GoalCancel(goal_id, "operator_hint"))
                 if self.director:
                     self.director.notify_operator_hint()
-                elif replace_active and (goal_id := self.game.link.snapshot().active_goal_id):
-                    await self._dispatch(GoalCancel(goal_id, "operator_hint"))
         return {**result, "hints": list(self.game.operator_hints())}
 
     def handle_knowledge(self, method: str, path: str, data: Data) -> Data:

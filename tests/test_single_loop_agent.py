@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 from bellis_common import agent_events as ev
+from bellis_common import launcher
 from bellis_common.llm import default_llm_config
 from bellis_game.io import protocol as rpc
 from bellis_game.loop import (
@@ -18,10 +21,13 @@ from bellis_game.loop import (
     LoopControl,
     SessionNotebook,
 )
-from bellis_game.perception import EncodedFrame, VlmError, VlmJsonResult
+from bellis_game.perception import EncodedFrame, VlmClient, VlmError, VlmJsonResult
 from bellis_game.skills import ExecutionConfig
+from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, HostStore, StageConfig
+from test_director_vision_and_replace import TurnModel, login
 from test_fast_loop import CONFIG, DONE, KEY, PROFILE, WAIT, Model, Session
 from test_game_agent_session import ACK, running
+from test_stage_and_speech import Voice
 
 FAST_EXEC = ExecutionConfig(
     post_action_delay_s=0.001,
@@ -258,8 +264,177 @@ def test_agent_events_hint_update_and_continuous_goal_wire_roundtrip() -> None:
 
     hint = ev.HintUpdate(hints=("走左边",), avoid=("勿点网页",))
     assert ev.parse_slow_command(hint.to_dict()) == hint
+    lesson = ev.LessonLearned("g1", "左侧栏可切换每日实训页签", "tip")
+    assert ev.parse_fast_event(lesson.to_dict()) == lesson
     assert ev.StepProgress("g1", 1, 10, "advising", "advisor", "会诊").phase == "advising"
     assert isinstance(GameSessionConfig(), GameSessionConfig)
     assert GameSession is not None
     with pytest.raises(ev.ProtocolError):
         ev.HintUpdate(hints=("",))
+    with pytest.raises(ev.ProtocolError):
+        ev.LessonLearned("g1", "x" * 121)
+
+
+def test_vlm_client_defaults_fast_vlm_temperature_to_zero() -> None:
+    cfg = default_llm_config()
+    fast_route = cfg.resolve_slot("fast_vlm")
+    first = fast_route.candidates[0]
+    null_temp = replace(
+        fast_route,
+        candidates=(replace(first, model=replace(first.model, temperature=None)),),
+    )
+    client = VlmClient(null_temp)
+    assert client._client.route.candidates[0].model.temperature == 0.0  # pyright: ignore[reportPrivateUsage]
+
+    explicit_temp = replace(
+        fast_route,
+        candidates=(replace(first, model=replace(first.model, temperature=0.3)),),
+    )
+    client.update_route(explicit_temp)
+    assert client._client.route.candidates[0].model.temperature == 0.3  # pyright: ignore[reportPrivateUsage]
+
+    slow_route = cfg.resolve_slot("slow_director")
+    s_first = slow_route.candidates[0]
+    slow_null = replace(
+        slow_route,
+        candidates=(replace(s_first, model=replace(s_first.model, temperature=None)),),
+    )
+    advisor_client = VlmClient(slow_null)
+    assert advisor_client._client.route.candidates[0].model.temperature is None  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates() -> None:
+    # Local vlm_error must exit cleanly without calling Cloud Advisor.
+    s_err = Session(
+        VlmError("http_503", "busy", status_code=503),
+        VlmError("http_503", "busy", status_code=503),
+        VlmError("http_503", "busy", status_code=503),
+    )
+    adv_err = FakeAdvisor({"observation": "start", "status": "continue", "plan": ["打开指南"]})
+    gen = 0
+
+    def next_prod() -> rpc.Producer:
+        nonlocal gen
+        gen += 1
+        return rpc.Producer(ev.GAME_AGENT_ROLE, gen)
+
+    runner = AutonomousSession(
+        s_err,
+        s_err.frames,
+        s_err.model,
+        PROFILE,
+        advisor=adv_err,
+        config=CONFIG,
+        execution_config=FAST_EXEC,
+        next_producer=next_prod,
+        bind_executor=lambda ex: setattr(s_err, "executor", ex),
+    )
+    out = await runner.run(
+        ev.GoalSet("err-1", "日常", max_steps=4, timeout_s=30.0, continuous=True),
+        control=LoopControl(),
+    )
+    assert isinstance(out, ev.GoalStuck) and out.reason == "vlm_error"
+    assert [p["trigger"] for p in adv_err.prompts] == ["start"]
+
+    # Two consecutive 0-action done milestones must escalate to Cloud Advisor & emit LessonLearned.
+    s_zero = Session(DONE, DONE)
+    adv_zero = FakeAdvisor(
+        {
+            "observation": "start",
+            "status": "continue",
+            "plan": ["第一步", "第二步", "第三步"],
+            "lesson": {"content": "按 f4 可直接打开指南界面", "kind": "tip"},
+        },
+        {"observation": "verified", "status": "done", "evidence": "经云端核实已完成"},
+    )
+    emitted: list[ev.FastEvent] = []
+    progress: list[ev.StepProgress] = []
+    runner2 = AutonomousSession(
+        s_zero,
+        s_zero.frames,
+        s_zero.model,
+        PROFILE,
+        advisor=adv_zero,
+        config=CONFIG,
+        execution_config=FAST_EXEC,
+        next_producer=next_prod,
+        bind_executor=lambda ex: setattr(s_zero, "executor", ex),
+        on_event=emitted.append,
+        on_progress=progress.append,
+    )
+    out2 = await runner2.run(
+        ev.GoalSet("zero-1", "日常", max_steps=6, timeout_s=30.0, continuous=True),
+        control=LoopControl(),
+    )
+    assert isinstance(out2, ev.GoalCompleted) and out2.evidence == "经云端核实已完成"
+    assert [p["trigger"] for p in adv_zero.prompts] == ["start", "stuck"]
+    assert "zero-action" in adv_zero.prompts[1]["stuck_reason"]
+    assert ev.LessonLearned("zero-1", "按 f4 可直接打开指南界面", "tip") in emitted
+    assert any(p.action == "plan" and "第一步 → 第二步 → 第三步" in p.summary for p in progress)
+
+
+async def test_reset_history_store_console_api_and_cli_preserves_audit_and_tokens(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "reset.sqlite3"
+    with HostStore(db) as store:
+        tok1 = store.next_lease_token("game.input")
+        store.upsert_public_memory("小茶喜欢流萤", "v1", "小茶", "", "director", max_entries=50)
+        store.upsert_game_knowledge(
+            game_id="hsr", content="按 f4 打开指南", kind="tip", source="operator", max_entries=50
+        )
+        before_events = len(store.list_events())
+        cleared = store.clear_memories(clear_knowledge=False)
+        assert cleared == {"public_memories": 1, "game_knowledge": 0}
+        assert store.count_public_memories() == 0
+        assert len(store.list_game_knowledge()) == 1
+        assert store.current_lease_token("game.input") == tok1
+        events = store.list_events()
+        assert len(events) == before_events + 1 and events[-1].event_type == "memory.reset"
+
+    # Console API blocks reset while LIVE, allows when paused, and supports clear_knowledge.
+    cfg = HostConfig(
+        db_path=db,
+        stage=StageConfig(port=0),
+        console=ConsoleConfig(port=0),
+        enable_obs=False,
+        enable_watchdog=False,
+        director=DirectorConfig(batch_window_s=0.01),
+    )
+    app = HostApp(cfg, tts=Voice(), llm=TurnModel())
+    await app.start()
+    try:
+        browser = await login(app.console)
+        app.memory.remember("阿明喜欢看模拟宇宙", viewer_name="阿明")
+        app.safety.start_live()
+        code, body = await browser.api("/api/control/reset-history", {"clear_knowledge": False})
+        assert code == 409 and body["reason"] == "reset_requires_not_live"
+        app.safety.pause_live(reason="test")
+        assert (await browser.api("/api/control/reset-history", {"clear_knowledge": 1}))[0] == 400
+        code, body = await browser.api("/api/control/reset-history", {"clear_knowledge": True})
+        assert code == 200 and body == {
+            "ok": True,
+            "cleared": {"public_memories": 1, "game_knowledge": 1},
+        }
+        assert not app.memory.list_recent() and not app.game_knowledge.list_recent()
+    finally:
+        await app.close()
+
+    # Startup flags (--reset-memory / --reset-all) propagate through launcher and HostApp.
+    args_mem = launcher.build_parser().parse_args(["all", "--reset-memory"])
+    assert "--reset-memory" in launcher._host_live_args(args_mem)  # pyright: ignore[reportPrivateUsage]
+    args_all = launcher.build_parser().parse_args(["live", "--reset-all"])
+    assert "--reset-all" in launcher._host_live_args(args_all)  # pyright: ignore[reportPrivateUsage]
+
+    with HostStore(db) as store:
+        store.upsert_public_memory("测试记忆", "", "", "", "director", max_entries=50)
+        store.upsert_game_knowledge(
+            game_id="hsr", content="按 m 打开地图", kind="tip", source="advisor", max_entries=50
+        )
+    app2 = HostApp(replace(cfg, reset_memory_on_start=True), tts=Voice(), llm=TurnModel())
+    await app2.start()
+    try:
+        assert not app2.memory.list_recent()
+        assert len(app2.game_knowledge.list_recent()) == 1
+    finally:
+        await app2.close()

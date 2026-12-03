@@ -23,6 +23,7 @@ const REASONS = {
   invalid_llm_config: "模型配置无效，请检查字段与凭据名",
   memory_unavailable: "公开记忆服务未连接",
   llm_unavailable: "模型管理器未连接",
+  reset_requires_not_live: "请先暂停直播后再清空历史记录",
 };
 
 let csrf = "";
@@ -219,6 +220,22 @@ function loadMemories() {
   if (!sessionEnded) refreshMemories().catch(error => setFeedback(error.message, "err"));
 }
 el("refresh-memories").addEventListener("click", loadMemories);
+el("btn-reset-history").addEventListener("click", () => {
+  const clearKnowledge = Boolean(el("reset-include-knowledge")?.checked);
+  const msg = clearKnowledge
+    ? "确定清空全部公开记忆与游戏长期经验吗？（审计日志和租约记录保留）"
+    : "确定清空全部公开记忆吗？（游戏长期经验与审计日志保留）";
+  if (!window.confirm(msg)) return;
+  runAction(el("btn-reset-history"), async () => {
+    const res = await api("control/reset-history", {clear_knowledge: clearKnowledge});
+    await refreshMemories();
+    if (clearKnowledge && el("game-knowledge")?.open) el("refresh-game-knowledge")?.click();
+    return res;
+  }, res => {
+    const c = res?.cleared || {};
+    return `已清空 ${c.public_memories || 0} 条公开记忆` + (clearKnowledge ? `、${c.game_knowledge || 0} 条长期经验` : "");
+  });
+});
 el("memories").addEventListener("toggle", () => { if (el("memories").open) loadMemories(); });
 sessionListeners.add(() => el("memory-list").replaceChildren());
 
@@ -258,6 +275,7 @@ function renderStatus(s) {
   setDisabled("btn-pause", s.mode !== "live");
   setDisabled("btn-clear", s.mode !== "emergency_stop");
   setDisabled("btn-emergency", false);
+  setDisabled("btn-reset-history", live);
 
   setPill("pill-stage", "OBS Stage · " + (s.stage_connected ? "已连接" : "未连接"), s.stage_connected ? "ok" : "warn");
   el("pill-vts").hidden = !s.vts?.enabled;

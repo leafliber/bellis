@@ -202,9 +202,9 @@ class AgentDecision:
 DECISION_REQUIRED_KEYS = frozenset({"observation", "action"})
 _ACTION_FIELDS = {
     "click": {"nx", "ny", "x", "y", "bbox_2d", "target", "expected_effect", "reason"},
-    "key_press": {"key", "reason", "expected_effect"},
+    "key_press": {"key", "target", "reason", "expected_effect"},
     "scroll": {"nx", "ny", "x", "y", "notches", "target", "expected_effect", "reason"},
-    "hold_key": {"key", "duration_ms", "reason", "expected_effect"},
+    "hold_key": {"key", "duration_ms", "target", "reason", "expected_effect"},
     "wait": {"duration_ms", "reason", "expected_effect"},
     "ask_decision": {"question", "options", "reason"},
     "done": {"evidence", "reason"},
@@ -252,6 +252,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
                 optional("expected_effect"),
             )
         case "key_press":
+            optional("target")
             proposal = KeyProposal(
                 _text(raw.get("key"), "key"), optional("reason"), optional("expected_effect")
             )
@@ -267,6 +268,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
                 optional("expected_effect"),
             )
         case "hold_key":
+            optional("target")
             duration = _whole_int(raw.get("duration_ms"), "duration_ms")
             proposal = HoldKeyProposal(
                 _text(raw.get("key"), "key"),

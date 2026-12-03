@@ -24,9 +24,11 @@ from .events import ActionRecord, LoopConfig, LoopControl, StepProgress
 from .guards import SessionGuards
 
 ADVISOR_REQUIRED_KEYS = frozenset({"observation", "status"})
-ADVISOR_ALLOWED_KEYS = frozenset({"observation", "status", "plan", "avoid", "evidence", "reason"})
+ADVISOR_ALLOWED_KEYS = frozenset(
+    {"observation", "status", "plan", "avoid", "lesson", "evidence", "reason"}
+)
 _UNRECOVERABLE_STUCK = frozenset(
-    {"cancelled", "no_fresh_frame", "decision_unavailable", "rejected", "loop_error"}
+    {"cancelled", "no_fresh_frame", "decision_unavailable", "rejected", "loop_error", "vlm_error"}
 )
 
 
@@ -116,8 +118,27 @@ class AdvisorDecision:
     status: Literal["continue", "done", "stop"]
     plan: tuple[str, ...] = ()
     avoid: tuple[str, ...] = ()
+    lesson: tuple[str, Literal["tip", "avoid"]] | None = None
     evidence: str = ""
     reason: str = ""
+
+
+def _parse_lesson(raw: object) -> tuple[str, Literal["tip", "avoid"]] | None:
+    kind: object = "tip"
+    text: object = raw
+    if isinstance(raw, dict):
+        fields = cast(dict[str, object], raw)
+        if fields.keys() - {"content", "kind"}:
+            return None
+        text, kind = fields.get("content"), fields.get("kind", "tip")
+    if not isinstance(text, str):
+        return None
+    clean = " ".join(text.split())[:120].strip()
+    if not clean:
+        return None
+    if kind == "avoid":
+        return clean, "avoid"
+    return (clean, "tip") if kind == "tip" else None
 
 
 def parse_advisor_decision(raw: dict[str, object]) -> AdvisorDecision | None:
@@ -127,13 +148,14 @@ def parse_advisor_decision(raw: dict[str, object]) -> AdvisorDecision | None:
         return None
     plan = _clean_items(raw.get("plan"), limit=3)
     avoid = _clean_items(raw.get("avoid"), limit=4)
+    lesson = _parse_lesson(raw.get("lesson"))
     ev_raw = raw.get("evidence", "")
     rs_raw = raw.get("reason", "")
     evidence = ev_raw.strip()[:160] if isinstance(ev_raw, str) else ""
     reason = rs_raw.strip()[:160] if isinstance(rs_raw, str) else ""
     if status == "continue" and not plan:
         return None
-    return AdvisorDecision(obs.strip()[:200], status, plan, avoid, evidence, reason)
+    return AdvisorDecision(obs.strip()[:200], status, plan, avoid, lesson, evidence, reason)
 
 
 def _advisor_system_prompt(profile: vision.GameProfile) -> str:
@@ -147,7 +169,9 @@ def _advisor_system_prompt(profile: vision.GameProfile) -> str:
         "operator hints, and recent actions.\n"
         "CRITICAL: Never repeat tasks already listed in completed. On stuck/loop triggers, "
         "diagnose why the previous approach failed and propose a DIFFERENT concrete strategy "
-        "(e.g. press esc to exit a dead-end menu, use a hotkey, or switch to another task)."
+        "(e.g. press esc to exit a dead-end menu, use a hotkey, or switch to another task).\n"
+        "When you verify a reusable UI/navigation rule for this game (NOT temporary progress), "
+        'optionally include "lesson": {"content":"<=120 chars","kind":"tip"|"avoid"}.'
         f"{hint}\n"
         "Output ONLY one JSON object:\n"
         '- Continue: {"observation":"...","status":"continue","plan":["step 1","step 2"],'
@@ -264,11 +288,7 @@ class AutonomousSession:
             return None
         start = perf_counter()
         self._emit_progress(
-            goal,
-            milestones_done,
-            "advising",
-            action="advisor",
-            summary=f"云端会诊（{trigger}）",
+            goal, milestones_done, "advising", action="advisor", summary=f"云端会诊（{trigger}）"
         )
         cfg = self._profile.vlm
         image = await asyncio.to_thread(
@@ -311,6 +331,8 @@ class AutonomousSession:
                 ok=decision is not None,
                 trigger=trigger,
                 status=decision.status if decision else "fallback",
+                plan_len=len(decision.plan) if decision else 0,
+                has_lesson=bool(decision and decision.lesson),
             )
         return decision
 
@@ -320,7 +342,7 @@ class AutonomousSession:
         trace_id = goal.trace_id or new_trace_id()
         clock = asyncio.get_running_loop().time
         deadline = clock() + goal.timeout_s
-        milestones_done = total_steps = consecutive_stuck = last_frame = 0
+        milestones_done = total_steps = consecutive_stuck = zero_action_done = last_frame = 0
         max_milestones = goal.max_steps
 
         async def advise(trigger: str, stuck_reason: str = "") -> ev.LoopOutcome | None:
@@ -339,6 +361,9 @@ class AutonomousSession:
             )
             if adv is None:
                 return None
+            if adv.lesson is not None and self._on_event is not None:
+                with suppress(Exception):
+                    self._on_event(ev.LessonLearned(goal.goal_id, adv.lesson[0], adv.lesson[1]))
             if adv.status == "done":
                 return ev.GoalCompleted(
                     goal.goal_id, adv.evidence or "objective complete", total_steps, last_frame
@@ -348,6 +373,14 @@ class AutonomousSession:
                     goal.goal_id, "advisor_stop", adv.reason or "stopped", total_steps, last_frame
                 )
             notebook.set_plan(adv.plan, extra_avoid=adv.avoid)
+            self._emit_progress(
+                goal,
+                milestones_done,
+                "advising",
+                action="plan",
+                summary=" → ".join(adv.plan),
+                observation=adv.observation,
+            )
             return None
 
         if terminal := await advise("start"):
@@ -421,6 +454,7 @@ class AutonomousSession:
                 last_frame = outcome.last_frame
                 milestones_done += 1
                 consecutive_stuck = 0
+                zero_action_done = zero_action_done + 1 if outcome.steps_taken <= 1 else 0
                 notebook.record_completed(milestone, outcome.evidence)
                 self._emit_progress(
                     goal,
@@ -432,7 +466,13 @@ class AutonomousSession:
                 )
                 if milestones_done >= max_milestones:
                     return ev.GoalCompleted(goal.goal_id, outcome.evidence, total_steps, last_frame)
-                if not notebook.plan and (terminal := await advise("next_milestone")):
+                if zero_action_done >= 2 and self._advisor is not None:
+                    zero_action_done = 0
+                    if terminal := await advise(
+                        "stuck", "repeated zero-action done without acting"
+                    ):
+                        return terminal
+                elif not notebook.plan and (terminal := await advise("next_milestone")):
                     return terminal
                 continue
 

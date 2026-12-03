@@ -4,7 +4,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from time import perf_counter
 from typing import Self, cast
 
@@ -173,6 +173,17 @@ def _vlm_error(exc: LlmCallError) -> VlmError:
     return VlmError(exc.code, message, status_code=exc.status_code, schema_issue=exc.schema_issue)
 
 
+def _deterministic_route(route: ResolvedRoute) -> ResolvedRoute:
+    """Default fast_vlm models without explicit temperature to 0.0 for stable GUI grounding."""
+    if route.slot != "fast_vlm":
+        return route
+    candidates = tuple(
+        replace(c, model=replace(c.model, temperature=0.0)) if c.model.temperature is None else c
+        for c in route.candidates
+    )
+    return replace(route, candidates=candidates)
+
+
 class VlmClient:
     def __init__(
         self,
@@ -189,9 +200,9 @@ class VlmClient:
         legacy = isinstance(config, VlmConfig)
         if isinstance(config, VlmConfig):
             resolve_vlm_api_key(config, explicit_key=api_key, env=env, cred_reader=cred_reader)
-            route = config.to_route()
+            route = _deterministic_route(config.to_route())
         else:
-            route = config
+            route = _deterministic_route(config)
         self._legacy_telemetry = telemetry if legacy else None
         self._client = RoutedLlmClient(
             route,
@@ -205,7 +216,7 @@ class VlmClient:
         )
 
     def update_route(self, route: ResolvedRoute) -> None:
-        self._client.update_route(route)
+        self._client.update_route(_deterministic_route(route))
 
     def reset_health(self) -> None:
         self._client.reset_health()

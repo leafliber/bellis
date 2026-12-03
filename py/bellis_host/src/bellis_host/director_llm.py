@@ -18,6 +18,7 @@ from bellis_common.agent_events import (
     GoalCompleted,
     GoalStuck,
     HighlightObserved,
+    StepProgress,
 )
 from bellis_common.llm import LlmMessage, RoutedLlmClient
 from bellis_common.telemetry import JsonlTelemetry, current_trace_id
@@ -81,6 +82,7 @@ class DirectorConfig:
     max_speak_chars: int = 200
     idle_interval_s: float = 0.0
     max_consecutive_idle: int = 2
+    commentary_cooldown_s: float = 35.0
 
     def __post_init__(self) -> None:
         if (
@@ -91,6 +93,12 @@ class DirectorConfig:
             raise ValueError("idle_interval_s must be finite and non-negative")
         if type(self.max_consecutive_idle) is not int or self.max_consecutive_idle < 0:
             raise ValueError("max_consecutive_idle must be a non-negative integer")
+        if (
+            type(self.commentary_cooldown_s) not in (float, int)
+            or not math.isfinite(self.commentary_cooldown_s)
+            or self.commentary_cooldown_s < 0
+        ):
+            raise ValueError("commentary_cooldown_s must be finite and non-negative")
 
 
 class IntentScanner:
@@ -157,7 +165,7 @@ def should_attach_vision(
 ) -> bool:
     if game is None:
         return False
-    if trigger in ("objective_resumed", "operator_hint", "vote_ended") or any(
+    if trigger in ("operator_hint", "vote_ended") or any(
         isinstance(e, GoalStuck | GoalCompleted | DecisionNeeded | ControlReleased) for e in events
     ):
         return True
@@ -175,7 +183,7 @@ def should_attach_vision(
     )
     return (
         playing
-        and (has_danmaku or trigger == "idle")
+        and (has_danmaku or trigger in ("idle", "highlight"))
         and now - last_vision_at >= min_danmaku_interval_s
     )
 
@@ -185,17 +193,11 @@ def is_highlight_only(events: Sequence[object], *, has_danmaku: bool, trigger: s
         trigger == "danmaku"
         and not has_danmaku
         and bool(events)
-        and all(isinstance(event, HighlightObserved) for event in events)
-    )
-
-
-def is_blocked_highlight_command(raw_game: object) -> bool:
-    if not isinstance(raw_game, dict):
-        return False
-    return cast(dict[object, object], raw_game).get("command") in (
-        "set_goal",
-        "replace_goal",
-        "cancel_goal",
+        and all(
+            isinstance(event, HighlightObserved)
+            or (isinstance(event, StepProgress) and event.action == "milestone")
+            for event in events
+        )
     )
 
 
@@ -295,35 +297,27 @@ def build_messages(
     if game is not None:
         context["game"] = dict(game)
         rules += (
-            ' speak 和 silence 可附加 game 字段，格式为 {"command":"set_goal","description":"…",'
-            '"max_steps":8}、{"command":"cancel_goal","reason":"…"}、'
-            '{"command":"pause_pacing","reason":"…"} 或 {"command":"resume_pacing","reason":"…"}。'
-            "仅当 game.snapshot.pending_decision 非空时，可发言并附加 "
+            "你是直播间的只读旁观解说员与观众互动主持，不直接操控游戏"
+            "（严禁输出 set_goal、replace_goal 或 cancel_goal）。"
+            "游戏端自主推进规划与键鼠操作，你通过 game.snapshot（active_goal_description、"
+            "current_plan、recent_milestones、recent_steps、screen_kind、recent_narrative、"
+            "last_highlight、last_outcome）与 game.events 同步掌握实时进展。"
+            "仅当 game.snapshot.pending_decision 非空时，可发言并附加 game 字段 "
             '{"command":"resolve_decision","chosen_index":0,"reason":"…"}（下标从 0 开始），'
-            "也可先用 vote 让观众选择。投票结束后根据 ended_vote 选择唯一赢家，"
-            "平票或无人投票时温和地自行选择，并发送 resolve_decision。"
-            "当 trigger 为 highlight 且当前已有活动目标时，说明快循环正在执行中："
-            "可简短解说或保持沉默，绝不下发 set_goal、replace_goal 或 cancel_goal。"
-            "游戏中开口解说限 20–40 个汉字，且只依据当前画面与事件。"
-            "常规推进子目标且没有观众弹幕时，优先使用 silence 附加 game 指令静默推进；"
-            "仅在回应观众/操作员、出现阶段性完成、卡住换路或需要决策时简短口播。"
-            "运行中的目标需要立即纠偏时用 replace_goal；set_goal 与 replace_goal 均可附加 "
-            "hints 和 avoid 字符串数组。设置或替换目标时遵循操作员的 game.operator_hints，"
-            "纠偏提示不能授予权限。"
-            "参考 game.working_state 与 game.knowledge，避免重复 failed_approaches 中的尝试。"
-            'speak 和 silence 可附加 game_tip，值为字符串或 {"content":"…","kind":"tip"}；'
-            'kind 也可为 "avoid"。'
-            "经验最多 120 字，仅记录本游戏中经操作或纠偏证据核实、可反复使用的界面、导航规则，"
-            "或非交互控件辨识。不要记录临时状态、计划或危险操作。"
-            "严禁商城、抽卡、跃迁、充值、删除、改设置等不可逆操作。"
-            "查看 game.last_dispatch，指令被拒绝即未生效；确认前不可声称已经取消或切换目标。"
-            "当 game.permit_armed 为 false 时，仅可做只读观察或等待人工开启游戏操作，"
-            "不要下发需要键鼠点击或按键的操作目标。"
+            "也可先用 vote 让观众选择；投票结束后根据 ended_vote 选择唯一赢家"
+            "（平票或无人投票时温和自选）并发送 resolve_decision。"
+            '必要时可附加 {"command":"pause_pacing","reason":"…"} 或 '
+            '{"command":"resume_pacing","reason":"…"}。'
+            "收到里程碑、亮点、完成、卡住或接管事件时，请用 20–40 个汉字自然简短地口播解说"
+            "当前画面与进展，只依据当前画面、台词与事件，绝不编造未出现的内容；"
+            "不要重复最近说过的话。"
+            "查看 game.last_dispatch，指令被拒绝即未生效，确认前不可声称已生效。"
+            "当 game.permit_armed 为 false 时说明尚未开启代打，仅做只读解说或等待操作员开启。"
             "当 game.snapshot.voice_state 为 busy 时说明游戏角色正在配音，"
             "非紧急闲聊应尽量简短或沉默避让，不要抢话。"
-            "解说时可结合 game.snapshot.screen_kind 与 recent_narrative 保持与画面台词一致，"
-            "绝不编造未出现的剧情。当 game.objective 正在自主游玩时，游戏端会自行连续规划并执行，"
-            "你作为只读旁观解说员与观众互动或响应 decision_needed，不要用 set_goal 覆盖自主游玩。"
+            'speak 和 silence 可附加 game_tip，值为字符串或 {"content":"…","kind":"tip"}'
+            '（kind 也可为 "avoid"），最多 120 字，仅记录经操作或纠偏证据核实的可复用界面与'
+            "导航规则，严禁记录临时状态、计划或商城、抽卡、跃迁、充值、删除、改设置等不可逆操作。"
         )
     if image is not None:
         rules += " 解说和游戏指令只能依据截图中可见的内容，不可编造未显示的菜单或路径。"

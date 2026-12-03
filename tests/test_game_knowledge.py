@@ -6,11 +6,11 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from bellis_common import agent_events as ev
 from bellis_host.director_llm import extract_game_tip
 from bellis_host.game_knowledge import (
     GameKnowledgeConfig,
     GameKnowledgeService,
-    WorkingBlackboard,
     check_game_knowledge_text,
 )
 from bellis_host.memory import PublicMemoryService, is_transient_gameplay_log
@@ -153,27 +153,9 @@ def test_existing_database_dedup_per_game_rank_lru_and_reopen(tmp_path: Path) ->
         assert service.delete(b.id) and not service.delete(b.id)
 
 
-def test_blackboard_overwrites_and_bounds_distinct_approaches() -> None:
-    board = WorkingBlackboard()
-    assert board.snapshot() is None
-    board.on_goal_dispatched("打开地图")
-    for detail in ("a", "b", "c", "d", "a", "e"):
-        board.on_event(replace(STUCK, detail=detail), None)
-    assert len(board.failed_approaches) == 4
-    assert [item[-1] for item in board.failed_approaches] == list("cdae")
-    assert all("打开地图" in item for item in board.failed_approaches)
-    assert board.last_stuck == f"{STUCK.reason}: e"
-    for evidence in ("打开了地图", "看到了任务标记"):
-        board.on_event(replace(COMPLETED, evidence=evidence), None)
-        assert board.latest_progress == evidence and not board.last_stuck
-        assert not board.failed_approaches
-    board.on_event(replace(STUCK, reason="cancelled", detail="replaced"), None)
-    assert not board.last_stuck and not board.failed_approaches
-    board.clear()
-    assert board.snapshot() is None
-
-
-async def test_fastloop_receives_screened_ordered_constraints(studio: Studio) -> None:
+async def test_fastloop_receives_screened_ordered_constraints_and_advisor_lessons(
+    studio: Studio,
+) -> None:
     app, _ = studio
     fast = Model((DONE,))
     fast.gate = asyncio.Event()
@@ -183,21 +165,24 @@ async def test_fastloop_receives_screened_ordered_constraints(studio: Studio) ->
         assert app.game_knowledge.learn(gid, AVOID, kind="avoid")
         assert app.game_knowledge.learn(gid, "打开 指南")
         assert app.game_knowledge.learn("other", "unrelated")
+        # Advisor LessonLearned events persist to SQLite game_knowledge with source="advisor",
+        # while unsafe or transient lessons are screened out.
+        app.director.submit_game_event(ev.LessonLearned("g1", "左侧栏可切换每日实训页签", "tip"))
+        app.director.submit_game_event(ev.LessonLearned("g1", LOG, "avoid"))
+        saved = [
+            (item.content, item.kind, item.source)
+            for item in app.game_knowledge.list_recent(game_id=gid)
+        ]
+        assert ("左侧栏可切换每日实训页签", "tip", "advisor") in saved
+        assert all(content != LOG for content, _, _ in saved)
         app.game.add_operator_hint("打开指南")
         app.game.add_operator_hint("左侧")
         hints = ("左侧", "查看页签", "2", "3", "4", "5")
         assert (await app.game.dispatch(replace(GOAL, hints=hints, avoid=("右侧",)))).accepted
         await fast.called.wait()
         prompt = json.loads(fast.prompts[-1])
-        assert prompt["hints"] == ["打开指南", *hints, TIP]
+        assert prompt["hints"][:7] == ["打开指南", *hints]
         assert prompt["avoid"] == ["右侧", AVOID]
-        app.game.on_game_event(STUCK)
-        assert "working_state" in app.game.director_context(())
-        app.game.set_objective("新目标")
-        assert "working_state" not in app.game.director_context(())
-        app.game.on_game_event(COMPLETED)
-        app.game.clear_objective()
-        assert "working_state" not in app.game.director_context(())
 
 
 @pytest.mark.parametrize(
@@ -278,14 +263,13 @@ async def test_queued_evidence_is_scoped_to_its_game(
     app, model = studio
     async with agent(app, Model(())):
         app.director.submit_game_event(STUCK)
-        assert "working_state" in app.game.director_context(())
         switched = replace(app.game_link.snapshot(), game_id="other-game")
         monkeypatch.setattr(app.game_link, "snapshot", lambda: switched)
         assert app.audience.ingest("1", "小茶", "看看地图")
         model.answers.append({"action": "silence", "game_tip": TIP})
         assert (await app.director.run_once()).action == "silence"
         game = model.context()["game"]
-        assert not game["events"] and "working_state" not in game
+        assert not game["events"]
         assert not app.game_knowledge.list_recent()
 
 

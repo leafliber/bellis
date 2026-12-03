@@ -323,11 +323,13 @@ def build_user_prompt(
     last_click: dict[str, object] | None = None,
     session_context: dict[str, object] | None = None,
 ) -> str:
+    # Omit raw source pixel dimensions (e.g. 3840x2160) so grounding models never confuse
+    # monitor pixel coordinates with the normalized 0-1000 coordinate space.
+    _ = frame_width, frame_height
     payload: dict[str, object] = {
         "goal": goal.description,
         "step": step_index,
         "max_steps": goal.max_steps,
-        "frame": {"width": frame_width, "height": frame_height},
         "history": [record.to_prompt_dict() for record in history],
     }
     if session_context:

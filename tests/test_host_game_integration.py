@@ -201,17 +201,24 @@ async def test_streamed_speech_and_observation(studio: Studio) -> None:
         assert game["snapshot"]["connected"] and game["permit_armed"] is False
         assert game["events"] == []
         model.release.set()
+        await acknowledge(ws, sid)
+        await until(lambda: app.speech.recent_heard() == (LINE,))
+        # SlowDirector is read-only and cannot dispatch set_goal; operator dispatches directly.
+        assert not vision.called.is_set()
+        ack = await app.game.dispatch(
+            ev.GoalSet("obs-1", str(GOAL["description"])),
+            source=IntentSource.OPERATOR,
+            holder="operator",
+        )
+        assert ack.accepted
         await vision.called.wait()
-        assert not app.speech.recent_heard()
         goal_id = app.game_link.snapshot().active_goal_id
-        assert goal_id and json.loads(vision.prompts[0])["step"] == 1
+        assert goal_id == "obs-1" and json.loads(vision.prompts[0])["step"] == 1
         with pytest.raises(SafetyError, match="untrusted_source_denied"):
             await app.game.dispatch(ev.GoalCancel(), source=IntentSource.UNTRUSTED)
         model.parts = [json.dumps(dict(action="speak", text=COMMENT), ensure_ascii=False)]
         vision.gate.set()
         await until(lambda: isinstance(app.game_link.last_event, ev.GoalCompleted))
-        assert len(model.messages) == 1
-        await acknowledge(ws, sid)
         await acknowledge(ws, await hear(ws, COMMENT))
         await until(lambda: app.speech.recent_heard() == (LINE, COMMENT))
         event = ev.GoalCompleted(goal_id, str(DONE["evidence"]), 1, 1)
@@ -221,7 +228,7 @@ async def test_streamed_speech_and_observation(studio: Studio) -> None:
             assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
             (key,) = db.execute("SELECT key FROM intents WHERE type='game.goal_set'").fetchone()
         record = app.store.get_intent(key)
-        assert record and record.state == "succeeded" and record.source == IntentSource.AGENT
+        assert record and record.state == "succeeded" and record.source == IntentSource.OPERATOR
         assert record.result == ev.CommandAck(True).to_dict()
 
 
@@ -274,9 +281,13 @@ async def test_takeover_requests_commentary(studio: Studio) -> None:
         app.safety.start_live()
         respond(peer, PermitMethods.LEASE_RENEW)
         token = await app.game_permit.arm_input()
-        model.parts = [json.dumps(dict(action="silence", game=GOAL))]
-        result = await app.director.run_once()
-        assert result.game_ack == ev.CommandAck(True) and studio.context()["game"]["permit_armed"]
+        assert (
+            await app.game.dispatch(
+                ev.GoalSet("takeover-1", str(GOAL["description"])),
+                source=IntentSource.OPERATOR,
+                holder="operator",
+            )
+        ).accepted
         await vision.called.wait()
         rel = released(peer, ReleaseReason.TAKEOVER, token=token)
         await until(lambda: app.game_permit.active_token is None)
@@ -301,10 +312,17 @@ async def test_emergency_cancels_active_game_and_speech(
         respond(peer, PermitMethods.LEASE_RENEW)
         stop = respond(peer, PermitMethods.INPUT_STOP, release_id=None)
         token = await app.game_permit.arm_input()
-        model.parts = [json.dumps(dict(action="speak", text=LINE, game=GOAL), ensure_ascii=False)]
+        assert (
+            await app.game.dispatch(
+                ev.GoalSet("emg-1", str(GOAL["description"])),
+                source=IntentSource.OPERATOR,
+                holder="operator",
+            )
+        ).accepted
+        await vision.called.wait()
+        model.parts = [json.dumps(dict(action="speak", text=LINE), ensure_ascii=False)]
         turn = asyncio.create_task(app.director.run_once())
         sid = await hear(ws, LINE)
-        await vision.called.wait()
         if source == "core":
             released(peer, ReleaseReason.EMERGENCY_STOP, token=token)
         else:
@@ -341,12 +359,19 @@ async def test_emergency_during_unacknowledged_goal(studio: Studio) -> None:
         peer.handle(ev.AgentLinkMethods.HOST_COMMAND, handle)
         hello = ev.AgentHelloParams(PROFILE.game_id, PROFILE.display_name)
         await peer.request(ev.AgentLinkMethods.AGENT_HELLO, hello.to_dict())
-        studio.model.parts = [json.dumps(dict(action="silence", game=GOAL))]
-        turn = asyncio.create_task(app.director.run_once())
+        dispatch_task = asyncio.create_task(
+            app.game.dispatch(
+                ev.GoalSet("unack-1", str(GOAL["description"])),
+                source=IntentSource.OPERATOR,
+                holder="operator",
+            )
+        )
         async with asyncio.timeout(3):
             await received.wait()
+            dispatch_task.cancel()
             await asyncio.to_thread(app.safety.trigger_emergency, "hotkey")
-            assert (await turn).action == "interrupted"
+            with pytest.raises(asyncio.CancelledError):
+                await dispatch_task
             await cancelled.wait()
             await until(lambda: app.game_link.snapshot().active_goal_id is None)
         with closing(sqlite3.connect(app.config.db_path)) as db:
