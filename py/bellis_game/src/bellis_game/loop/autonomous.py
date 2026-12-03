@@ -28,8 +28,16 @@ ADVISOR_ALLOWED_KEYS = frozenset(
     {"observation", "status", "plan", "avoid", "lesson", "evidence", "reason"}
 )
 _UNRECOVERABLE_STUCK = frozenset(
-    {"cancelled", "no_fresh_frame", "decision_unavailable", "rejected", "loop_error", "vlm_error"}
+    {"cancelled", "no_fresh_frame", "decision_unavailable", "rejected", "loop_error"}
 )
+
+
+def _is_unrecoverable_stuck(outcome: ev.GoalStuck) -> bool:
+    if outcome.reason == "vlm_error":
+        return not outcome.detail.startswith(
+            ("vlm:schema_error", "vlm:invalid_json", "vlm:truncated")
+        )
+    return outcome.reason in _UNRECOVERABLE_STUCK
 
 
 def _clean_items(raw: object, *, limit: int, max_chars: int = 140) -> tuple[str, ...]:
@@ -170,6 +178,9 @@ def _advisor_system_prompt(profile: vision.GameProfile) -> str:
         "CRITICAL: Never repeat tasks already listed in completed. On stuck/loop triggers, "
         "diagnose why the previous approach failed and propose a DIFFERENT concrete strategy "
         "(e.g. press esc to exit a dead-end menu, use a hotkey, or switch to another task).\n"
+        "Make each plan item end at ONE clear visible target state (e.g. 'click Go on card X to "
+        "enter the activity', then next item 'complete/start the activity on that screen'); "
+        "never combine entering a page and pressing f4 to return into the same plan item.\n"
         "When you verify a reusable UI/navigation rule for this game (NOT temporary progress), "
         'optionally include "lesson": {"content":"<=120 chars","kind":"tip"|"avoid"}.'
         f"{hint}\n"
@@ -186,26 +197,17 @@ class AutonomousSession:
     """Drive continuous gameplay inside bellis_game using local VLM + on-demand advisor."""
 
     def __init__(
-        self,
-        core: LoopCore,
-        frames: skills.FrameReader,
-        vlm: VisionModel,
-        profile: vision.GameProfile,
-        *,
-        advisor: VisionModel | None = None,
-        config: LoopConfig | None = None,
-        execution_config: skills.ExecutionConfig | None = None,
-        guards: SessionGuards | None = None,
-        next_producer: Callable[[], Producer],
+        self, core: LoopCore, frames: skills.FrameReader, vlm: VisionModel,
+        profile: vision.GameProfile, *, advisor: VisionModel | None = None,
+        config: LoopConfig | None = None, execution_config: skills.ExecutionConfig | None = None,
+        guards: SessionGuards | None = None, next_producer: Callable[[], Producer],
         bind_executor: Callable[[skills.ActionExecutor | None], None],
-        voice: VoiceMonitor | None = None,
-        telemetry: JsonlTelemetry | None = None,
+        voice: VoiceMonitor | None = None, telemetry: JsonlTelemetry | None = None,
         on_step: Callable[[ActionRecord], None] | None = None,
         on_event: Callable[[ev.FastEvent], None] | None = None,
         on_progress: Callable[[StepProgress], None] | None = None,
-        per_milestone_steps: int = 10,
-        max_consecutive_stuck: int = 3,
-    ) -> None:
+        per_milestone_steps: int = 10, max_consecutive_stuck: int = 3,
+    ) -> None:  # fmt: skip
         self._core, self._frames, self._vlm = core, frames, vlm
         self._advisor, self._profile = advisor, profile
         self._config = config or LoopConfig()
@@ -292,13 +294,9 @@ class AutonomousSession:
         )
         cfg = self._profile.vlm
         image = await asyncio.to_thread(
-            vision.encode_frame,
-            frame,
-            max_long_edge=min(cfg.max_long_edge, 1024),
-            image_format="jpeg",
-            jpeg_quality=80,
-            overlay_grid=False,
-        )
+            vision.encode_frame, frame, max_long_edge=min(cfg.max_long_edge, 1024),
+            image_format="jpeg", jpeg_quality=80, overlay_grid=False,
+        )  # fmt: skip
         payload: dict[str, object] = {
             "trigger": trigger,
             "notebook": notebook.to_prompt_dict(),
@@ -311,29 +309,32 @@ class AutonomousSession:
         if stuck_reason:
             payload["stuck_reason"] = stuck_reason[:160]
         decision: AdvisorDecision | None = None
-        try:
-            res = await self._advisor.complete_json(
-                system_prompt=_advisor_system_prompt(self._profile),
-                user_text=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                image=image,
-                required_keys=ADVISOR_REQUIRED_KEYS,
-                allowed_keys=ADVISOR_ALLOWED_KEYS,
-                trace_id=trace_id,
-            )
-            decision = parse_advisor_decision(res.data)
-        except Exception:
-            decision = None
+        user_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        sys_prompt = _advisor_system_prompt(self._profile)
+        for attempt in range(2):
+            try:
+                res = await self._advisor.complete_json(
+                    system_prompt=sys_prompt, user_text=user_text, image=image,
+                    required_keys=ADVISOR_REQUIRED_KEYS, allowed_keys=None, trace_id=trace_id,
+                )  # fmt: skip
+                decision = parse_advisor_decision(res.data)
+                break
+            except vision.VlmError as exc:
+                if attempt == 0 and exc.code in ("network_error", "timeout", "http_error"):
+                    await asyncio.sleep(0.25)
+                    continue
+                decision = None
+                break
+            except Exception:
+                decision = None
+                break
         if self._telemetry is not None:
             self._telemetry.record_elapsed(
-                "loop.advisor",
-                start,
-                trace_id,
-                ok=decision is not None,
-                trigger=trigger,
+                "loop.advisor", start, trace_id, ok=decision is not None, trigger=trigger,
                 status=decision.status if decision else "fallback",
                 plan_len=len(decision.plan) if decision else 0,
                 has_lesson=bool(decision and decision.lesson),
-            )
+            )  # fmt: skip
         return decision
 
     async def run(self, goal: ev.GoalSet, *, control: LoopControl) -> ev.LoopOutcome:
@@ -457,13 +458,9 @@ class AutonomousSession:
                 zero_action_done = zero_action_done + 1 if outcome.steps_taken <= 1 else 0
                 notebook.record_completed(milestone, outcome.evidence)
                 self._emit_progress(
-                    goal,
-                    milestones_done,
-                    "step_done",
-                    action="milestone",
+                    goal, milestones_done, "step_done", action="milestone", status="done",
                     summary=f"完成 {milestones_done}/{max_milestones}: {outcome.evidence}",
-                    status="done",
-                )
+                )  # fmt: skip
                 if milestones_done >= max_milestones:
                     return ev.GoalCompleted(goal.goal_id, outcome.evidence, total_steps, last_frame)
                 if zero_action_done >= 2 and self._advisor is not None:
@@ -479,7 +476,7 @@ class AutonomousSession:
             # GoalStuck path
             if outcome.last_frame is not None:
                 last_frame = outcome.last_frame
-            if outcome.reason in _UNRECOVERABLE_STUCK:
+            if _is_unrecoverable_stuck(outcome):
                 return ev.GoalStuck(
                     goal.goal_id, outcome.reason, outcome.detail, total_steps, outcome.last_frame
                 )

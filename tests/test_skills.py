@@ -220,7 +220,8 @@ def test_null_decision_fields(fields: dict[str, object]) -> None:
     assert parse_agent_decision(padded) == parse_agent_decision(required)
     assert parse_agent_decision(dict(required, highlight="  rare  ")).highlight == "rare"
     assert parse_agent_decision(dict(required, highlight=None)).highlight == ""
-    for field in (*required, "unknown"):
+    assert parse_agent_decision({**padded, "unknown": None}).ignored_keys == ("unknown",)
+    for field in (*required, "scan_code"):
         with pytest.raises(ProposalError):
             parse_agent_decision({**padded, field: None})
 
@@ -269,6 +270,23 @@ def test_action_specific_fields() -> None:
                 parse_agent_decision({"observation": "screen", **payload, field: "extra"})
         with pytest.raises(ProposalError):
             parse_agent_decision(payload)
+    # Benign extra commentary keys are dropped safely and surfaced in ignored_keys.
+    benign = parse_agent_decision(
+        {
+            "observation": "screen",
+            "action": "click",
+            "bbox_2d": [100, 200, 200, 300],
+            "target": "ok",
+            "thought": "clicking button",
+            "confidence": 0.9,
+        }
+    )
+    assert benign.ignored_keys == ("confidence", "thought")
+    for forbidden in ("scan_code", "producer", "lease_token", "capabilities", "source"):
+        with pytest.raises(ProposalError):
+            parse_agent_decision(
+                {"observation": "screen", "action": "done", "evidence": "ok", forbidden: "x"}
+            )
 
 
 def test_decision_proposal_constructor() -> None:

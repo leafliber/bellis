@@ -8,6 +8,7 @@ const REASONS = {
   max_steps_exceeded: "步数用尽", vlm_error: "视觉模型异常", proposal_error: "动作解析异常",
   no_visual_change: "画面连续无变化", no_new_frame: "未采集到新画面",
   dead_point_loop: "反复点击无效区域", no_visual_progress: "画面未推进", state_loop: "界面来回循环",
+  action_loop: "重复执行相同动作循环",
   rejected: "输入被实时核拒绝", cancelled: "已手动取消", goal_timeout: "目标超时",
   safe_stop: "请先点击「开始直播」", busy: "当前已有任务运行，请先点「停止任务」",
   rate_limited: "操作过于频繁，请稍后再试", no_pending_decision: "当前没有待处理的决策点",

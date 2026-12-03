@@ -180,6 +180,7 @@ class AgentDecision:
     screen_kind: str = ""
     dialogue_line: str = ""
     prev_succeeded: bool | None = None
+    ignored_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.prev_succeeded is not None and type(self.prev_succeeded) is not bool:
@@ -218,11 +219,15 @@ _COMMON_KEYS = DECISION_REQUIRED_KEYS | {
 }
 DECISION_ALLOWED_KEYS = _COMMON_KEYS.union(*_ACTION_FIELDS.values())
 _NULLABLE_KEYS = DECISION_ALLOWED_KEYS - DECISION_REQUIRED_KEYS
+_FORBIDDEN_INTERNAL_KEYS = frozenset(
+    {"scan_code", "producer", "lease_token", "token", "lease", "capabilities", "source"}
+)
 _SAFE_KEY = re.compile(r"[a-z0-9_]{1,24}")
 
 
 def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
     raw = {k: v for k, v in raw.items() if v is not None or k not in _NULLABLE_KEYS}
+    ignored: tuple[str, ...] = ()
     match raw:
         case {"observation": str() as observation, "action": str() as action}:
             allowed = _ACTION_FIELDS.get(action)
@@ -231,9 +236,21 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
             # Tolerate empty string placeholders emitted by small VLMs on unused schema keys.
             unused_schema = _NULLABLE_KEYS - _COMMON_KEYS - allowed
             raw = {k: v for k, v in raw.items() if not (k in unused_schema and v == "")}
-            if unexpected := raw.keys() - _COMMON_KEYS - allowed:
-                names = sorted(k if _SAFE_KEY.fullmatch(k) else "<invalid>" for k in unexpected)
-                raise ProposalError(f"unexpected fields for {action}: {', '.join(names[:4])}")
+            extra = raw.keys() - _COMMON_KEYS - allowed
+            if extra:
+                # Reject cross-action schema conflicts, privileged internal keys, and unsafe names;
+                # safely drop benign lowercase commentary keys (e.g. thought/note/label) unread.
+                rejected = {
+                    k
+                    for k in extra
+                    if k in unused_schema
+                    or k in _FORBIDDEN_INTERNAL_KEYS
+                    or not _SAFE_KEY.fullmatch(k)
+                }
+                if rejected:
+                    names = sorted(k if _SAFE_KEY.fullmatch(k) else "<invalid>" for k in rejected)
+                    raise ProposalError(f"unexpected fields for {action}: {', '.join(names[:4])}")
+                ignored = tuple(sorted(extra)[:4])
         case _:
             raise ProposalError("expected an observation and a supported action")
 
@@ -301,6 +318,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
         optional("screen_kind"),
         optional("dialogue_line"),
         cast(bool | None, raw.get("prev_succeeded")),  # Validated by AgentDecision.
+        ignored,
     )
 
 

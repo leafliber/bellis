@@ -7,7 +7,37 @@ from math import hypot, isfinite
 
 from bellis_game.io import FrameRingTornError
 from bellis_game.perception import FrameMarker, frame_signature, signature_distance
-from bellis_game.skills import ExecutionOutcome, ExecutionStatus, FrameReader
+from bellis_game.skills import (
+    ClickProposal,
+    ExecutionOutcome,
+    ExecutionStatus,
+    FrameReader,
+    HoldKeyProposal,
+    KeyProposal,
+    ScrollProposal,
+)
+
+_MENU_TOGGLE_KEYS = frozenset({"key:f4", "key:esc", "key:m", "key:j", "key:v"})
+type ActionKey = str | tuple[str, float, float]
+
+
+def action_fingerprint(proposal: object) -> ActionKey:
+    """Action key for sequence-loop detection independent of 3D background motion."""
+    if isinstance(proposal, ClickProposal):
+        return ("click", proposal.nx, proposal.ny)
+    if isinstance(proposal, KeyProposal):
+        return f"key:{proposal.key}"
+    if isinstance(proposal, ScrollProposal):
+        return f"scroll:{'up' if proposal.notches > 0 else 'down'}"
+    if isinstance(proposal, HoldKeyProposal):
+        return f"hold:{proposal.key}"
+    return ""
+
+
+def _same_action(a: ActionKey, b: ActionKey) -> bool:
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return a[0] == b[0] and hypot(a[1] - b[1], a[2] - b[2]) <= 0.04
+    return a == b
 
 
 def after_signature(outcome: ExecutionOutcome, frames: FrameReader, before_sig: bytes) -> bytes:
@@ -171,9 +201,40 @@ class StateLoopTracker:
         self.max_no_progress = max_no_progress
         self.no_progress = 0
         self._states: deque[bytes] = deque(maxlen=12)
+        self._actions: deque[ActionKey] = deque(maxlen=12)
+
+    def _detect_action_loop(self, action_key: ActionKey) -> bool:
+        if not action_key:
+            return False
+        self._actions.append(action_key)
+        actions = list(self._actions)
+        if (
+            len(actions) >= 4
+            and isinstance(actions[-1], str)
+            and actions[-1] in _MENU_TOGGLE_KEYS
+            and all(item == actions[-1] for item in actions[-4:])
+        ):
+            return True
+        for period in (2, 3, 4):
+            if len(actions) < period * 2:
+                continue
+            first = actions[-period * 2 : -period]
+            second = actions[-period:]
+            if all(_same_action(a, b) for a, b in zip(first, second, strict=True)) and any(
+                not _same_action(first[0], item) for item in first[1:]
+            ):
+                return True
+        return False
 
     def observe_transition(
-        self, before_sig: bytes, after_sig: bytes, *, action: str, status: str, change_level: str
+        self,
+        before_sig: bytes,
+        after_sig: bytes,
+        *,
+        action: str,
+        status: str,
+        change_level: str,
+        action_key: ActionKey = "",
     ) -> str | None:
         if action in ("wait", "resolved") or status == "resolved":
             return None
@@ -200,4 +261,6 @@ class StateLoopTracker:
                 signature_distance(a, b) <= threshold for a, b in zip(first, second, strict=True)
             ) and any(signature_distance(first[0], s) > threshold for s in first[1:]):
                 return "state_loop"
+        if self._detect_action_loop(action_key):
+            return "action_loop"
         return None

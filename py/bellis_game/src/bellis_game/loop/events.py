@@ -295,7 +295,10 @@ Points marked X or listed in dead_points are verified non-interactive on this sc
 them again. Choose a different UI control, a hotkey, ask_decision, or stop.
 If a transition animation is still playing and menu icons are not visible yet, use wait instead \
 of clicking background; never repeat a click that returned to the previous screen or failed to \
-open the target panel (prefer a key_press hotkey when available).{hint_block}
+open the target panel (prefer a key_press hotkey when available).
+Once the current milestone's visible target or destination page is reached, return done \
+immediately; NEVER press f4/esc to jump back to the previous menu unless the current milestone \
+explicitly asks to return there.{hint_block}
 {coord_rules}
 key_press: key (one of {keys}); optional reason, expected_effect.{extra_lines}
 wait: duration_ms (integer 100..5000); optional reason.

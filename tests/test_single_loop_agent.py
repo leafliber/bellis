@@ -182,6 +182,7 @@ async def test_autonomous_session_consults_advisor_on_stuck_and_recovers() -> No
         s.model,
         PROFILE,
         advisor=advisor,
+        config=replace(CONFIG, max_frame_age_s=5.0),
         next_producer=next_prod,
         bind_executor=lambda ex: setattr(s, "executor", ex),
     )
@@ -210,6 +211,7 @@ async def test_autonomous_session_degrades_gracefully_when_advisor_fails() -> No
         s.model,
         PROFILE,
         advisor=advisor,
+        config=replace(CONFIG, max_frame_age_s=5.0),
         next_producer=next_prod,
         bind_executor=lambda ex: setattr(s, "executor", ex),
     )
@@ -335,6 +337,43 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
     )
     assert isinstance(out, ev.GoalStuck) and out.reason == "vlm_error"
     assert [p["trigger"] for p in adv_err.prompts] == ["start"]
+
+    # Model-output schema_error MUST escalate to Cloud Advisor (not abort the session),
+    # and Cloud Advisor retries once on transient network_error before succeeding!
+    s_schema = Session(
+        VlmError("schema_error", "bad", schema_issue="missing_required"),
+        VlmError("schema_error", "bad", schema_issue="missing_required"),
+        VlmError("schema_error", "bad", schema_issue="missing_required"),
+        DONE,
+    )
+    adv_recover = FakeAdvisor(
+        VlmError("network_error", "transient blip"),
+        {"observation": "start", "status": "continue", "plan": ["打开指南"]},
+        {"observation": "recovered", "status": "continue", "plan": ["完成"]},
+        {"observation": "all done", "status": "done", "evidence": "恢复并完成"},
+    )
+    runner_rec = AutonomousSession(
+        s_schema,
+        s_schema.frames,
+        s_schema.model,
+        PROFILE,
+        advisor=adv_recover,
+        config=replace(CONFIG, max_frame_age_s=5.0),
+        execution_config=FAST_EXEC,
+        next_producer=next_prod,
+        bind_executor=lambda ex: setattr(s_schema, "executor", ex),
+    )
+    out_rec = await runner_rec.run(
+        ev.GoalSet("rec-1", "日常", max_steps=4, timeout_s=30.0, continuous=True),
+        control=LoopControl(),
+    )
+    assert isinstance(out_rec, ev.GoalCompleted) and out_rec.evidence == "恢复并完成"
+    assert [p["trigger"] for p in adv_recover.prompts] == [
+        "start",
+        "start",
+        "stuck",
+        "next_milestone",
+    ]
 
     # Two consecutive 0-action done milestones must escalate to Cloud Advisor & emit LessonLearned.
     s_zero = Session(DONE, DONE)

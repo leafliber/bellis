@@ -37,7 +37,6 @@ from bellis_game.loop import (
 )
 from bellis_game.perception import EncodedFrame, VlmError, VlmJsonResult, load_game_profile
 from bellis_game.skills import (
-    DECISION_ALLOWED_KEYS,
     DECISION_REQUIRED_KEYS,
     ActionExecutor,
     ExecutionConfig,
@@ -105,7 +104,7 @@ class Model:
         )
         self.last_system_prompt = system_prompt
         assert image.media_type == "image/jpeg"
-        assert (required_keys, allowed_keys) == (DECISION_REQUIRED_KEYS, DECISION_ALLOWED_KEYS)
+        assert required_keys == DECISION_REQUIRED_KEYS and allowed_keys is None
         self.prompts.append(user_text)
         self.traces.append(trace_id)
         self.called.set()
@@ -403,7 +402,7 @@ async def test_transient_decision_errors_recover(bad: Answer, status: str, detai
     assert third == ActionRecord(3, 2, "", "none", detail, status)
     assert len(s.blocks) == 1 and (key.action, done.action) == ("key_press", "done")
     assert [json.loads(prompt)["history"] for prompt in s.model.prompts] == [
-        [r.to_prompt_dict() for r in s.records[:i] if r.status != "vlm_error"] for i in range(4)
+        [r.to_prompt_dict() for r in s.records[:i]] for i in range(4)
     ]
 
 

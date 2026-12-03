@@ -19,6 +19,7 @@ from bellis_game.skills import ExecutionStatus as Status
 from bellis_game.skills.actions import describe_input
 
 from . import events
+from . import guards as loop_guards
 from .events import (
     ActionRecord,
     ControlReleased,
@@ -32,9 +33,9 @@ from .events import LoopControl as LoopControl
 from .events import VoiceMonitor as VoiceMonitor
 from .events import build_system_prompt as build_system_prompt
 from .events import build_user_prompt as build_user_prompt
-from .guards import PendingClick, SessionGuards, StateLoopTracker, after_signature
 
 _EXECUTED = (Status.VERIFIED_CHANGED, Status.NO_VISUAL_CHANGE, Status.NO_NEW_FRAME)
+type _Observed = tuple[RingFrame, bytes, vision.EncodedFrame, vision.VlmJsonResult]
 
 
 class LoopCore(skills.ActionCore, Protocol):
@@ -55,7 +56,7 @@ class FastLoop:
         self, core: LoopCore, frames: skills.FrameReader, vlm: VisionModel,
         executor: skills.ActionExecutor, profile: vision.GameProfile, producer: Producer, *,
         config: LoopConfig | None = None, telemetry: JsonlTelemetry | None = None,
-        voice: VoiceMonitor | None = None, guards: SessionGuards | None = None,
+        voice: VoiceMonitor | None = None, guards: loop_guards.SessionGuards | None = None,
         on_step: Callable[[ActionRecord], None] | None = None,
         on_event: Callable[[events.DecisionEvent], None] | None = None,
         on_progress: Callable[[events.StepProgress], None] | None = None,
@@ -63,8 +64,8 @@ class FastLoop:
         self._core, self._frames, self._vlm = core, frames, vlm
         self._executor, self._profile, self._producer = executor, profile, producer
         self._config, self._voice = config or LoopConfig(), voice
-        self._guards = guards if guards is not None else SessionGuards()
-        self._pending: PendingClick | None = None
+        self._guards = guards if guards is not None else loop_guards.SessionGuards()
+        self._pending: loop_guards.PendingClick | None = None
         self._on_event, self._on_progress = on_event, on_progress
         self._telemetry, self._on_step = telemetry, on_step
         self._heartbeat: asyncio.Task[None] | None = None
@@ -235,13 +236,9 @@ class FastLoop:
         return prev
 
     async def _observe(
-        self,
-        goal: GoalSet,
-        step: int,
-        history: deque[ActionRecord],
-        system: str,
+        self, goal: GoalSet, step: int, history: deque[ActionRecord], system: str,
         session_context: dict[str, object] | None = None,
-    ) -> tuple[RingFrame, bytes, vision.EncodedFrame, vision.VlmJsonResult] | GoalStuck:
+    ) -> _Observed | GoalStuck:  # fmt: skip
         frame = await self._stable_frame()
         if frame is None:
             return self._stuck(goal, "no_fresh_frame", "no fresh capture")
@@ -266,7 +263,7 @@ class FastLoop:
         )  # fmt: skip
         result = await self._vlm.complete_json(
             system_prompt=system, user_text=prompt, image=image, trace_id=self._trace,
-            required_keys=skills.DECISION_REQUIRED_KEYS, allowed_keys=skills.DECISION_ALLOWED_KEYS,
+            required_keys=skills.DECISION_REQUIRED_KEYS, allowed_keys=None,
         )  # fmt: skip
         return frame, sig, image, result
 
@@ -277,14 +274,13 @@ class FastLoop:
         session_context: dict[str, object] | None = None,
     ) -> LoopOutcome | None:  # fmt: skip
         history: deque[ActionRecord] = (
-            shared_history
-            if shared_history is not None
+            shared_history if shared_history is not None
             else deque(maxlen=self._config.history_limit)
-        )
+        )  # fmt: skip
         errors = no_change = dead_blocks = 0
-        tracker = StateLoopTracker(same_screen_threshold=self._guards.same_screen_threshold)
-        voice_waited = False
-        first_input = True
+        thresh = self._guards.same_screen_threshold
+        tracker = loop_guards.StateLoopTracker(same_screen_threshold=thresh)
+        voice_waited, first_input = False, True
         scenes = events.SceneUpdates(self._on_event)
         system = build_system_prompt(self._profile, overlay_grid=self._config.overlay_grid)
         clock = asyncio.get_running_loop().time
@@ -334,7 +330,10 @@ class FastLoop:
                         detail = f"proposal:{str(exc)[:80]}"
                         attrs["error_detail"] = detail
                     record = ActionRecord(step, number, "", "none", detail, status)
-                    if isinstance(exc, skills.ProposalError):
+                    if (
+                        isinstance(exc, skills.ProposalError)
+                        or exc.code in ("schema_error", "invalid_json", "truncated")
+                    ):  # fmt: skip
                         history.append(record)
                     if self._on_step:
                         self._on_step(record)
@@ -345,6 +344,8 @@ class FastLoop:
                         return self._stuck(goal, status, detail)
                     continue
                 errors = 0
+                if decision.ignored_keys:
+                    attrs["ignored_keys"] = list(decision.ignored_keys)
                 if self._executor.control_released or control.cancelled or clock() >= deadline:
                     return None
                 scenes.observe(goal.goal_id, decision, step, number)
@@ -456,7 +457,7 @@ class FastLoop:
                     if status in _EXECUTED:
                         change_level = execution.change_level
                         attrs["change_level"] = change_level
-                        after_sig = after_signature(execution, self._frames, sig)
+                        after_sig = loop_guards.after_signature(execution, self._frames, sig)
                         if isinstance(proposal, skills.ClickProposal):
                             self._pending = self._guards.record_click_attempt(
                                 sig, after_sig, proposal.nx, proposal.ny, proposal.target,
@@ -464,8 +465,10 @@ class FastLoop:
                                 expected_effect=expected_effect,
                             )  # fmt: skip
                         reason = tracker.observe_transition(
-                            sig, after_sig, action=action, status=status, change_level=change_level
-                        )
+                            sig, after_sig, action=action, status=status,
+                            change_level=change_level,
+                            action_key=loop_guards.action_fingerprint(proposal),
+                        )  # fmt: skip
                         if reason and terminal is None:
                             terminal = self._stuck(goal, reason, summary)
                 if status == "resolved" or change_level == "major":

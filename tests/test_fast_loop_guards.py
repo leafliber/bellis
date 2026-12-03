@@ -13,9 +13,15 @@ from bellis_game.io import RingFrame
 from bellis_game.io import protocol as rpc
 from bellis_game.loop import ActionRecord, FastLoop, GoalCompleted, GoalStuck, StepProgress
 from bellis_game.loop import session as game_session
-from bellis_game.loop.guards import SessionGuards, StateLoopTracker
+from bellis_game.loop.guards import SessionGuards, StateLoopTracker, action_fingerprint
 from bellis_game.perception import FrameMarker, encode_frame, frame_signature, signature_distance
-from bellis_game.skills import ExecutionStatus, ProposalError, parse_agent_decision
+from bellis_game.skills import (
+    ClickProposal,
+    ExecutionStatus,
+    KeyProposal,
+    ProposalError,
+    parse_agent_decision,
+)
 from PIL import Image
 from test_fast_loop import CLICK, DONE, GOAL, KEY, PRODUCER, PROFILE, Frames, Model, Session
 from test_skills import HOLD, setup_executor
@@ -186,6 +192,75 @@ def test_state_loop_tracker_detects_periods_2_to_4(period: int) -> None:
             before, after, action="click", status="verified_changed", change_level="major"
         )
     assert result == "state_loop"
+
+
+def test_action_loop_detects_cycles_under_shifting_3d_backgrounds_without_false_positives() -> None:
+    # Shifting 3D signatures (distance > threshold every step) never trigger pixel state_loop,
+    # yet action-sequence cycle detection catches esc/f4 (period 2) and click/f4/f4 (period 3).
+    t2 = StateLoopTracker()
+    out = None
+    for i, key in enumerate(["key:esc", "key:f4", "key:esc", "key:f4"]):
+        out = t2.observe_transition(
+            bytes([i * 30]),
+            bytes([i * 30 + 15]),
+            action="key_press",
+            status="verified_changed",
+            change_level="major",
+            action_key=key,
+        )
+    assert out == "action_loop"
+
+    t3 = StateLoopTracker()
+    clicks = [
+        action_fingerprint(ClickProposal(0.21, 0.775, "go")),
+        action_fingerprint(KeyProposal("f4")),
+        action_fingerprint(KeyProposal("f4")),
+        action_fingerprint(ClickProposal(0.21, 0.77, "go")),
+        action_fingerprint(KeyProposal("f4")),
+        action_fingerprint(KeyProposal("f4")),
+    ]
+    out3 = None
+    for i, ak in enumerate(clicks):
+        out3 = t3.observe_transition(
+            bytes([i * 35 % 250]),
+            bytes([(i * 35 + 20) % 250]),
+            action="click" if isinstance(ak, tuple) else "key_press",
+            status="verified_changed",
+            change_level="major",
+            action_key=ak,
+        )
+    assert out3 == "action_loop"
+
+    # Menu-toggle spam (4x f4) triggers action_loop, while dialogue space/movement hold_key do not.
+    t_spam = StateLoopTracker()
+    results = [
+        t_spam.observe_transition(
+            bytes([i * 40]),
+            bytes([i * 40 + 20]),
+            action="key_press",
+            status="verified_changed",
+            change_level="major",
+            action_key="key:f4",
+        )
+        for i in range(4)
+    ]
+    assert results == [None, None, None, "action_loop"]
+
+    t_ok = StateLoopTracker()
+    for ak in ("key:space", "hold:w", "scroll:down"):
+        t_ok = StateLoopTracker()
+        for i in range(5):
+            assert (
+                t_ok.observe_transition(
+                    bytes([i * 40]),
+                    bytes([i * 40 + 20]),
+                    action="key_press",
+                    status="verified_changed",
+                    change_level="major",
+                    action_key=ak,
+                )
+                is None
+            )
 
 
 class HoverSession(Session):
