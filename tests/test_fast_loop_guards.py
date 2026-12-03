@@ -209,6 +209,7 @@ def test_action_loop_detects_cycles_under_shifting_3d_backgrounds_without_false_
             action_key=key,
         )
     assert out == "action_loop"
+    assert t2.last_loop == "key:esc -> key:f4"
 
     t3 = StateLoopTracker()
     clicks = [
@@ -229,7 +230,7 @@ def test_action_loop_detects_cycles_under_shifting_3d_backgrounds_without_false_
             change_level="major",
             action_key=ak,
         )
-    assert out3 == "action_loop"
+    assert out3 == "action_loop" and t3.last_loop == "click(0.21,0.77) -> key:f4 -> key:f4"
 
     # Menu-toggle spam (4x f4) triggers action_loop, while dialogue space/movement hold_key do not.
     t_spam = StateLoopTracker()

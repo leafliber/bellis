@@ -40,6 +40,10 @@ def _same_action(a: ActionKey, b: ActionKey) -> bool:
     return a == b
 
 
+def _format_action(key: ActionKey) -> str:
+    return f"{key[0]}({key[1]:.2f},{key[2]:.2f})" if isinstance(key, tuple) else key
+
+
 def after_signature(outcome: ExecutionOutcome, frames: FrameReader, before_sig: bytes) -> bytes:
     frame = outcome.after_frame
     if frame is None:
@@ -202,6 +206,7 @@ class StateLoopTracker:
         self.no_progress = 0
         self._states: deque[bytes] = deque(maxlen=12)
         self._actions: deque[ActionKey] = deque(maxlen=12)
+        self.last_loop = ""
 
     def _detect_action_loop(self, action_key: ActionKey) -> bool:
         if not action_key:
@@ -214,6 +219,7 @@ class StateLoopTracker:
             and actions[-1] in _MENU_TOGGLE_KEYS
             and all(item == actions[-1] for item in actions[-4:])
         ):
+            self.last_loop = f"{actions[-1]} x4"
             return True
         for period in (2, 3, 4):
             if len(actions) < period * 2:
@@ -223,6 +229,7 @@ class StateLoopTracker:
             if all(_same_action(a, b) for a, b in zip(first, second, strict=True)) and any(
                 not _same_action(first[0], item) for item in first[1:]
             ):
+                self.last_loop = " -> ".join(_format_action(item) for item in second)
                 return True
         return False
 
@@ -236,6 +243,7 @@ class StateLoopTracker:
         change_level: str,
         action_key: ActionKey = "",
     ) -> str | None:
+        self.last_loop = ""
         if action in ("wait", "resolved") or status == "resolved":
             return None
         threshold = self.same_screen_threshold

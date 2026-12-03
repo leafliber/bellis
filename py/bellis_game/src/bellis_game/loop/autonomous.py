@@ -24,9 +24,6 @@ from .events import ActionRecord, LoopConfig, LoopControl, StepProgress
 from .guards import SessionGuards
 
 ADVISOR_REQUIRED_KEYS = frozenset({"observation", "status"})
-ADVISOR_ALLOWED_KEYS = frozenset(
-    {"observation", "status", "plan", "avoid", "lesson", "evidence", "reason"}
-)
 _UNRECOVERABLE_STUCK = frozenset(
     {"cancelled", "no_fresh_frame", "decision_unavailable", "rejected", "loop_error"}
 )
@@ -181,8 +178,9 @@ def _advisor_system_prompt(profile: vision.GameProfile) -> str:
         "Make each plan item end at ONE clear visible target state (e.g. 'click Go on card X to "
         "enter the activity', then next item 'complete/start the activity on that screen'); "
         "never combine entering a page and pressing f4 to return into the same plan item.\n"
-        "When you verify a reusable UI/navigation rule for this game (NOT temporary progress), "
-        'optionally include "lesson": {"content":"<=120 chars","kind":"tip"|"avoid"}.'
+        "When you verify a NEW reusable UI/navigation rule not already in operator_hints "
+        '(NOT temporary progress), optionally include "lesson": '
+        '{"content":"<=120 chars","kind":"tip"|"avoid"}.'
         f"{hint}\n"
         "Output ONLY one JSON object:\n"
         '- Continue: {"observation":"...","status":"continue","plan":["step 1","step 2"],'
@@ -362,9 +360,14 @@ class AutonomousSession:
             )
             if adv is None:
                 return None
-            if adv.lesson is not None and self._on_event is not None:
-                with suppress(Exception):
-                    self._on_event(ev.LessonLearned(goal.goal_id, adv.lesson[0], adv.lesson[1]))
+            if adv.lesson is not None:
+                text, kind = adv.lesson
+                notebook.add_constraints(
+                    hints=(text,) if kind == "tip" else (), avoid=(text,) if kind == "avoid" else ()
+                )
+                if self._on_event is not None:
+                    with suppress(Exception):
+                        self._on_event(ev.LessonLearned(goal.goal_id, text, kind))
             if adv.status == "done":
                 return ev.GoalCompleted(
                     goal.goal_id, adv.evidence or "objective complete", total_steps, last_frame

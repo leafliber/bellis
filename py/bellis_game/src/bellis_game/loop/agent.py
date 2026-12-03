@@ -470,7 +470,7 @@ class FastLoop:
                             action_key=loop_guards.action_fingerprint(proposal),
                         )  # fmt: skip
                         if reason and terminal is None:
-                            terminal = self._stuck(goal, reason, summary)
+                            terminal = self._stuck(goal, reason, tracker.last_loop or summary)
                 if status == "resolved" or change_level == "major":
                     dead_blocks = 0
                 record = ActionRecord(

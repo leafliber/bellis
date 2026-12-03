@@ -409,6 +409,7 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
     assert [p["trigger"] for p in adv_zero.prompts] == ["start", "stuck"]
     assert "zero-action" in adv_zero.prompts[1]["stuck_reason"]
     assert ev.LessonLearned("zero-1", "按 f4 可直接打开指南界面", "tip") in emitted
+    assert "按 f4 可直接打开指南界面" in json.loads(s_zero.model.prompts[0])["hints"]
     assert any(p.action == "plan" and "第一步 → 第二步 → 第三步" in p.summary for p in progress)
 
 
