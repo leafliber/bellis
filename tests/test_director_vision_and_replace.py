@@ -482,3 +482,33 @@ async def test_correction_arriving_while_dispatch_waits(studio: Studio) -> None:
     finally:
         release.set()
         await peer.close()
+
+
+async def test_director_turn_telemetry_uses_highlight_trigger(tmp_path: Path) -> None:
+    tel_path = tmp_path / "director.jsonl"
+    model = TurnModel()
+    model.answers.append({"action": "silence", "reason": "highlight"})
+    cfg = HostConfig(
+        db_path=tmp_path / "h.sqlite3",
+        stage=StageConfig(port=0),
+        console=ConsoleConfig(port=0),
+        telemetry_path=tel_path,
+        enable_obs=False,
+        enable_watchdog=False,
+        director=DirectorConfig(batch_window_s=0.05),
+    )
+    app = HostApp(cfg, tts=Voice(), llm=model)
+    await app.start()
+    try:
+        app.safety.start_live()
+        app.director.submit_game_event(ev.HighlightObserved("g1", "波次 10/24", 1, 10))
+        res = await app.director.run_once()
+        assert res.action == "silence"
+    finally:
+        await app.close()
+    spans = [json.loads(line) for line in tel_path.read_text(encoding="utf-8").splitlines()]
+    first_tok = [s for s in spans if s["span"] == "director.first_token"]
+    turns = [s for s in spans if s["span"] == "director.turn"]
+    assert first_tok and turns
+    assert first_tok[-1]["attrs"]["trigger"] == "highlight"
+    assert turns[-1]["attrs"]["trigger"] == "highlight"

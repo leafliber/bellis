@@ -272,6 +272,13 @@ class StateLoopTracker:
         ):
             self.last_loop = f"{actions[-1]} x4"
             return True
+        if (
+            len(actions) >= 3
+            and isinstance(actions[-1], tuple)
+            and all(_same_action(item, actions[-1]) for item in actions[-3:])
+        ):
+            self.last_loop = f"{_format_action(actions[-1])} x3"
+            return True
         for period in (2, 3, 4):
             if len(actions) < period * 2:
                 continue

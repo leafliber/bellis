@@ -243,6 +243,8 @@ class SlowDirector:
             gid = self.game.link.snapshot().game_id if self.game else None
             events = tuple(e for game_id, e in self._game_events if gid is None or game_id == gid)
             self._game_events.clear()
+        if dllm.is_highlight_only(events, has_danmaku=bool(candidates), trigger=trigger):
+            trigger = "highlight"
         token = current_trace_id.set(trace_id)
         try:
             result = await self._run_turn(trigger, cancel, candidates, events, trace_id)
@@ -300,8 +302,6 @@ class SlowDirector:
         events: tuple[FastEvent, ...],
         trace_id: str,
     ) -> DirectorResult:
-        if dllm.is_highlight_only(events, has_danmaku=bool(candidates), trigger=trigger):
-            trigger = "highlight"
         if trigger == "highlight" or any(self._is_commentary_event(e) for e in events):
             self._last_commentary_at = time.monotonic()
         votes = self.audience.active_vote(), self.audience.last_ended_vote()

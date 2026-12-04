@@ -212,9 +212,11 @@ def advisor_system_prompt(profile: vision.GameProfile) -> str:
         "external browser/webview actions.\n"
         "Review the current screenshot, overall objective, completed milestones, failed attempts, "
         "operator hints, dead points, and recent actions.\n"
-        "CRITICAL: Never repeat tasks already listed in completed. On stuck/loop triggers, "
-        "diagnose why the previous approach failed and propose a DIFFERENT concrete strategy "
-        "(e.g. press esc to exit a dead-end menu, use a hotkey, or switch to another task).\n"
+        "CRITICAL: Never repeat tasks already listed in completed. Before extending a plan, check "
+        "completed and the current screenshot: if the overall objective is already satisfied, "
+        'return status="done" immediately instead of restarting a finished loop. On stuck/loop '
+        "triggers, diagnose why the previous approach failed and propose a DIFFERENT concrete "
+        "strategy (e.g. press esc to exit a dead-end menu, use a hotkey, or switch tasks).\n"
         "Make each plan item end at ONE clear visible target state; never combine entering a "
         "page and pressing f4 to return into the same plan item.\n"
         "Optional 1-step rescue: when stuck or on a tricky screen, you MAY include "
@@ -288,7 +290,7 @@ async def consult_advisor(
             decision = parse_advisor_decision(res.data)
             break
         except vision.VlmError as exc:
-            if attempt == 0 and exc.code in ("network_error", "timeout", "http_error"):
+            if attempt == 0 and exc.code in ("network_error", "http_error"):
                 await asyncio.sleep(0.25)
                 continue
             decision = None
@@ -416,6 +418,13 @@ class ContinuousState:
         self.milestone_steps = self.milestone_actions = 0
         return "need_advisor" if stuck.reason == "need_advisor" else "stuck"
 
+    def note_replan(self, prev_milestone: str, stuck_reason: str) -> None:
+        if (
+            stuck_reason.startswith(("max_steps_exceeded:", "wait_limit:"))
+            and self.notebook.active_milestone() != prev_milestone
+        ):
+            self.consecutive_stuck = 0
+
     def resolve_terminal(
         self,
         goal: ev.GoalSet,
@@ -464,6 +473,7 @@ async def run_advisor_turn(
     on_lesson: Callable[[ev.LessonLearned], None] | None = None,
     on_plan: Callable[[str, str], None] | None = None,
 ) -> tuple[ev.GoalCompleted | ev.GoalStuck | None, skills.AgentDecision | None, bool]:
+    prev_milestone = cont.notebook.active_milestone()
     adv = await consult_advisor(
         advisor, profile, frame, cont.notebook, history, trigger=trigger,
         stuck_reason=stuck_reason, dead_points=dead_points,
@@ -475,6 +485,7 @@ async def run_advisor_turn(
         goal, adv, cont.notebook, steps=steps, last_frame=frame.frame_number, on_lesson=on_lesson
     ):
         return out, None, False
+    cont.note_replan(prev_milestone, stuck_reason)
     if on_plan is not None:
         on_plan(" → ".join(adv.plan), adv.observation)
     return None, adv.next_action, True

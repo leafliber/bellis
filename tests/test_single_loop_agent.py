@@ -14,6 +14,7 @@ from bellis_common import agent_events as ev
 from bellis_common import launcher
 from bellis_common.llm import default_llm_config
 from bellis_common.telemetry import JsonlTelemetry
+from bellis_game.io import protocol as rpc
 from bellis_game.loop import (
     FastLoop,
     GameSession,
@@ -571,3 +572,68 @@ async def test_reset_history_store_console_api_and_cli_preserves_audit_and_token
         assert len(app2.game_knowledge.list_recent()) == 1
     finally:
         await app2.close()
+
+
+async def test_continuous_waits_checkpoint_reset_and_advisor_no_timeout_retry() -> None:
+    # 1) Long waits (e.g. auto-battle) must not burn per_milestone_steps (4); 6 waits + DONE works.
+    s_wait = Session(WAIT, WAIT, WAIT, WAIT, WAIT, WAIT, DONE)
+    adv_wait = FakeAdvisor(
+        {"observation": "combat", "status": "continue", "plan": ["等待自动战斗结束"]},
+        {"observation": "victory", "status": "done", "evidence": "战斗结束"},
+    )
+    loop_w = FastLoop(
+        s_wait, s_wait.frames, s_wait.model, s_wait.executor, PROFILE, PRODUCER,
+        advisor=adv_wait, config=replace(CONFIG, max_frame_age_s=10.0),
+        per_milestone_steps=4, max_consecutive_stuck=1,
+    )  # fmt: skip
+    out_w = await loop_w.run_goal(
+        ev.GoalSet("wait-1", "刷副本", max_steps=6, timeout_s=30.0, continuous=True),
+        control=LoopControl(),
+    )
+    assert isinstance(out_w, ev.GoalCompleted)
+    assert [p["trigger"] for p in adv_wait.prompts] == ["start", "next_milestone"]
+
+    # 2) Budget checkpoint replanning to a NEW milestone resets consecutive_stuck so a later real
+    # stuck still consults Advisor instead of aborting early.
+    class ProgressSession(Session):
+        async def submit_action_block(self, block: rpc.ActionBlock) -> rpc.ActionSubmitResult:
+            res = await super().submit_action_block(block)
+            assert self.frames.frame is not None
+            val = (block.seq * 29) % 250
+            self.frames.frame = replace(self.frames.frame, pixels=bytes([val] * 128))
+            return res
+
+    space: dict[str, object] = {"action": "key_press", "key": "space"}
+    s_prog = ProgressSession(space, space, space, space, space, space, space, space, DONE)
+    adv_prog = FakeAdvisor(
+        {"observation": "s0", "status": "continue", "plan": ["阶段一"]},
+        {"observation": "s1", "status": "continue", "plan": ["阶段二"]},
+        {"observation": "s2", "status": "continue", "plan": ["阶段三"]},
+        {"observation": "done", "status": "done", "evidence": "全部完成"},
+    )
+    loop_p = FastLoop(
+        s_prog, s_prog.frames, s_prog.model, s_prog.executor, PROFILE, PRODUCER,
+        advisor=adv_prog, config=CONFIG, per_milestone_steps=4, max_consecutive_stuck=1,
+    )  # fmt: skip
+    out_p = await loop_p.run_goal(
+        ev.GoalSet("prog-1", "多阶段推进", max_steps=6, timeout_s=30.0, continuous=True),
+        control=LoopControl(),
+    )
+    assert isinstance(out_p, ev.GoalCompleted) and out_p.evidence == "全部完成"
+    assert [p["trigger"] for p in adv_prog.prompts] == ["start", "stuck", "stuck", "next_milestone"]
+    assert "max_steps_exceeded" in adv_prog.prompts[1]["stuck_reason"]
+    assert "max_steps_exceeded" in adv_prog.prompts[2]["stuck_reason"]
+
+    # 3) Advisor timeout must NOT trigger an immediate 2nd 30s retry (falls back after 1 attempt).
+    s_to = Session(DONE)
+    adv_to = FakeAdvisor(VlmError("timeout", "slow cloud"))
+    loop_to = FastLoop(
+        s_to, s_to.frames, s_to.model, s_to.executor, PROFILE, PRODUCER,
+        advisor=adv_to, config=CONFIG,
+    )  # fmt: skip
+    out_to = await loop_to.run_goal(
+        ev.GoalSet("to-1", "单步", max_steps=1, timeout_s=30.0, continuous=True),
+        control=LoopControl(),
+    )
+    assert isinstance(out_to, ev.GoalCompleted)
+    assert len(adv_to.prompts) == 1

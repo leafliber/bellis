@@ -567,3 +567,57 @@ async def test_unknown_intent_blocks_permit_arm_and_focus_wait(
         app.safety.resolve_unknown_intent(record.id, IntentState.FAILED, note="stopped")
         token = await app.game_permit.arm_input()
         assert token >= 1 and app.game_permit.armed
+
+
+async def test_latched_hook_lost_and_pending_arm_failure_prevent_retry_storm(
+    running: tuple[HostApp, Browser],
+) -> None:
+    app, browser = running
+    game = app.game_permit
+    app.safety.start_live()
+    cap, aud = permit.CaptureState.CAPTURING, permit.CaptureState.IDLE
+    lease = permit.LeaseStatus.REVOKED
+    async with pipe(game) as peer, agent_peer(app):
+        await start_capture(peer, game)
+        renew = respond(peer, PermitMethods.LEASE_RENEW)
+        respond(peer, PermitMethods.LEASE_REVOKE)
+        respond(peer, PermitMethods.INPUT_STOP, release_id=None)
+        token = await game.arm_input()
+        released(peer, ReleaseReason.HOOK_LOST, ReleaseVerification.VERIFIED, token, release_id=5)
+        await until(lambda: app.safety.snapshot().mode == HostMode.EMERGENCY_STOP)
+        app.safety.clear_emergency()
+        app.safety.start_live()
+        renew.reset_mock()
+
+        with pytest.raises(SafetyError, match="realtime_core_fault_restart_required"):
+            await game.arm_input()
+        with pytest.raises(SafetyError, match="realtime_core_fault_restart_required"):
+            await game.request_arm(wait_for_focus=True)
+        code, body = await browser.api("/api/game/arm", {"wait_for_focus": True})
+        assert code == 409 and body["reason"] == "realtime_core_fault_restart_required"
+        assert not game.snapshot().arm_pending and renew.call_count == 0
+
+    # Reconnect clears latched fault; if pending focus-arm is refused by core, arm_pending clears
+    # immediately so subsequent health ticks do not loop on permit_grant_failed.
+    async with pipe(game) as peer:
+        calls = 0
+
+        def refuse(_: object) -> object:
+            nonlocal calls
+            calls += 1
+            raise channel.RpcError(-32001, "lease refused")
+
+        peer.handle(PermitMethods.LEASE_RENEW, refuse)
+        respond(peer, PermitMethods.LEASE_REVOKE)
+        await start_capture(peer, game)
+        status, _ = await game.request_arm(wait_for_focus=True, settle_s=2.0)
+        assert status == "waiting_focus" and game.snapshot().arm_pending
+        for seq in (10, 11, 12):
+            peer.notify(
+                PermitMethods.HEALTH,
+                permit.HealthParams(
+                    seq, cap, aud, False, None, None, None, lease, 0, True, 3000
+                ).to_dict(),
+            )
+            await asyncio.sleep(0.05)
+        assert calls == 1 and not game.snapshot().arm_pending

@@ -204,7 +204,17 @@ DECISION_REQUIRED_KEYS = frozenset({"observation", "action"})
 _ACTION_FIELDS = {
     "click": {"nx", "ny", "x", "y", "bbox_2d", "target", "expected_effect", "reason"},
     "key_press": {"key", "target", "reason", "expected_effect"},
-    "scroll": {"nx", "ny", "x", "y", "notches", "target", "expected_effect", "reason"},
+    "scroll": {
+        "nx",
+        "ny",
+        "x",
+        "y",
+        "bbox_2d",
+        "notches",
+        "target",
+        "expected_effect",
+        "reason",
+    },
     "hold_key": {"key", "duration_ms", "target", "reason", "expected_effect"},
     "wait": {"duration_ms", "reason", "expected_effect"},
     "ask_decision": {"question", "options", "reason"},
@@ -276,7 +286,7 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
         case "scroll":
             optional("reason")
             notches = _whole_int(raw.get("notches"), "notches")
-            nx, ny = _extract_point(raw, allow_bbox=False)
+            nx, ny = _extract_point(raw, allow_bbox=True)
             proposal = ScrollProposal(
                 nx,
                 ny,

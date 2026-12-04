@@ -247,6 +247,22 @@ def test_action_loop_detects_cycles_under_shifting_3d_backgrounds_without_false_
     ]
     assert results == [None, None, None, "action_loop"]
 
+    # Repeated near-identical clicks (3x within 0.04) under 3D backgrounds trigger action_loop.
+    t_click = StateLoopTracker()
+    click_results = [
+        t_click.observe_transition(
+            bytes([i * 40]),
+            bytes([i * 40 + 20]),
+            action="click",
+            status="verified_changed",
+            change_level="major",
+            action_key=action_fingerprint(ClickProposal(0.67 + i * 0.01, 0.83, "slider")),
+        )
+        for i in range(3)
+    ]
+    assert click_results == [None, None, "action_loop"]
+    assert t_click.last_loop == "click(0.69,0.83) x3"
+
     t_ok = StateLoopTracker()
     for ak in ("key:space", "hold:w", "scroll:down"):
         t_ok = StateLoopTracker()

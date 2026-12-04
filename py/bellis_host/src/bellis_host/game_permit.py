@@ -146,6 +146,12 @@ class HostGamePermit:
             await self.close()
             raise
 
+    def _core_fault_latched(self) -> bool:
+        rel = self._last_release
+        return rel is not None and (
+            rel.reason == ReleaseReason.HOOK_LOST or rel.verification in permit.FATAL_VERIFICATIONS
+        )
+
     async def arm_input(self, *, actor: str = "operator") -> int:
         if not isinstance(actor, str) or not actor.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("actor must be non-empty")
@@ -158,6 +164,8 @@ class HostGamePermit:
                 raise SafetyError("arming game input requires LIVE")
             if self._safety.has_unknown_intents():
                 raise SafetyError("unresolved_unknown_intents")
+            if self._core_fault_latched():
+                raise SafetyError("realtime_core_fault_restart_required")
             if self._stop and not self._stop.done():
                 raise SafetyError("input stop is awaiting verification")
             if self.armed and self.active_token is not None:
@@ -197,6 +205,8 @@ class HostGamePermit:
             raise SafetyError("arming game input requires LIVE")
         if self._safety.has_unknown_intents():
             raise SafetyError("unresolved_unknown_intents")
+        if self._core_fault_latched():
+            raise SafetyError("realtime_core_fault_restart_required")
         if self._stop and not self._stop.done():
             raise SafetyError("input stop is awaiting verification")
         if self.armed and self.active_token is not None:
@@ -408,11 +418,11 @@ class HostGamePermit:
         rel = self._last_release
         if rel is None:
             return True
-        if rel.verification == permit.ReleaseVerification.UNVERIFIED:
+        if self._core_fault_latched() or rel.verification == permit.ReleaseVerification.UNVERIFIED:
             return False
         if self._arm_pending:
             return True
-        return rel.verification not in permit.FATAL_VERIFICATIONS and rel.reason not in _EMERGENCIES
+        return rel.reason not in _EMERGENCIES
 
     def _maybe_auto_resume(self) -> None:
         if not self._can_auto_resume():
@@ -424,11 +434,14 @@ class HostGamePermit:
         if not self._can_auto_resume():
             return
         actor = "operator_focus_arm" if self._arm_pending else "operator_auto_resume"
-        with suppress(SafetyError, *_RPC_ERRORS):
+        try:
             await self.arm_input(actor=actor)
-            if self.armed and self._on_auto_resumed is not None:
-                with suppress(Exception):
-                    self._on_auto_resumed()
+        except (SafetyError, *_RPC_ERRORS):
+            self._arm_pending = False
+            return
+        if self.armed and self._on_auto_resumed is not None:
+            with suppress(Exception):
+                self._on_auto_resumed()
 
     def snapshot(self) -> GamePermitSnapshot:
         health, rel = self._health, self._last_release

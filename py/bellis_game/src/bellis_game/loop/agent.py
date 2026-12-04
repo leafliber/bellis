@@ -271,7 +271,7 @@ class FastLoop:
             if self._notebook is not None else None
         )  # fmt: skip
         history: deque[events.ActionRecord] = deque(maxlen=self._config.history_limit)
-        errors = no_change = dead_blocks = 0
+        errors = no_change = dead_blocks = waits = 0
         tracker = loop_guards.StateLoopTracker(
             same_screen_threshold=self._guards.same_screen_threshold
         )
@@ -298,9 +298,7 @@ class FastLoop:
                 cont and self._pending_rescue is None
                 and cont.milestone_steps >= cont.per_milestone_steps
             ):  # fmt: skip
-                terminal = self._stuck(
-                    goal, "max_steps_exceeded", "milestone step budget exhausted"
-                )
+                terminal = self._stuck(goal, "max_steps_exceeded", "milestone steps exhausted")
             else:
                 step, start = self._steps + 1, perf_counter()
                 prompt_step = cont.milestone_steps + 1 if cont else step
@@ -346,7 +344,7 @@ class FastLoop:
                             attrs["advisor_rescue"] = True
                         else:
                             errors = 0
-                            if cont:
+                            if cont and not isinstance(decision.proposal, skills.WaitProposal):
                                 cont.milestone_steps += 1
                             if decision.ignored_keys:
                                 attrs["ignored_keys"] = list(decision.ignored_keys)
@@ -424,14 +422,13 @@ class FastLoop:
                                 status = "paused" if control.paused else "voice_wait"
                                 continue
                             if not is_wait:
-                                voice_waited = False
+                                voice_waited, waits = False, 0
                             on_act = partial(self._progress, prompt_goal, prompt_step, "acting")
-                            run_coro = loop_guards.run_proposal_step(
+                            res_step = await loop_guards.run_proposal_step(
                                 self._executor, self._guards, tracker, self._frames, sig, proposal,
                                 frame, transform, attrs=attrs, on_acting=on_act,
                                 no_change=no_change, max_no_change=self._config.max_no_change,
                             )  # fmt: skip
-                            res_step = await run_coro
                             action, summary, expected_effect, execution = res_step[:4]
                             self._pending, no_change, stuck_info = res_step[4:]
                             status = execution.status
@@ -445,12 +442,15 @@ class FastLoop:
                                 )  # fmt: skip
                                 first_input = False
                             if status == Status.CONTROL_RELEASED:
-                                rel = execution.release or self._executor.last_release
-                                assert rel is not None
+                                assert (rel := execution.release or self._executor.last_release)
                                 return ControlReleased(
                                     goal.goal_id, rel.reason, rel.verification, step
                                 )
-                            if cont:
+                            if is_wait:
+                                waits += 1
+                                if cont and waits >= 12 and stuck_info is None:
+                                    stuck_info = ("wait_limit", "extended wait without completion")
+                            elif cont:
                                 cont.milestone_actions += 1
                             if stuck_info is not None:
                                 terminal = self._stuck(goal, *stuck_info)
@@ -481,16 +481,16 @@ class FastLoop:
                     has_advisor=self._advisor is not None, on_milestone=on_milestone,
                 )  # fmt: skip
                 if reset:
-                    errors = no_change = dead_blocks = 0
+                    errors = no_change = dead_blocks = waits = 0
                 if final is not None:
                     return final
-                if adv_req is not None:
-                    adv_coro = self._advise(
+                if adv_req is not None and (
+                    out := await self._advise(
                         goal, cont, history, tracker, control,
                         trigger=adv_req[0], stuck_reason=adv_req[1],
-                    )  # fmt: skip
-                    if out := await adv_coro:
-                        return out
+                    )
+                ):  # fmt: skip
+                    return out
         if cont is not None:
             return GoalCompleted(
                 goal.goal_id, "milestones completed", self._steps, self._last_frame or 0

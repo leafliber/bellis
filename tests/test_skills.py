@@ -193,6 +193,16 @@ def test_thousand_scale_coordinates_and_whole_float_durations() -> None:
         }
     )
     assert sc.proposal == ScrollProposal(0.5, 0.5, -3, "items")
+    sc_box = parse_agent_decision(
+        {
+            "observation": "list",
+            "action": "scroll",
+            "bbox_2d": [300, 400, 500, 600],
+            "notches": -2,
+            "target": "items",
+        }
+    )
+    assert sc_box.proposal == ScrollProposal(0.4, 0.5, -2, "items")
     wt = parse_agent_decision({"observation": "anim", "action": "wait", "duration_ms": 2000.0})
     assert wt.proposal == WaitProposal(2000)
     hd = parse_agent_decision(
