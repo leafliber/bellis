@@ -222,13 +222,21 @@ class GameController:
         return await self.dispatch(command, source=source, holder=holder)
 
     def set_objective(
-        self, description: str, *, auto_continue: bool = True, max_auto_steps: int = 12
+        self,
+        description: str,
+        *,
+        auto_continue: bool = True,
+        max_auto_steps: int = 12,
+        autonomous: bool = False,
     ) -> SessionObjective:
         self._paused_for_takeover = False
         self._auto_play_on_arm = False
         self._emergency_halted = False
         self._objective = SessionObjective(
-            description.strip(), auto_continue=auto_continue, max_auto_steps=max_auto_steps
+            description.strip(),
+            auto_continue=auto_continue,
+            max_auto_steps=max_auto_steps,
+            autonomous=autonomous,
         )
         return self._objective
 

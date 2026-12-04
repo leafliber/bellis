@@ -424,9 +424,10 @@ def emit_progress(
     observation: str = "",
 ) -> None:
     if on_progress is not None:
+        s_lim, o_lim = (4096, 2048) if action == "agenda" else (120, 140)
         ev = StepProgress(
             goal.goal_id, step, goal.max_steps, phase,
-            action, summary[:120], status, observation[:140],
+            action, summary[:s_lim], status, observation[:o_lim],
         )  # fmt: skip
         with suppress(Exception):
             on_progress(ev)

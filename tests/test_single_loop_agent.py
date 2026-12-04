@@ -23,7 +23,13 @@ from bellis_game.loop import (
     SessionNotebook,
 )
 from bellis_game.loop.advisor import parse_advisor_decision
-from bellis_game.perception import EncodedFrame, VlmClient, VlmError, VlmJsonResult
+from bellis_game.perception import (
+    AgendaActivity,
+    EncodedFrame,
+    VlmClient,
+    VlmError,
+    VlmJsonResult,
+)
 from bellis_game.skills import ClickProposal, KeyProposal
 from bellis_host import ConsoleConfig, DirectorConfig, HostApp, HostConfig, HostStore, StageConfig
 from test_director_vision_and_replace import TurnModel, login
@@ -637,3 +643,117 @@ async def test_continuous_waits_checkpoint_reset_and_advisor_no_timeout_retry() 
     )
     assert isinstance(out_to, ev.GoalCompleted)
     assert len(adv_to.prompts) == 1
+
+
+async def test_autonomous_agenda_facts_skip_isolation_and_host_sync(tmp_path: Path) -> None:
+    from bellis_host.director_llm import build_messages
+    from bellis_host.game_knowledge import AUTONOMOUS_OBJECTIVE_DESC
+
+    activities = (
+        AgendaActivity("daily", "每日实训", "完成每日实训", done_when="500/500"),
+        AgendaActivity("stamina", "清理体力", "消耗体力"),
+        AgendaActivity("quest", "任务探索", "推进当前任务", repeatable=True),
+    )
+    goal = ev.GoalSet(
+        "auto-1", AUTONOMOUS_OBJECTIVE_DESC, max_steps=1, continuous=True, autonomous=True
+    )
+    nb = SessionNotebook.from_goal(goal, agenda=activities)
+    act = nb.active_activity()
+    assert act is not None and act.id == "daily"
+    assert nb.update_facts({"每日活跃度": "500/500", "体力": "20/300"})
+    assert nb.update_facts({"体力": None}) and nb.facts == {"每日活跃度": "500/500"}
+
+    # End-to-end autonomous FastLoop:
+    # 1) Start on daily -> DONE -> advisor marks daily done + updates facts -> moves to stamina
+    # 2) Stamina hits 2 consecutive stucks (> max_consecutive_stuck=1) -> skipped cleanly to quest
+    # 3) Repeatable quest completes a round and reactivates itself; then advisor stops cleanly.
+    prof = replace(PROFILE, agenda=activities)
+    s_auto = Session(
+        KEY,
+        DONE,
+        {"action": "stop", "reason": "need_advisor"},
+        {"action": "stop", "reason": "need_advisor"},
+        KEY,
+        DONE,
+    )
+    adv = FakeAdvisor(
+        {
+            "observation": "overworld",
+            "status": "continue",
+            "plan": ["打开每日实训"],
+            "facts": {"活跃度": "400/500"},
+        },
+        {
+            "observation": "500/500 claimed",
+            "status": "continue",
+            "activity_status": "done",
+            "evidence": "500/500 已领",
+            "facts": {"活跃度": "500/500 已领"},
+            "plan": ["进入副本清体力"],
+        },
+        {"observation": "still stuck", "status": "continue", "plan": ["重试副本"]},
+        {"observation": "switched to quest", "status": "continue", "plan": ["打开任务列表"]},
+        {
+            "observation": "quest round 1 done",
+            "status": "done",
+            "evidence": "完成第一阶段",
+            "plan": ["继续下一阶段探索"],
+        },
+        {"observation": "operator wrap", "status": "stop", "reason": "done_for_test"},
+    )
+    prog: list[ev.StepProgress] = []
+    loop = FastLoop(
+        s_auto, s_auto.frames, s_auto.model, s_auto.executor, prof, PRODUCER,
+        advisor=adv, config=CONFIG, max_consecutive_stuck=1, on_progress=prog.append,
+    )  # fmt: skip
+    # Inject one extra DONE for the reactivated repeatable quest round before advisor stops.
+    s_auto.model.answers.append(DONE)
+    out = await loop.run_goal(goal, control=LoopControl())
+    assert isinstance(out, ev.GoalStuck) and out.reason == "advisor_stop"
+    agenda_events = [p for p in prog if p.action == "agenda"]
+    assert agenda_events
+    last_agenda = json.loads(agenda_events[-1].summary)
+    by_id = {item["id"]: item["status"] for item in last_agenda}
+    assert by_id == {"daily": "done", "stamina": "skipped", "quest": "active"}
+    assert json.loads(agenda_events[-1].observation) == {"活跃度": "500/500 已领"}
+    from bellis_host.game_link import _parse_agenda, _parse_facts  # pyright: ignore[reportPrivateUsage]
+
+    parsed_agenda = _parse_agenda(agenda_events[-1].summary)
+    assert [item["status"] for item in parsed_agenda] == ["done", "skipped", "active"]
+    assert _parse_facts(agenda_events[-1].observation) == (
+        {"key": "活跃度", "value": "500/500 已领"},
+    )
+    assert _parse_facts("") == ()
+
+    # Host GameLink parses agenda/facts into snapshot; Console API accepts autonomous objective;
+    # SlowDirector prompt exposes agenda/facts and proactive vote freedom.
+    cfg = HostConfig(
+        db_path=tmp_path / "auto.sqlite3",
+        stage=StageConfig(port=0),
+        console=ConsoleConfig(port=0),
+        enable_obs=False,
+        enable_watchdog=False,
+        director=DirectorConfig(batch_window_s=0.05),
+    )
+    app = HostApp(cfg, tts=Voice(), llm=TurnModel())
+    await app.start()
+    try:
+        browser = await login(app.console)
+        code, body = await browser.api(
+            "/api/game/objective", {"autonomous": True, "description": "", "auto_continue": True}
+        )
+        assert code == 200 and body["objective"]["autonomous"] is True
+        assert body["objective"]["description"] == AUTONOMOUS_OBJECTIVE_DESC
+        msgs = build_messages(
+            "贝莉",
+            "idle",
+            (),
+            (),
+            None,
+            None,
+            game=app.game.director_context(()),
+        )
+        assert "agenda" in msgs[0]["content"] and "session_facts" in msgs[0]["content"]
+        assert "不限于 pending_decision" in msgs[0]["content"]
+    finally:
+        await app.close()

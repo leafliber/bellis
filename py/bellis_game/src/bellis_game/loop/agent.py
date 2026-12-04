@@ -21,13 +21,6 @@ from . import events
 from . import guards as loop_guards
 from .advisor import ContinuousState, SessionNotebook, rescue_frame_transform, run_advisor_turn
 from .events import ControlReleased, GoalCompleted, GoalSet, GoalStuck, LoopOutcome
-from .events import LoopConfig as LoopConfig
-from .events import LoopControl as LoopControl
-from .events import LoopCore as LoopCore
-from .events import VisionModel as VisionModel
-from .events import VoiceMonitor as VoiceMonitor
-from .events import build_system_prompt as build_system_prompt
-from .events import build_user_prompt as build_user_prompt
 
 _EXECUTED = (Status.VERIFIED_CHANGED, Status.NO_VISUAL_CHANGE, Status.NO_NEW_FRAME)
 type _ReadyStep = tuple[RingFrame, bytes, vision.FrameTransform, skills.AgentDecision, bool]
@@ -36,10 +29,10 @@ type _PendingRescue = tuple[RingFrame, bytes, skills.AgentDecision]
 
 class FastLoop:
     def __init__(
-        self, core: LoopCore, frames: skills.FrameReader, vlm: VisionModel,
+        self, core: events.LoopCore, frames: skills.FrameReader, vlm: events.VisionModel,
         executor: skills.ActionExecutor, profile: vision.GameProfile, producer: Producer, *,
-        advisor: VisionModel | None = None, config: LoopConfig | None = None,
-        telemetry: JsonlTelemetry | None = None, voice: VoiceMonitor | None = None,
+        advisor: events.VisionModel | None = None, config: events.LoopConfig | None = None,
+        telemetry: JsonlTelemetry | None = None, voice: events.VoiceMonitor | None = None,
         guards: loop_guards.SessionGuards | None = None,
         on_step: Callable[[events.ActionRecord], None] | None = None,
         on_event: Callable[[events.DecisionEvent], None] | None = None,
@@ -48,15 +41,14 @@ class FastLoop:
     ) -> None:  # fmt: skip
         self._core, self._frames, self._vlm, self._advisor = core, frames, vlm, advisor
         self._executor, self._profile, self._producer = executor, profile, producer
-        self._config, self._voice = config or LoopConfig(), voice
+        self._config, self._voice = config or events.LoopConfig(), voice
         self._guards = guards if guards is not None else loop_guards.SessionGuards()
         self._pending: loop_guards.PendingClick | None = None
         self._pending_rescue: _PendingRescue | None = None
         self._on_event, self._on_progress = on_event, on_progress
         self._telemetry, self._on_step = telemetry, on_step
-        self._per_milestone_steps, self._max_consecutive_stuck = (
-            max(4, per_milestone_steps), max(1, max_consecutive_stuck),
-        )  # fmt: skip
+        self._per_milestone_steps = max(4, per_milestone_steps)
+        self._max_consecutive_stuck = max(1, max_consecutive_stuck)
         self._notebook: SessionNotebook | None = None
         self._heartbeat: asyncio.Task[None] | None = None
         self._work: asyncio.Task[LoopOutcome | None] | None = None
@@ -112,19 +104,29 @@ class FastLoop:
     def _stuck(self, goal: GoalSet, reason: str, detail: str) -> GoalStuck:
         return GoalStuck(goal.goal_id, reason, detail, self._steps, self._last_frame)
 
+    def _aborted(self, control: events.LoopControl) -> bool:
+        return self._executor.control_released or control.cancelled
+
     def _progress(self, goal: GoalSet, step: int, phase: str, **kw: str) -> None:
         events.emit_progress(self._on_progress, goal, step, phase, **kw)
 
+    def _emit_agenda(self, goal: GoalSet, cont: ContinuousState) -> None:
+        s, o = cont.notebook.wire_payload()
+        if s or o:
+            d = cont.milestones_done
+            self._progress(goal, d, "advising", action="agenda", summary=s, observation=o)
+
     async def run_goal(
-        self, goal: GoalSet, *, control: LoopControl | None = None,
+        self, goal: GoalSet, *, control: events.LoopControl | None = None,
         next_producer: Callable[[], Producer] | None = None,
     ) -> LoopOutcome:  # fmt: skip
         if self._work is not None or self._cleanup is not None:
             raise RuntimeError("this producer generation has already been used")
         start, self._trace = perf_counter(), goal.trace_id or new_trace_id()
-        control = control or LoopControl()
+        control = control or events.LoopControl()
         if goal.continuous:
-            self._notebook = SessionNotebook.from_goal(goal)
+            agenda = self._profile.agenda if goal.autonomous else ()
+            self._notebook = SessionNotebook.from_goal(goal, agenda=agenda)
         cancelled = asyncio.create_task(control.cancel_event.wait())
         signal, budget = self._executor.release_signal(), asyncio.timeout(goal.timeout_s)
         try:
@@ -165,8 +167,9 @@ class FastLoop:
 
     @asynccontextmanager
     async def _hold(
-        self, control: LoopControl, advance: Callable[[], Producer] | None, budget: asyncio.Timeout
-    ) -> AsyncGenerator[None]:
+        self, control: events.LoopControl, advance: Callable[[], Producer] | None,
+        budget: asyncio.Timeout,
+    ) -> AsyncGenerator[None]:  # fmt: skip
         clock, deadline = asyncio.get_running_loop().time, budget.when()
         assert deadline is not None
         remaining = deadline - clock()
@@ -174,9 +177,9 @@ class FastLoop:
         self._executor.begin_pause()
         await self._revoke()
         yield
-        while not (self._executor.control_released or control.cancelled) and control.take_pause():
+        while not self._aborted(control) and control.take_pause():
             await control.resumed_event.wait()
-        if self._executor.control_released or control.cancelled:
+        if self._aborted(control):
             return
         old = self._producer
         self._producer = advance() if advance else Producer(old.id, old.generation + 1)
@@ -185,35 +188,36 @@ class FastLoop:
         self._heartbeat = asyncio.create_task(self._beat())
 
     async def _sync_pause(
-        self, control: LoopControl, next_producer: Callable[[], Producer] | None,
+        self, control: events.LoopControl, next_producer: Callable[[], Producer] | None,
         budget: asyncio.Timeout,
     ) -> bool:  # fmt: skip
         if control.take_pause():
             async with self._hold(control, next_producer, budget):
                 pass
-        return self._executor.control_released or control.cancelled
+        return self._aborted(control)
 
     async def _advise(
         self, goal: GoalSet, cont: ContinuousState, history: deque[events.ActionRecord],
-        tracker: loop_guards.StateLoopTracker, control: LoopControl, *,
+        tracker: loop_guards.StateLoopTracker, control: events.LoopControl, *,
         trigger: str, stuck_reason: str = "",
     ) -> LoopOutcome | None:  # fmt: skip
         self._pending_rescue = None
-        if self._advisor is None or control.cancelled or self._executor.control_released:
+        if self._advisor is None or self._aborted(control):
             return None
         if (frame := await loop_guards.fresh_frame(self._frames, self._config)) is None:
             return None
         self._last_frame, adv_sig = frame.frame_number, vision.frame_signature(frame)
-        self._progress(
-            goal, cont.milestones_done, "advising", action="advisor", summary=f"会诊（{trigger}）"
-        )  # fmt: skip
-        on_plan = partial(self._progress, goal, cont.milestones_done, "advising", action="plan")
+        done = cont.milestones_done
+        self._progress(goal, done, "advising", action="advisor", summary=f"会诊（{trigger}）")
+        on_plan = partial(self._progress, goal, done, "advising", action="plan")
+        on_agenda = partial(self._progress, goal, done, "advising", action="agenda")
         coro = run_advisor_turn(
             self._advisor, self._profile, frame, adv_sig, goal, cont, list(history),
             trigger=trigger, stuck_reason=stuck_reason,
             dead_points=self._guards.prompt_dead_points(adv_sig), steps=self._steps,
             trace_id=self._trace, telemetry=self._telemetry, on_lesson=self._on_event,
             on_plan=lambda s, obs: on_plan(summary=s, observation=obs),
+            on_agenda=lambda s, obs: on_agenda(summary=s, observation=obs),
         )  # fmt: skip
         if (result := await control.until_pause(coro)) is None:
             return None
@@ -226,7 +230,7 @@ class FastLoop:
 
     async def _acquire_step(
         self, goal: GoalSet, prompt_goal: GoalSet, step: int, prompt_step: int,
-        history: deque[events.ActionRecord], system: str, control: LoopControl,
+        history: deque[events.ActionRecord], system: str, control: events.LoopControl,
     ) -> _ReadyStep | GoalStuck | None:  # fmt: skip
         pending, self._pending_rescue = self._pending_rescue, None
         if (
@@ -259,11 +263,9 @@ class FastLoop:
             return self._stuck(goal, "no_fresh_frame", "no fresh capture")
         return (*res, False)
 
-    def _emit_milestone(self, goal: GoalSet, count: int, summary: str) -> None:
-        self._progress(goal, count, "step_done", action="milestone", status="done", summary=summary)
-
     async def _drive(
-        self, goal: GoalSet, control: LoopControl, next_producer: Callable[[], Producer] | None,
+        self, goal: GoalSet, control: events.LoopControl,
+        next_producer: Callable[[], Producer] | None,
         budget: asyncio.Timeout, goal_start: float,
     ) -> LoopOutcome | None:  # fmt: skip
         cont = (
@@ -276,16 +278,23 @@ class FastLoop:
             same_screen_threshold=self._guards.same_screen_threshold
         )
         voice_waited, first_input = False, True
+        gid = goal.goal_id
         scenes = events.SceneUpdates(self._on_event)
-        system, clock = build_system_prompt(self._profile), asyncio.get_running_loop().time
-        on_milestone = partial(self._emit_milestone, goal)
-        if cont is not None and self._advisor is not None:
-            if await self._sync_pause(control, next_producer, budget):
-                return None
-            if out := await self._advise(goal, cont, history, tracker, control, trigger="start"):
-                return out
+        system, clock = events.build_system_prompt(self._profile), asyncio.get_running_loop().time
 
-        while (cont.milestones_done < goal.max_steps) if cont else (self._steps < goal.max_steps):
+        def on_milestone(n: int, s: str) -> None:
+            self._progress(goal, n, "step_done", action="milestone", status="done", summary=s)
+
+        if cont is not None:
+            self._emit_agenda(goal, cont)
+            if self._advisor is not None:
+                if await self._sync_pause(control, next_producer, budget):
+                    return None
+                out = await self._advise(goal, cont, history, tracker, control, trigger="start")
+                if out is not None:
+                    return out
+
+        while cont.can_continue(goal) if cont else (self._steps < goal.max_steps):
             if await self._sync_pause(control, next_producer, budget):
                 return None
             deadline = budget.when()
@@ -350,11 +359,7 @@ class FastLoop:
                                 attrs["ignored_keys"] = list(decision.ignored_keys)
                             scenes.observe(goal.goal_id, decision, step, number)
                             self._guards.review_click(self._pending, decision.prev_succeeded)
-                        if (
-                            self._executor.control_released
-                            or control.cancelled
-                            or clock() >= deadline
-                        ):
+                        if self._aborted(control) or clock() >= deadline:
                             return None
                         self._pending, proposal = None, decision.proposal
                         if isinstance(proposal, skills.AskDecisionProposal):
@@ -363,7 +368,7 @@ class FastLoop:
                                 status = "decision_unavailable"
                                 return self._stuck(goal, status, proposal.question)
                             async with self._hold(control, next_producer, budget):
-                                if self._executor.control_released or control.cancelled:
+                                if self._aborted(control):
                                     return None
                                 self._progress(
                                     prompt_goal, prompt_step, "decision_wait",
@@ -373,7 +378,7 @@ class FastLoop:
                                     goal.goal_id, proposal.question, proposal.options,
                                     proposal.reason, self._on_event,
                                 )  # fmt: skip
-                            if self._executor.control_released or control.cancelled:
+                            if self._aborted(control):
                                 return None
                             no_change, status = 0, "resolved"
                         elif isinstance(proposal, skills.DoneProposal):
@@ -388,10 +393,8 @@ class FastLoop:
                             blocked := self._guards.find_dead_click(sig, proposal.nx, proposal.ny)
                         ):
                             action, summary = describe_input(proposal)
-                            summary, status = (
-                                f"{summary} [dead:{blocked.reason}]",
-                                "dead_point_blocked",
-                            )
+                            summary = f"{summary} [dead:{blocked.reason}]"
+                            status = "dead_point_blocked"
                             dead_blocks += 1
                             if dead_blocks >= 2:
                                 terminal = self._stuck(
@@ -414,7 +417,7 @@ class FastLoop:
                                     deadline=deadline, on_wait=on_wait,
                                 )  # fmt: skip
                                 voice_waited = True
-                                if self._executor.control_released or control.cancelled or expired:
+                                if self._aborted(control) or expired:
                                     return None
                                 self._steps = step - 1
                                 if cont:
@@ -443,9 +446,7 @@ class FastLoop:
                                 first_input = False
                             if status == Status.CONTROL_RELEASED:
                                 assert (rel := execution.release or self._executor.last_release)
-                                return ControlReleased(
-                                    goal.goal_id, rel.reason, rel.verification, step
-                                )
+                                return ControlReleased(gid, rel.reason, rel.verification, step)
                             if is_wait:
                                 waits += 1
                                 if cont and waits >= 12 and stuck_info is None:
@@ -484,15 +485,14 @@ class FastLoop:
                     errors = no_change = dead_blocks = waits = 0
                 if final is not None:
                     return final
-                if adv_req is not None and (
-                    out := await self._advise(
+                if adv_req is not None:
+                    if adv_req[0] == "next_activity":
+                        self._emit_agenda(goal, cont)
+                    if out := await self._advise(
                         goal, cont, history, tracker, control,
                         trigger=adv_req[0], stuck_reason=adv_req[1],
-                    )
-                ):  # fmt: skip
-                    return out
+                    ):  # fmt: skip
+                        return out
         if cont is not None:
-            return GoalCompleted(
-                goal.goal_id, "milestones completed", self._steps, self._last_frame or 0
-            )
+            return GoalCompleted(gid, "milestones completed", self._steps, self._last_frame or 0)
         return self._stuck(goal, "max_steps_exceeded", "step budget exhausted")

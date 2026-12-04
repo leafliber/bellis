@@ -2,7 +2,7 @@
 (() => {
   const {
     el, api, runAction, setFeedback, setPill, setDisabled, tReason,
-    getStatus, onStatus, isSessionEnded, onSessionEnded,
+    getStatus, onStatus, isSessionEnded, onSessionEnded, onTabChange,
   } = window.BellisConsole;
 
   const PHASES = {
@@ -28,14 +28,21 @@
     rejected: ["未获授权被拒", "err"], control_released: ["控制已释放", "warn"],
     stop: ["主动停机", "warn"],
   };
+  const AGENDA_STATUS = {
+    active: ["进行中", "ok"], done: ["已完成", "ok"],
+    pending: ["待执行", "off"], skipped: ["已跳过", "warn"],
+  };
   const PRESETS = {
-    "daily-open": {
-      mode: "single", steps: 8, arm: true,
-      desc: "按 f4 打开星际和平指南，确认停留在每日实训页签并查看活跃度",
+    "auto-play": {
+      mode: "autonomous", steps: 30, arm: true, desc: "",
     },
     "daily-auto": {
       mode: "continuous", steps: 12, arm: true,
-      desc: "打开星际和平指南查看今日每日实训，并逐步推进能安全自动完成的日常任务",
+      desc: "打开星际和平指南查看今日每日实训，并逐步推进能安全自动完成的日常任务，完成后停止",
+    },
+    "daily-open": {
+      mode: "single", steps: 8, arm: true,
+      desc: "按 f4 打开星际和平指南，确认停留在每日实训页签并查看活跃度",
     },
     observe: {
       mode: "single", steps: 3, arm: false,
@@ -46,17 +53,76 @@
   let renderedDecisionId = "";
 
   function taskMode() {
-    return document.querySelector('input[name="task_mode"]:checked')?.value || "continuous";
+    return document.querySelector('input[name="task_mode"]:checked')?.value || "autonomous";
   }
 
   function syncTaskModeUi() {
-    const continuous = taskMode() === "continuous";
+    const mode = taskMode();
+    const isAuto = mode === "autonomous";
+    const continuous = mode === "continuous";
+    const desc = el("task-desc");
+    desc.required = !isAuto;
+    el("task-desc-label").textContent = isAuto
+      ? "游玩目标（自主模式可留空，按游戏默认议程运行）"
+      : "游玩目标";
+    el("task-steps-wrap").hidden = isAuto;
     el("steps-label").textContent = continuous ? "最多推进轮数" : "单次最大步数";
     const input = el("task-steps");
     input.max = continuous ? "30" : "20";
     const val = Number(input.value || 0);
     if (continuous && (val < 1 || val > 30)) input.value = "12";
-    if (!continuous && (val < 1 || val > 20)) input.value = "8";
+    if (mode === "single" && (val < 1 || val > 20)) input.value = "8";
+  }
+
+  function renderAgenda(items) {
+    const box = el("game-agenda-box");
+    const list = el("game-agenda-list");
+    if (!items || !items.length) {
+      box.hidden = true;
+      list.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    list.replaceChildren(...items.map(item => {
+      const li = document.createElement("li");
+      li.className = "agenda-item";
+      const [label, state] = AGENDA_STATUS[item.status] || [item.status, "off"];
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.dataset.state = state;
+      badge.textContent = label;
+      const title = document.createElement("strong");
+      title.textContent = item.title || item.id;
+      li.append(badge, title);
+      if (item.note) {
+        const note = document.createElement("span");
+        note.className = "muted";
+        note.textContent = item.note;
+        li.append(note);
+      }
+      return li;
+    }));
+  }
+
+  function renderFacts(facts) {
+    const box = el("game-facts-box");
+    const list = el("game-facts-list");
+    if (!facts || !facts.length) {
+      box.hidden = true;
+      list.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    list.replaceChildren(...facts.map(item => {
+      const li = document.createElement("li");
+      li.className = "fact-chip";
+      const key = document.createElement("strong");
+      key.textContent = item.key + ":";
+      const val = document.createElement("span");
+      val.textContent = item.value;
+      li.append(key, val);
+      return li;
+    }));
   }
 
   function renderSteps(steps) {
@@ -216,6 +282,8 @@
     el("game-highlight").textContent = game.last_highlight ? "亮点：" + game.last_highlight : "";
     const lines = game.recent_narrative || [];
     el("game-narrative").textContent = lines.length ? "台词：" + lines[lines.length - 1] : "";
+    renderAgenda(game.agenda || []);
+    renderFacts(game.session_facts || []);
     renderSteps(game.recent_steps || []);
 
     const decision = game.connected && game.pending_decision;
@@ -295,11 +363,12 @@
         const armed = await api("game/arm", {wait_for_focus: true, auto_play: false});
         armStatus = armed.status || "armed";
       }
-      if (mode === "continuous") {
-        const res = await api("game/objective", {
-          description: desc, auto_continue: true, max_auto_steps: Math.min(30, Math.max(1, steps)),
-        });
-        return {...res, _arm: armStatus, _mode: "continuous"};
+      if (mode === "autonomous" || mode === "continuous") {
+        const payload = mode === "autonomous"
+          ? {autonomous: true, description: desc, auto_continue: true}
+          : {autonomous: false, description: desc, auto_continue: true, max_auto_steps: Math.min(30, Math.max(1, steps))};
+        const res = await api("game/objective", payload);
+        return {...res, _arm: armStatus, _mode: mode};
       }
       if (status?.game_objective) await api("game/objective", {clear: true});
       const res = await api("game/goal", {
@@ -307,12 +376,13 @@
       });
       return {...res, _arm: armStatus, _mode: "single"};
     }, res => {
-      if (res._mode === "continuous") {
+      if (res._mode === "autonomous" || res._mode === "continuous") {
+        const tag = res._mode === "autonomous" ? "自主议程" : "有限连续目标";
         return res._arm === "waiting_focus"
-          ? "连续任务已就绪，请切回游戏窗口并松开键鼠（约 2 秒后自动开跑）"
+          ? tag + "已就绪，请切回游戏窗口并松开键鼠（约 2 秒后自动开跑）"
           : res._arm === "armed"
-            ? "连续任务已启动，正在拆解第一步…"
-            : "连续任务已保存（开启代打后自动推进）";
+            ? tag + "已启动，正在规划第一步…"
+            : tag + "已保存（开启代打后自动推进）";
       }
       return res.queued
         ? "目标已排队，请切回游戏窗口并松开键鼠（约 2 秒后自动执行）"
@@ -331,7 +401,7 @@
     }), res => !save ? "已发送纠偏提示" : res.saved_long_term
       ? "已发送提示并保存长期经验" : "已发送提示，长期经验未保存");
     if (result?.ok && input.value === original) input.value = "";
-    if (result?.saved_long_term && el("game-knowledge").open) loadKnowledge();
+    if (result?.saved_long_term) loadKnowledge();
   });
 
   let knowledgeRequest = 0;
@@ -371,8 +441,8 @@
   }
 
   el("refresh-game-knowledge").addEventListener("click", loadKnowledge);
-  el("game-knowledge").addEventListener("toggle", () => {
-    if (el("game-knowledge").open) {
+  onTabChange(id => {
+    if (id === "tab-data") {
       const gameId = el("knowledge-game-id");
       if (!gameId.value) gameId.value = getStatus()?.game_link?.game_id || "";
       loadKnowledge();

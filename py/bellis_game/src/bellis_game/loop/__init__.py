@@ -1,15 +1,7 @@
 """Public interface for running a bounded, independently authorized game goal."""
 
-from .advisor import AdvisorDecision, SessionNotebook
-from .agent import (
-    FastLoop,
-    LoopConfig,
-    LoopControl,
-    LoopCore,
-    VisionModel,
-    build_system_prompt,
-    build_user_prompt,
-)
+from .advisor import AdvisorDecision, AgendaItem, SessionNotebook
+from .agent import FastLoop
 from .events import (
     ActionRecord,
     ControlReleased,
@@ -21,15 +13,22 @@ from .events import (
     GoalSet,
     GoalStuck,
     HighlightObserved,
+    LoopConfig,
+    LoopControl,
+    LoopCore,
     LoopOutcome,
     SceneObserved,
     StepProgress,
+    VisionModel,
+    build_system_prompt,
+    build_user_prompt,
 )
 from .session import GameSession, GameSessionConfig
 
 __all__ = [
     "ActionRecord",
     "AdvisorDecision",
+    "AgendaItem",
     "ControlReleased",
     "DecisionNeeded",
     "DecisionResolved",

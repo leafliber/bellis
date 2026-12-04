@@ -16,7 +16,7 @@ from .frame import (
     ring_frame_to_rgb,
     signature_distance,
 )
-from .profile import GameProfile, ProfileError, VlmProfileConfig, load_game_profile
+from .profile import AgendaActivity, GameProfile, ProfileError, VlmProfileConfig, load_game_profile
 from .vlm import (
     VlmClient,
     VlmConfig,
@@ -53,6 +53,7 @@ __all__ = [
     "SILERO_VAD_SIZE",
     "SILERO_VAD_URL",
     "SILERO_VAD_VERSION",
+    "AgendaActivity",
     "AudioFrame",
     "AudioFrontend",
     "AudioReader",

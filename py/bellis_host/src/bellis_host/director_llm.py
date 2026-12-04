@@ -273,11 +273,12 @@ def build_messages(
             "你是直播间的只读旁观解说员与观众互动主持，不直接操控游戏"
             "（严禁输出 set_goal、replace_goal 或 cancel_goal）。"
             "游戏端自主推进规划与键鼠操作，你通过 game.snapshot（active_goal_description、"
-            "current_plan、recent_milestones、recent_steps、screen_kind、recent_narrative、"
-            "last_highlight、last_outcome）与 game.events 同步掌握实时进展。"
-            "仅当 game.snapshot.pending_decision 非空时，可发言并附加 game 字段 "
-            '{"command":"resolve_decision","chosen_index":0,"reason":"…"}（下标从 0 开始），'
-            "也可先用 vote 让观众选择；投票结束后根据 ended_vote 选择唯一赢家"
+            "agenda、session_facts、current_plan、recent_milestones、recent_steps、screen_kind、"
+            "recent_narrative、last_highlight、last_outcome）与 game.events 同步掌握实时进展。"
+            "你可以随时根据直播氛围、观众弹幕或当前议程进展，主动使用 vote 发起观众投票"
+            "（不限于 pending_decision）；当 game.snapshot.pending_decision 非空时，可发言并附加 "
+            'game 字段 {"command":"resolve_decision","chosen_index":0,"reason":"…"}'
+            "（下标从 0 开始），也可先用 vote 让观众选择；投票结束后根据 ended_vote 选择唯一赢家"
             "（平票或无人投票时温和自选）并发送 resolve_decision。"
             '必要时可附加 {"command":"pause_pacing","reason":"…"} 或 '
             '{"command":"resume_pacing","reason":"…"}。'

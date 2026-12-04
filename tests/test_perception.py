@@ -125,6 +125,8 @@ def test_hsr_profile() -> None:
     assert policy.hold_keys == (17, 30, 31, 32) and policy.max_hold_ms == 1800
     assert p.hold_key_names == frozenset({"w", "a", "s", "d"})
     assert "f4" in p.controls_hint and "overworld" in p.controls_hint
+    assert [a.id for a in p.agenda] == ["daily", "commissions", "stamina", "quest"]
+    assert [a.repeatable for a in p.agenda] == [False, False, False, True]
     assert (policy.scroll, policy.press_duration_ms, policy.max_rate) == (True, 60, 3)
     assert p.point_allowed(10, 10, 1000, 1000)
     assert p.point_allowed(970, 25, 1000, 1000)
@@ -176,6 +178,8 @@ def test_profile_without_reasoning_effort(tmp_path: Path) -> None:
         ("max_long_edge = 1280", "max_long_edge = 0"),
         ("https://", "http://"),
         ('["ark.bellis", "ark.bellis-game-runtime"]', '"target"'),
+        ('id = "commissions"', 'id = "daily"'),
+        ("repeatable = true", 'repeatable = "yes"'),
         ('"hsr"', "["),
     ],
 )

@@ -19,8 +19,8 @@ from bellis_game.io.protocol import ActionReceiptParams
 from bellis_game.perception import GameProfile, encode_frame
 from bellis_game.skills import ActionExecutor, FrameReader
 
-from .agent import FastLoop, LoopConfig, LoopControl, LoopCore, VisionModel, VoiceMonitor
-from .events import ActionRecord
+from .agent import FastLoop
+from .events import ActionRecord, LoopConfig, LoopControl, LoopCore, VisionModel, VoiceMonitor
 from .guards import SessionGuards
 
 

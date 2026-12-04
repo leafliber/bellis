@@ -118,14 +118,15 @@ async def test_assets_and_session(console: Console, rig: Rig) -> None:
     code, html = await api("/")
     assert code == 200
     assert re.findall(r'<button id="(tab-[^"]+)" role="tab"[^>]*>([^<]+)', html) == [
-        ("tab-live", "直播与游戏"),
-        ("tab-settings", "LLM 供应商"),
-        ("tab-tts", "TTS 供应商"),
+        ("tab-live", "运行总控"),
+        ("tab-settings", "LLM 设置"),
+        ("tab-tts", "TTS 设置"),
+        ("tab-data", "记忆与调试"),
     ]
     assert not re.search(r"\s(?:style|on\w+)\s*=", html, re.I)
     for marker in (
-        "模型与语音选择（备用路由）",
-        "管理 TTS 供应商 →",
+        "语音合成（TTS）主备路由",
+        'id="pill-tts"',
         'id="tts-route"',
         'aria-controls="tts-panel"',
         'aria-labelledby="tab-tts"',
@@ -136,8 +137,14 @@ async def test_assets_and_session(console: Console, rig: Rig) -> None:
         'id="tts-voice-form"',
         'id="tts-voice-list"',
         'id="tts-minimax-fields"',
+        'id="game-agenda-box"',
+        'id="game-facts-box"',
+        'id="data-panel"',
     ):
         assert marker in html
+    live, after_tts = html.split('<div id="tts-panel"')
+    tts_section, _ = after_tts.split('<div id="data-panel"')
+    assert 'id="tts-route"' not in live and 'id="tts-route"' in tts_section
     code, js = await api("/tts.js")  # Browser.raw checks CSP and nosniff on every response.
     assert code == 200 and "innerHTML" not in js and "insertAdjacentHTML" not in js
     for path in (

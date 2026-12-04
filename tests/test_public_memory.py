@@ -222,7 +222,7 @@ async def test_host_memory_console(tmp_path: Path) -> None:
         code, result = await api(listing)
         assert code == 503 and result["reason"] == "memory_unavailable"
         html, js = (await api("/"))[1], (await api("/console.js"))[1]
-        assert "<summary>公开记忆</summary>" in html and 'id="refresh-memories"' in html
+        assert 'id="memories"' in html and "公开记忆" in html and 'id="refresh-memories"' in html
         assert 'api("memories/delete"' in js and "textContent" in js
         assert all(sink not in js for sink in ("innerHTML", "insertAdjacentHTML"))
     finally:

@@ -99,6 +99,7 @@ class GoalSet(TaggedModel):
     avoid: tuple[str, ...] = ()
     replace_active: bool = False
     continuous: bool = False
+    autonomous: bool = False
 
     def __post_init__(self) -> None:
         _text(self.goal_id)
@@ -107,6 +108,8 @@ class GoalSet(TaggedModel):
             raise ProtocolError("replace_active must be boolean")
         if type(self.continuous) is not bool:
             raise ProtocolError("continuous must be boolean")
+        if type(self.autonomous) is not bool:
+            raise ProtocolError("autonomous must be boolean")
         for constraints in (self.hints, self.avoid):
             if type(constraints) is not tuple or len(constraints) > 8:
                 raise ProtocolError("expected at most 8 goal constraints")
@@ -379,6 +382,7 @@ def parse_slow_command(raw: object) -> SlowCommand:
                 "avoid": [],
                 "replace_active": False,
                 "continuous": False,
+                "autonomous": False,
                 **raw,
             }
         elif raw.get("type") == HintUpdate.TAG:

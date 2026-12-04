@@ -45,6 +45,15 @@ class VlmProfileConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AgendaActivity:
+    id: str
+    title: str
+    goal: str
+    done_when: str = ""
+    repeatable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class GameProfile:
     game_id: str
     display_name: str
@@ -56,6 +65,7 @@ class GameProfile:
     vlm: VlmProfileConfig
     hold_key_names: frozenset[str] = frozenset()
     controls_hint: str = ""
+    agenda: tuple[AgendaActivity, ...] = ()
 
     def scan_code_for(self, key_name: str) -> int | None:
         return self.key_scan_codes.get(key_name.casefold())
@@ -168,18 +178,47 @@ def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputP
     return MappingProxyType(codes), frozenset(hold_names), controls_hint, policy
 
 
+def _agenda(raw: object) -> tuple[AgendaActivity, ...]:
+    if not isinstance(raw, list):
+        raise ProfileError("agenda must be an array of tables")
+    items: list[AgendaActivity] = []
+    seen: set[str] = set()
+    for entry in cast("list[object]", raw):
+        t = _table(entry, "id title goal", optional="done_when repeatable")
+        aid = _text(t["id"]).strip()
+        if aid in seen or len(aid) > 32:
+            raise ProfileError(f"invalid or duplicate agenda id: {aid!r}")
+        seen.add(aid)
+        done_when = _text(t["done_when"]).strip()[:140] if "done_when" in t else ""
+        repeatable = t.get("repeatable", False)
+        if type(repeatable) is not bool:
+            raise ProfileError("agenda repeatable must be a boolean")
+        items.append(
+            AgendaActivity(
+                aid, _text(t["title"]).strip()[:48], _text(t["goal"]).strip()[:160],
+                done_when, repeatable,
+            )
+        )  # fmt: skip
+    if len(items) > 12:
+        raise ProfileError("agenda supports at most 12 activities")
+    return tuple(items)
+
+
 def load_game_profile(path: Path | str) -> GameProfile:
     try:
         with Path(path).open("rb") as f:
-            root = _table(tomllib.load(f), "game_id display_name window display vlm input")
+            root = _table(
+                tomllib.load(f), "game_id display_name window display vlm input", optional="agenda"
+            )
         win = _table(root["window"], "process_name", "window_class title")
         window = WindowTargetParams(**{k: _text(v) for k, v in win.items()})
         display = _table(root["display"], "expected_width expected_height")
         codes, hold_names, controls_hint, policy = _policy(root["input"])
+        agenda = _agenda(root["agenda"]) if "agenda" in root else ()
         return GameProfile(
             _text(root["game_id"]), _text(root["display_name"]), window,
             _int(display["expected_width"]), _int(display["expected_height"]),
-            codes, policy, _vlm(root["vlm"]), hold_names, controls_hint,
+            codes, policy, _vlm(root["vlm"]), hold_names, controls_hint, agenda,
         )  # fmt: skip
     except ProfileError:
         raise

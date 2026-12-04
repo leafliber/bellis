@@ -31,8 +31,15 @@ from bellis_game.perception import (
 )
 from bellis_game.skills import ActionExecutor
 
-from .agent import FastLoop, VoiceMonitor
-from .events import ActionRecord, ControlReleased, GoalCompleted, GoalSet, LoopOutcome
+from .agent import FastLoop
+from .events import (
+    ActionRecord,
+    ControlReleased,
+    GoalCompleted,
+    GoalSet,
+    LoopOutcome,
+    VoiceMonitor,
+)
 from .session import GameSession, GameSessionConfig
 
 _AUDIO_SAMPLE_RATE = 48_000

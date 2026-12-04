@@ -89,11 +89,11 @@ async def console(rig: Rig, tmp_path: Path) -> AsyncIterator[Console]:
 async def test_console_assets_and_auth(console: Console, rig: Rig) -> None:
     api = console.browser.api
     code, html = await api("/")
-    assert code == 200 and 'role="tablist"' in html and html.count('role="tabpanel"') == 3
+    assert code == 200 and 'role="tablist"' in html and html.count('role="tabpanel"') == 4
     for text in (
-        "直播与游戏",
-        "LLM 供应商",
-        "模型与语音选择（备用路由）",
+        "运行总控",
+        "LLM 设置",
+        "LLM 模型槽位与备用路由",
         "preflight-warnings",
         "route-template",
         "provider-form",
@@ -103,9 +103,11 @@ async def test_console_assets_and_auth(console: Console, rig: Rig) -> None:
         'src="/llm.js"',
     ):
         assert text in html
-    live, settings = html.split('<div id="settings-panel"')
-    assert 'id="llm-routes"' in live and 'id="provider-form"' not in live
-    assert 'id="provider-form"' in settings and 'id="llm-routes"' not in settings
+    live, rest = html.split('<div id="settings-panel"')
+    settings, _ = rest.split('<div id="tts-panel"')
+    assert 'id="pill-llm-slow"' in live and 'id="pill-llm-fast"' in live
+    assert 'id="llm-routes"' not in live and 'id="provider-form"' not in live
+    assert 'id="llm-routes"' in settings and 'id="provider-form"' in settings
     ids = re.findall(r'\bid="([^"]+)"', html)
     assert len(ids) == len(set(ids)) and "style=" not in html and not re.search(r"\son\w+=", html)
     for asset in ("game.js", "llm.js", "console.js"):

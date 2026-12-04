@@ -9,7 +9,7 @@ from bellis_common.channel import ChannelError
 from .console_http import Data, HttpError, require_text
 from .director import SlowDirector
 from .game_control import GameController, parse_game_directive
-from .game_knowledge import GameKnowledgeService
+from .game_knowledge import AUTONOMOUS_OBJECTIVE_DESC, GameKnowledgeService
 from .game_permit import HostGamePermit
 from .preflight import HostPreflight
 from .safety import HostMode, SafetyCore
@@ -207,24 +207,42 @@ class GameConsoleApi:
     async def _game_objective_api(self, data: Data) -> Data:
         if self.game is None:
             raise HttpError(503)
-        allowed = {"description", "auto_continue", "max_auto_steps", "clear", "cancel_active"}
+        allowed = {
+            "description",
+            "auto_continue",
+            "max_auto_steps",
+            "autonomous",
+            "clear",
+            "cancel_active",
+        }
         if data.keys() - allowed:
             raise HttpError(400)
+        autonomous = data.get("autonomous", False)
+        if type(autonomous) is not bool:
+            raise HttpError(400)
         desc = data.get("description", "")
-        if data.get("clear") is True or (isinstance(desc, str) and not desc.strip()):
+        if data.get("clear") is True or (
+            not autonomous and isinstance(desc, str) and not desc.strip()
+        ):
             self.game.clear_objective()
             if data.get("cancel_active") is True:
                 await self.game.cancel_for_stop("operator_stop")
             return {"ok": True, "objective": None}
         auto_continue = data.get("auto_continue", True)
-        max_auto = data.get("max_auto_steps", 12)
+        max_auto = data.get("max_auto_steps", 30 if autonomous else 12)
         if type(auto_continue) is not bool or type(max_auto) is not int:
             raise HttpError(400)
+        text = (
+            AUTONOMOUS_OBJECTIVE_DESC
+            if autonomous and (desc == "" or desc is None)
+            else require_text(data, "description")
+        )
         self.game.clear_queued_goal()
         obj = self.game.set_objective(
-            require_text(data, "description"),
+            text,
             auto_continue=auto_continue,
             max_auto_steps=max_auto,
+            autonomous=autonomous,
         )
         if (
             obj.auto_continue

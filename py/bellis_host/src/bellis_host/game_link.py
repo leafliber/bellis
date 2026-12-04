@@ -1,6 +1,7 @@
 """Host endpoint for goals, pacing commands and game outcomes."""
 
 import asyncio
+import json
 import os
 import secrets
 from collections import deque
@@ -32,6 +33,44 @@ class GameLinkConfig:
             raise ValueError("invalid game link credential target")
 
 
+_AGENDA_STATUSES = frozenset({"pending", "active", "done", "skipped"})
+
+
+def _parse_agenda(raw: str) -> tuple[dict[str, str], ...]:
+    if not raw or len(raw) > 4096:
+        return ()
+    out: list[dict[str, str]] = []
+    with suppress(ValueError):
+        if isinstance(items := json.loads(raw), list):
+            for entry in cast(list[object], items)[:12]:
+                if not isinstance(entry, dict):
+                    continue
+                d = cast(dict[object, object], entry)
+                aid, title = d.get("id"), d.get("title")
+                st, note = d.get("status"), d.get("note", "")
+                if (
+                    isinstance(aid, str) and isinstance(title, str)
+                    and isinstance(st, str) and st in _AGENDA_STATUSES and isinstance(note, str)
+                ):  # fmt: skip
+                    out.append(
+                        {"id": aid[:32], "title": title[:48], "status": st, "note": note[:60]}
+                    )
+    return tuple(out)
+
+
+def _parse_facts(raw: str) -> tuple[dict[str, str], ...]:
+    if not raw or len(raw) > 2048:
+        return ()
+    with suppress(ValueError):
+        if isinstance(obj := json.loads(raw), dict):
+            return tuple(
+                {"key": k[:32], "value": v[:80]}
+                for k, v in list(cast(dict[object, object], obj).items())[:8]
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+            )
+    return ()
+
+
 @dataclass(frozen=True, slots=True)
 class GameLinkSnapshot:
     connected: bool
@@ -53,6 +92,8 @@ class GameLinkSnapshot:
     recent_steps: tuple[dict[str, object], ...] = ()
     current_plan: str = ""
     recent_milestones: tuple[str, ...] = ()
+    agenda: tuple[dict[str, str], ...] = ()
+    session_facts: tuple[dict[str, str], ...] = ()
 
 
 class HostGameLink:
@@ -91,6 +132,8 @@ class HostGameLink:
         self._recent_steps: deque[dict[str, object]] = deque(maxlen=8)
         self._current_plan = ""
         self._recent_milestones: deque[str] = deque(maxlen=6)
+        self._agenda: tuple[dict[str, str], ...] = ()
+        self._session_facts: tuple[dict[str, str], ...] = ()
         self._progress_goal: ev.GoalSet | None = None
         self.last_event: ev.FastEvent | None = None
         self._paused = self._closed = False
@@ -176,21 +219,10 @@ class HostGameLink:
         if not isinstance(rows, list) or type(status.get("degraded")) is not bool:
             return
         fields = (
-            "model_ref",
-            "model",
-            "provider_id",
-            "provider_name",
-            "display_name",
-            "protocol",
-            "is_primary",
-            "in_cooldown",
-            "cooldown_remaining_s",
-            "consecutive_failures",
-            "cooldown_until",
-            "last_error_code",
-            "last_status_code",
-            "last_success_at",
-        )
+            "model_ref", "model", "provider_id", "provider_name", "display_name", "protocol",
+            "is_primary", "in_cooldown", "cooldown_remaining_s", "consecutive_failures",
+            "cooldown_until", "last_error_code", "last_status_code", "last_success_at",
+        )  # fmt: skip
         candidates: list[dict[str, object]] = []
         for raw in cast(list[object], rows):
             if not isinstance(raw, dict):
@@ -217,7 +249,7 @@ class HostGameLink:
                 "cooldown_s",
                 "failure_threshold",
                 "degraded",
-            )
+            )  # fmt: skip
         }
         if any(isinstance(v, (dict, list)) for v in safe.values()):
             return
@@ -277,6 +309,8 @@ class HostGameLink:
             self._recent_steps.clear()
             self._current_plan = ""
             self._recent_milestones.clear()
+            self._agenda = ()
+            self._session_facts = ()
 
     def _receive_event(self, raw: object) -> None:
         if not self.connected:
@@ -295,6 +329,9 @@ class HostGameLink:
                 self._max_steps = event.max_steps
                 if event.action == "plan" and event.summary:
                     self._current_plan = event.summary[:120]
+                if event.action == "agenda":
+                    self._agenda = _parse_agenda(event.summary)
+                    self._session_facts = _parse_facts(event.observation)
                 if event.phase == "step_done":
                     self._recent_steps.append(
                         {
@@ -366,6 +403,8 @@ class HostGameLink:
         self._recent_steps.clear()
         self._current_plan = ""
         self._recent_milestones.clear()
+        self._agenda = ()
+        self._session_facts = ()
         self._progress_goal = None
         self._paused = False
         self.llm_status = self.synced_route = None
@@ -435,6 +474,7 @@ class HostGameLink:
             self._voice_state, self._screen_kind, tuple(self._narrative),
             self._phase, self._current_step, self._max_steps, tuple(self._recent_steps),
             self._current_plan, tuple(self._recent_milestones),
+            self._agenda, self._session_facts,
         )  # fmt: skip
 
     def _unpublish(self, target: str) -> None:

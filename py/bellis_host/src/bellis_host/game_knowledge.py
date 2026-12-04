@@ -60,6 +60,7 @@ def build_objective_goal(objective: SessionObjective) -> GoalSet:
         max_steps=remaining,
         timeout_s=1800.0,
         continuous=True,
+        autonomous=objective.autonomous,
     )
 
 
@@ -130,6 +131,7 @@ def parse_game_directive(
         fields.setdefault("max_steps", 8)
         fields.setdefault("trace_id", None)
         fields.setdefault("continuous", False)
+        fields.setdefault("autonomous", False)
         goal = ev.GoalSet.from_dict({"type": ev.GoalSet.TAG, "timeout_s": timeout, **fields})
         if goal.max_steps > 20:
             raise ValueError("max_steps must be between 1 and 20")

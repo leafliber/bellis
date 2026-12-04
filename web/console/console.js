@@ -36,6 +36,7 @@ let pollTimer = 0;
 const busyButtons = new Set();
 const statusListeners = new Set();
 const sessionListeners = new Set();
+const tabListeners = new Set();
 
 const tReason = code => {
   if (!code) return "";
@@ -148,44 +149,26 @@ function endSession() {
 }
 
 function renderUnknownIntents(items) {
-  const box = el("unknown-intents-box");
-  const list = el("unknown-intents-list");
+  const box = el("unknown-intents-box"), list = el("unknown-intents-list");
   if (!items || !items.length) {
-    box.hidden = true;
-    renderedUnknownKey = "";
-    list.replaceChildren();
-    return;
+    box.hidden = true; renderedUnknownKey = ""; list.replaceChildren(); return;
   }
   box.hidden = false;
   const sig = items.map(item => item.id + ":" + item.updated_at_ms).join(",");
   if (sig === renderedUnknownKey) return;
   renderedUnknownKey = sig;
   list.replaceChildren(...items.map(item => {
-    const li = document.createElement("li");
-    li.className = "intent-item";
-    const head = document.createElement("div");
-    head.className = "intent-head";
-    const title = document.createElement("strong");
-    title.textContent = "#" + item.id + " " + item.intent_type + " → " + item.target;
-    const meta = document.createElement("span");
-    meta.className = "muted";
+    const li = node("li", undefined, "intent-item"), head = node("div", undefined, "intent-head");
     const stamp = item.updated_at_ms ? new Date(item.updated_at_ms).toLocaleTimeString() : "";
-    meta.textContent = [item.source, item.error, stamp].filter(Boolean).join(" · ");
-    head.append(title, meta);
-    const actions = document.createElement("div");
-    actions.className = "controls";
-    for (const [outcome, label, cls] of [
-      ["succeeded", "确认已生效（结案）", "primary"],
-      ["failed", "确认未生效（标记失败）", ""],
-    ]) {
-      const btn = document.createElement("button");
-      btn.type = "button";
+    head.append(
+      node("strong", "#" + item.id + " " + item.intent_type + " → " + item.target),
+      node("span", [item.source, item.error, stamp].filter(Boolean).join(" · "), "muted"),
+    );
+    const actions = node("div", undefined, "controls");
+    for (const [outcome, label, cls] of [["succeeded", "确认已生效（结案）", "primary"], ["failed", "确认未生效（标记失败）", ""]]) {
+      const btn = button(label, () => runAction(btn, () => api("intents/resolve", {intent_id: item.id, outcome}), "意图 #" + item.id + " 已结案"));
       if (cls) btn.className = cls;
-      btn.textContent = label;
       btn.disabled = sessionEnded;
-      btn.addEventListener("click", () => runAction(btn, () => api("intents/resolve", {
-        intent_id: item.id, outcome,
-      }), "意图 #" + item.id + " 已结案"));
       actions.append(btn);
     }
     li.append(head, actions);
@@ -231,15 +214,38 @@ el("btn-reset-history").addEventListener("click", () => {
   runAction(el("btn-reset-history"), async () => {
     const res = await api("control/reset-history", {clear_knowledge: clearKnowledge});
     await refreshMemories();
-    if (clearKnowledge && el("game-knowledge")?.open) el("refresh-game-knowledge")?.click();
+    if (clearKnowledge) el("refresh-game-knowledge")?.click();
     return res;
   }, res => {
     const c = res?.cleared || {};
     return `已清空 ${c.public_memories || 0} 条公开记忆` + (clearKnowledge ? `、${c.game_knowledge || 0} 条长期经验` : "");
   });
 });
-el("memories").addEventListener("toggle", () => { if (el("memories").open) loadMemories(); });
 sessionListeners.add(() => el("memory-list").replaceChildren());
+
+function shortRef(ref) {
+  if (!ref) return "";
+  const idx = ref.indexOf("/");
+  return idx >= 0 ? ref.slice(idx + 1) : ref;
+}
+
+function renderRoutePills(s) {
+  const llm = s.llm_status || {};
+  for (const [slotId, pillId, label] of [
+    ["slow_director", "pill-llm-slow", "主播 LLM"],
+    ["fast_vlm", "pill-llm-fast", "游戏 VLM"],
+  ]) {
+    const st = llm[slotId];
+    const name = shortRef(st?.active_ref || st?.primary_ref) || "未选";
+    const text = !st ? "未配置" : (st.degraded ? "备用 " + name : name);
+    setPill(pillId, label + " · " + text, !st ? "off" : st.degraded ? "warn" : st.primary_ref ? "ok" : "off");
+  }
+  const tts = s.tts_status;
+  const tName = shortRef(tts?.active_ref || tts?.primary_ref) || "未选";
+  const tWarn = Boolean(tts && (tts.degraded || (tts.primary_ref && tts.primary_issue)));
+  setPill("pill-tts", "语音 TTS · " + (!tts ? "未配置" : tWarn ? "备用 " + tName : tName),
+    !tts ? "off" : tWarn ? "warn" : tts.primary_ref ? "ok" : "off");
+}
 
 function renderStatus(s) {
   lastStatus = s;
@@ -289,6 +295,7 @@ function renderStatus(s) {
     const connected = s.bilibili.connected;
     setPill("pill-bilibili", "B站弹幕 · " + (connected ? "已连接" : "重连中"), connected ? "ok" : "warn");
   }
+  renderRoutePills(s);
 
   setDisabled("btn-say", !live || !s.stage_connected);
   setDisabled("btn-interrupt", !live);
@@ -426,6 +433,8 @@ function showTab(id) {
     el(tab.getAttribute("aria-controls")).hidden = !active;
     if (active) tab.focus();
   }
+  if (id === "tab-data") loadMemories();
+  tabListeners.forEach(listener => listener(id));
 }
 tabs.forEach((tab, i) => {
   tab.addEventListener("click", () => showTab(tab.id));
@@ -436,8 +445,9 @@ tabs.forEach((tab, i) => {
     showTab(tabs[(index + tabs.length) % tabs.length].id);
   });
 });
-el("manage-models").addEventListener("click", () => showTab("tab-settings"));
-el("manage-tts").addEventListener("click", () => showTab("tab-tts"));
+el("pill-llm-slow").addEventListener("click", () => showTab("tab-settings"));
+el("pill-llm-fast").addEventListener("click", () => showTab("tab-settings"));
+el("pill-tts").addEventListener("click", () => showTab("tab-tts"));
 
 const field = (form, name) => form.elements.namedItem(name);
 function node(tag, text, className) {
@@ -477,6 +487,7 @@ window.BellisConsole = {
     sessionListeners.add(listener);
     if (sessionEnded) listener();
   },
+  onTabChange(listener) { tabListeners.add(listener); },
   isSessionEnded: () => sessionEnded,
 };
 connect();
