@@ -22,24 +22,17 @@ cred_targets = ["ark.bellis", "ark.bellis-game-runtime"]
 [input]
 click_buttons = ["left"]
 scroll = true
+drag = true
 hold_keys = ["w", "a", "s", "d"]
 max_hold_ms = 1800
 press_duration_ms = 60
 max_rate = 3.0
 click_regions = [{ left = 0.01, top = 0.01, right = 0.99, bottom = 0.99 }]
 forbidden_zones = [{ left = 0.97, top = 0.0, right = 1.0, bottom = 0.025 }]
-controls_hint = """Game-specific PC controls:
-- In 3D overworld exploration, the mouse cursor is locked to the camera and CANNOT click HUD icons directly. ALWAYS use key_press hotkeys from overworld (once a 2D menu/panel is open, the cursor unlocks and click/scroll work):
-  - f4: open Interastral Peace Guide (星际和平指南 / 每日实训 / 生存索引) directly
-  - esc: open Phone menu (手机菜单) or close the current menu
-  - j: open Missions / Quests list (任务列表)
-  - m: open Map / Teleport (地图)
-  - v: toggle quest navigation marker (追踪导航)
-  - f: interact / talk / activate nearby prompt
-  - space: advance dialogue or confirm
-  - w/a/s/d via hold_key: move character in overworld
-  - r: toggle Auto-Battle (自动战斗) during combat; once Auto-Battle is active, use wait (3000-5000 ms) until battle ends/result appears and NEVER click top-right combat HUD icons (pause/speed/auto-battle); q/e/1/2/3/4: combat skills/ultimates
-- NEVER click embedded browser / webview launcher icons in the Phone Menu or HUD (游戏工具, 公告, 社区, 米游社, 攻略, 客服, 问卷, 特别活动网页, 反馈, etc.), as they open an external browser window outside capture and interrupt control. Prefer keyboard hotkeys (f4, esc, j, m) instead of clicking small Phone Menu icons."""
+controls_hint = """PC controls:
+- 3D overworld locks cursor to camera: use key_press hotkeys (f4: open Interastral Peace Guide; esc: Phone/back; j: Missions; m: Map; v: Nav; f: Interact; space: Dialogue/confirm; w/a/s/d hold_key: move). In 2D menus/minigames, click/scroll/drag work directly.
+- Combat: r toggles Auto-Battle; once active, wait 3000-5000 ms (never click top-right HUD); q/e/1-4 for skills.
+- NEVER click webview/browser icons (游戏工具/公告/社区/米游社/攻略/客服/问卷/反馈)."""
 
 [input.keys]
 esc = 1

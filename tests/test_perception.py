@@ -337,7 +337,7 @@ async def test_vlm_payload_and_close(options: bool, tmp_path: Path) -> None:
     assert payload == {
         "model": CONFIG.model,
         "max_tokens": 4096,
-        "temperature": 0.0,
+        "temperature": 0.2,
         "messages": [
             {"role": "system", "content": "private-system"},
             {
@@ -457,3 +457,14 @@ async def test_vlm_failures(
     assert (
         record["span"] == "vlm.call" and not record["ok"] and record["attrs"]["error_code"] == code
     )
+
+
+def test_parse_strict_json_object_handles_llamacpp_unopened_think_prefix() -> None:
+    raw = 'Looking at screen [100,200] {"hint":1}.\n</think>\n{"observation":"ok","action":"done"}'
+    assert parse_strict_json_object(raw) == {"observation": "ok", "action": "done"}
+    # A literal </think> inside an already-JSON object must NOT be stripped.
+    literal = '{"observation":"saw </think> text","action":"done"}'
+    assert parse_strict_json_object(literal) == {
+        "observation": "saw </think> text",
+        "action": "done",
+    }

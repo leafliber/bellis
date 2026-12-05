@@ -17,6 +17,12 @@ from .frame import (
     signature_distance,
 )
 from .profile import AgendaActivity, GameProfile, ProfileError, VlmProfileConfig, load_game_profile
+from .search import (
+    DOUBAO_SEARCH_URL,
+    DoubaoSearchClient,
+    SearchHit,
+    SearchResult,
+)
 from .vlm import (
     VlmClient,
     VlmConfig,
@@ -49,6 +55,7 @@ from .voice import (
 )
 
 __all__ = [
+    "DOUBAO_SEARCH_URL",
     "SILERO_VAD_SHA256",
     "SILERO_VAD_SIZE",
     "SILERO_VAD_URL",
@@ -57,6 +64,7 @@ __all__ = [
     "AudioFrame",
     "AudioFrontend",
     "AudioReader",
+    "DoubaoSearchClient",
     "EncodedFrame",
     "FrameDiff",
     "FrameLuma",
@@ -66,6 +74,8 @@ __all__ = [
     "PixelRect",
     "ProfileError",
     "Resampler",
+    "SearchHit",
+    "SearchResult",
     "SileroVad",
     "SpeechModel",
     "VlmClient",

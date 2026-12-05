@@ -73,7 +73,11 @@ def apply_objective_event(
     paused_for_takeover: bool,
 ) -> tuple[SessionObjective, bool]:
     if isinstance(event, StepProgress) and event.action == "milestone" and event.status == "done":
-        completed = min(obj.max_auto_steps, obj.completed_steps + 1)
+        completed = (
+            obj.completed_steps + 1
+            if obj.autonomous
+            else min(obj.max_auto_steps, obj.completed_steps + 1)
+        )
         return replace(obj, completed_steps=completed), paused_for_takeover
     if isinstance(event, GoalCompleted):
         completed = (
@@ -166,8 +170,8 @@ def parse_game_directive(
 
 _GAME_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _RISKY_ACTION = re.compile(
-    r"商城|抽卡|跃迁|充值|氪金|购买|支付|消费|删除|注销|卸载|解绑|改密码|修改设置|系统设置"
-    r"|alt\+f4|关机|重启电脑|top-?up|gacha|warp|purchase|delete|settings|uninstall"
+    r"商城|抽卡|跃迁|充值|氪金|支付|星琼|古老梦华|现金|删除|注销|卸载|解绑|改密码|修改设置"
+    r"|系统设置|alt\+f4|关机|重启电脑|top-?up|gacha|warp|real.?money|delete|settings|uninstall"
 )
 
 

@@ -215,7 +215,9 @@ async def test_real_work_queued_during_idle_turn_runs_next() -> None:
         assert contexts(model)[1]["candidates"][0]["text"] == "你好"
 
 
-@pytest.mark.parametrize("director", [BASE.director, replace(IDLE, max_consecutive_idle=0)])
+@pytest.mark.parametrize(
+    "director", [replace(BASE.director, idle_interval_s=0.0), replace(IDLE, max_consecutive_idle=0)]
+)
 async def test_idle_disabled(director: DirectorConfig) -> None:
     async with running(replace(BASE, director=director)) as (_, browser, model):
         assert (await browser.api(LIVE, {}))[0] == 200

@@ -20,6 +20,7 @@ from bellis_common.telemetry import JsonlTelemetry
 from bellis_game.io import AudioRing, CoreClient, CoreClientOptions, FrameRing, find_core_executable
 from bellis_game.io.protocol import Producer
 from bellis_game.perception import (
+    DoubaoSearchClient,
     GameProfile,
     VlmClient,
     VlmConfig,
@@ -46,6 +47,8 @@ _AUDIO_SAMPLE_RATE = 48_000
 _AUDIO_CHANNELS = 2
 _AUDIO_BLOCK_CAPACITY = 9600
 _AUDIO_BLOCK_COUNT = 32
+_ADVISOR_MAX_TOKENS = 4096
+_ADVISOR_MIN_TIMEOUT_S = 60.0
 
 
 def _runtime_parser() -> argparse.ArgumentParser:
@@ -133,6 +136,26 @@ def advisor_route(args: argparse.Namespace) -> ResolvedRoute:
     return ResolvedRoute("slow_director", None, "unconfigured", (), 60.0, 2)
 
 
+def _search_client(
+    args: argparse.Namespace,
+    profile: GameProfile,
+    adv_route: ResolvedRoute,
+    telemetry: JsonlTelemetry | None,
+) -> DoubaoSearchClient:
+    store = LlmConfigStore(args.llm_config)
+    fallback_providers = (
+        ()
+        if store.exists()
+        else tuple(c.provider for c in VlmConfig.from_profile(profile.vlm).to_route().candidates)
+    )
+    return DoubaoSearchClient(
+        route=adv_route,
+        providers=fallback_providers,
+        config_store=store,
+        telemetry=telemetry,
+    )
+
+
 def _core_client(
     options: CoreClientOptions, receiver: Callable[[], ActionExecutor | GameSession]
 ) -> CoreClient:
@@ -152,6 +175,7 @@ async def open_loop(
     telemetry: JsonlTelemetry | None,
     *,
     advisor: VlmClient | None = None,
+    searcher: DoubaoSearchClient | None = None,
     audio_ring: AudioRing | None = None,
     voice: VoiceMonitor | None = None,
     on_step: Callable[[ActionRecord], None] | None = None,
@@ -170,6 +194,7 @@ async def open_loop(
         profile,
         producer,
         advisor=advisor,
+        searcher=searcher,
         telemetry=telemetry,
         voice=voice,
         on_step=on_step,
@@ -289,8 +314,17 @@ async def _serve(args: argparse.Namespace) -> int:
     print(f"[game-agent] starting {profile.game_id} ({profile.window.process_name})", flush=True)
     async with AsyncExitStack() as stack:
         telemetry, vlm, ring, audio_ring = await _resources(stack, args, profile)
+        adv_route = advisor_route(args)
         advisor = await stack.enter_async_context(
-            VlmClient(advisor_route(args), telemetry=telemetry)
+            VlmClient(
+                adv_route,
+                telemetry=telemetry,
+                max_tokens_cap=_ADVISOR_MAX_TOKENS,
+                min_timeout_s=_ADVISOR_MIN_TIMEOUT_S,
+            )
+        )
+        searcher = await stack.enter_async_context(
+            _search_client(args, profile, adv_route, telemetry)
         )
 
         core = _core_client(core_options(args), lambda: session)
@@ -301,7 +335,8 @@ async def _serve(args: argparse.Namespace) -> int:
             on_change=lambda snap: session.on_voice_changed(snap.state.value, snap.reason),
         )
         session = GameSession(
-            core, ring, vlm, profile, config, advisor=advisor, telemetry=telemetry, voice=voice,
+            core, ring, vlm, profile, config, advisor=advisor, searcher=searcher,
+            telemetry=telemetry, voice=voice,
             lock_vlm_route=args.base_url is not None or args.model is not None,
             on_connected=lambda: print(
                 f"[game-agent] connected host ({args.link_cred})", flush=True
@@ -334,9 +369,22 @@ async def _run(args: argparse.Namespace) -> int:
     options = core_options(args)
     async with AsyncExitStack() as stack:
         telemetry, vlm, ring, audio_ring = await _resources(stack, args, profile)
+        adv_route = advisor_route(args) if continuous else None
         advisor = (
-            await stack.enter_async_context(VlmClient(advisor_route(args), telemetry=telemetry))
-            if continuous
+            await stack.enter_async_context(
+                VlmClient(
+                    adv_route,
+                    telemetry=telemetry,
+                    max_tokens_cap=_ADVISOR_MAX_TOKENS,
+                    min_timeout_s=_ADVISOR_MIN_TIMEOUT_S,
+                )
+            )
+            if adv_route is not None
+            else None
+        )
+        searcher = (
+            await stack.enter_async_context(_search_client(args, profile, adv_route, telemetry))
+            if adv_route is not None
             else None
         )
         voice = _build_voice_monitor(audio_ring, args.vad_model)
@@ -348,6 +396,7 @@ async def _run(args: argparse.Namespace) -> int:
             vlm,
             telemetry,
             advisor=advisor,
+            searcher=searcher,
             audio_ring=audio_ring,
             voice=voice,
             on_step=(lambda record: _log_json("[step]", record.to_prompt_dict()))

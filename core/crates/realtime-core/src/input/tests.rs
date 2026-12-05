@@ -34,6 +34,7 @@ struct MockWin32 {
 struct MockInner {
     targets: Vec<Option<Target>>,
     cursor: usize,
+    cursor_pos: Option<(i32, i32)>,
     swapped: bool,
     accept: Option<usize>,
     down_scans: Vec<u16>,
@@ -76,6 +77,10 @@ impl Win32 for MockWin32 {
 
     fn buttons_swapped(&self) -> bool {
         self.inner().swapped
+    }
+
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        self.inner().cursor_pos
     }
 
     fn send(&self, events: &[Event]) -> u32 {
@@ -329,6 +334,7 @@ fn residual_verification_repairs_stuck_keys_and_rechecks() {
         click_buttons: vec![MouseButton::Left],
         press_keys: vec![0x11],
         scroll: false,
+        drag: false,
         click_regions: vec![NormRect {
             left: 0.0,
             top: 0.0,

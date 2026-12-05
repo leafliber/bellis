@@ -17,7 +17,7 @@ type ActivityStatus = Literal["pending", "active", "done", "skipped"]
 _UNRECOVERABLE_STUCK = frozenset(
     {"cancelled", "no_fresh_frame", "decision_unavailable", "rejected", "loop_error"}
 )
-_MAX_FACTS = 8
+_MAX_FACTS = 12
 
 
 def is_recoverable_stuck(reason: str, detail: str) -> bool:
@@ -64,7 +64,8 @@ class SessionNotebook:
 
     objective: str
     autonomous: bool = False
-    plan: deque[str] = field(default_factory=lambda: deque(maxlen=4))
+    strategy: str = ""
+    plan: deque[str] = field(default_factory=lambda: deque(maxlen=6))
     completed: deque[str] = field(default_factory=lambda: deque(maxlen=12))
     failed: deque[str] = field(default_factory=lambda: deque(maxlen=6))
     hints: deque[str] = field(default_factory=lambda: deque(maxlen=8))
@@ -177,11 +178,15 @@ class SessionNotebook:
         self._merge(self.hints, hints)
         self._merge(self.avoid, avoid)
 
-    def set_plan(self, steps: Sequence[str], *, extra_avoid: Sequence[str] = ()) -> None:
+    def set_plan(
+        self, steps: Sequence[str], *, extra_avoid: Sequence[str] = (), strategy: str = ""
+    ) -> None:
         self.plan.clear()
-        for step in steps[:4]:
+        for step in steps[:5]:
             if text := " ".join(step.split())[:140].strip():
                 self.plan.append(text)
+        if strategy:
+            self.strategy = " ".join(strategy.split())[:240].strip()
         if extra_avoid:
             self._merge(self.avoid, extra_avoid)
 
@@ -235,6 +240,8 @@ class SessionNotebook:
             data["agenda"] = [item.to_prompt_dict() for item in self.agenda]
         if self.facts:
             data["facts"] = dict(self.facts)
+        if self.strategy:
+            data["strategy"] = self.strategy
         upcoming = list(self.plan)[1:] if omit_active else list(self.plan)
         if upcoming:
             data["upcoming_plan"] = upcoming
@@ -268,8 +275,8 @@ class ContinuousState:
             self.notebook.active_milestone(),
             max_steps=self.per_milestone_steps,
             timeout_s=goal.timeout_s,
-            hints=tuple(self.notebook.hints),
-            avoid=tuple(self.notebook.avoid),
+            hints=tuple(self.notebook.hints)[-8:],
+            avoid=tuple(self.notebook.avoid)[-8:],
             continuous=True,
             autonomous=self.notebook.autonomous,
         )

@@ -131,7 +131,7 @@ def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputP
     table = _table(
         raw,
         "keys click_buttons scroll press_duration_ms max_rate click_regions forbidden_zones",
-        optional="hold_keys max_hold_ms controls_hint",
+        optional="drag hold_keys max_hold_ms controls_hint",
     )
     keys = _table(table["keys"])
     codes = {_text(name).casefold(): _int(code, 0xFFFF) for name, code in keys.items()}
@@ -160,6 +160,7 @@ def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputP
         controls_hint = _text(table["controls_hint"]).strip()
     excluded = {"keys", "hold_keys", "max_hold_ms", "controls_hint"}
     wire = {k: v for k, v in table.items() if k not in excluded}
+    wire.setdefault("drag", False)
     policy = InputPolicy.from_dict(
         dict(
             wire,
@@ -171,7 +172,9 @@ def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputP
     )
     if not 1 <= policy.press_duration_ms <= 500 or policy.max_rate <= 0:
         raise ProfileError("invalid input duration or rate")
-    if (policy.scroll or policy.click_buttons) and not policy.click_regions:
+    if policy.drag and not policy.click_buttons:
+        raise ProfileError("drag input requires click buttons")
+    if (policy.scroll or policy.drag or policy.click_buttons) and not policy.click_regions:
         raise ProfileError("pointer input requires click regions")
     if not all(map(valid_norm_rect, (*policy.click_regions, *policy.forbidden_zones))):
         raise ProfileError("invalid input rectangle")

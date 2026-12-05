@@ -21,6 +21,7 @@ from .config import (
     default_provider_cred_target,
     find_candidate_api_key,
     provider_has_api_key,
+    resolve_provider_api_key,
     seed_llm_config,
 )
 from .protocols import (
@@ -73,5 +74,6 @@ __all__ = [
     "fetch_provider_models",
     "find_candidate_api_key",
     "provider_has_api_key",
+    "resolve_provider_api_key",
     "test_provider_connection",
 ]

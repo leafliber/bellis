@@ -50,6 +50,21 @@ pub trait InputBackend: Send {
     fn configured(&mut self, policy: &InputPolicy) {
         let _ = policy;
     }
+
+    /// 读取当前光标相对目标窗口客户区的像素坐标（无桌面或测试替身可返回 `None`）。
+    fn cursor_client_pos(&self) -> Option<(i32, i32)> {
+        None
+    }
+
+    /// 仅移动光标到客户区像素坐标（携带会话标记，不触发点击）。
+    fn move_cursor(&mut self, _x: i32, _y: i32) -> Inject {
+        Inject::Done
+    }
+
+    /// 在当前光标位置直接发滚轮事件（供平滑移入完成后调用）。
+    fn scroll_here(&mut self, _notches: i32) -> Inject {
+        Inject::Done
+    }
 }
 
 /// 持续状态一项的身份：键按扫描码、鼠标键按键、轴按轴名。
@@ -178,6 +193,38 @@ impl InputLedger {
             .map_or(Inject::Done, |backend| backend.act(action))
     }
 
+    #[must_use]
+    pub fn cursor_client_pos(&self) -> Option<(i32, i32)> {
+        self.backend
+            .as_ref()
+            .and_then(|backend| backend.cursor_client_pos())
+    }
+
+    pub fn move_cursor(&mut self, x: i32, y: i32) -> Inject {
+        self.backend
+            .as_mut()
+            .map_or(Inject::Done, |backend| backend.move_cursor(x, y))
+    }
+
+    pub fn scroll_here(&mut self, notches: i32) -> Inject {
+        self.backend
+            .as_mut()
+            .map_or(Inject::Done, |backend| backend.scroll_here(notches))
+    }
+
+    pub fn lift_momentary_now(&mut self) -> bool {
+        let backend = &mut self.backend;
+        let mut accepted = true;
+        self.transients.retain(|transient| {
+            let released = backend
+                .as_mut()
+                .is_none_or(|b| b.end_momentary(&transient.momentary));
+            accepted &= released;
+            !released
+        });
+        accepted
+    }
+
     pub fn begin_momentary(&mut self, momentary: Momentary, lift_ns: u64) -> Inject {
         let result = self
             .backend
@@ -293,6 +340,10 @@ pub(crate) mod tests {
                 Action::Click(click) => format!("click {} at {},{}", click.id, click.x, click.y),
                 Action::KeyPress(press) => format!("press {} {:#x}", press.id, press.scan_code),
                 Action::Scroll(scroll) => format!("scroll {} {}", scroll.id, scroll.notches),
+                Action::Drag(drag) => format!(
+                    "drag {} {},{}->{},{} {}ms",
+                    drag.id, drag.from_x, drag.from_y, drag.to_x, drag.to_y, drag.duration_ms
+                ),
                 Action::MouseMove(moved) => format!("move {} {},{}", moved.id, moved.dx, moved.dy),
             };
             self.0.lock().unwrap().push(text);

@@ -4,12 +4,14 @@ use std::collections::VecDeque;
 
 use super::lease::{Granted, Lease, Refusal};
 use super::plan::{Current, Outcomes, Plan, nanos};
+use super::pointer::PointerOp;
 use super::{LeaseGrant, Limits, Notice, Notices};
 use crate::capture::FrameStatus;
 use crate::clock;
 use crate::input::{InputLedger, Policy};
 use crate::protocol::{
-    InputReleasedParams, LeaseRenewParams, Producer, ReleaseReason, ReleaseVerification,
+    ActionOutcome, DropReason, Dropped, InputReleasedParams, LeaseRenewParams, Producer,
+    ReleaseReason, ReleaseVerification, Uncertain,
 };
 
 #[derive(Clone)]
@@ -32,6 +34,7 @@ pub(super) struct State {
     pub(super) pending_verification: Option<PendingVerification>,
     pub(super) last_verification_posted: Option<(u64, ReleaseVerification)>,
     pub(super) plan: Plan,
+    pub(super) pointer: Option<PointerOp>,
     pub(super) policy: Option<Policy>,
     pub(super) requires_policy: bool,
     pub(super) rate: VecDeque<u64>,
@@ -103,6 +106,20 @@ impl State {
         };
         let released_at_ns = clock::now_ns();
         let mut outcomes = first;
+        if let Some(op) = self.pointer.take() {
+            let outcome = if op.is_dragging() {
+                ActionOutcome::Uncertain(Uncertain {
+                    id: op.action_id,
+                    at_ns: released_at_ns,
+                })
+            } else {
+                ActionOutcome::Dropped(Dropped {
+                    id: op.action_id,
+                    reason: DropReason::Released,
+                })
+            };
+            outcomes.add(op.block_seq, outcome);
+        }
         self.plan.clear(&mut outcomes);
         notices.0.push(Notice::Released(InputReleasedParams {
             release_id,
@@ -313,6 +330,7 @@ impl State {
         if self.max_hold_exceeded(now) {
             self.release_current(ReleaseReason::MaxHold, notices);
         }
+        self.step_pointer(now, frames, limits, notices);
         self.run_due_entries(now, frames, limits, notices);
         if let Some(active) = self.plan.active
             && now >= active.deadline_ns

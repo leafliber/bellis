@@ -347,11 +347,9 @@ class HostGameLink:
                         self._recent_milestones.append(event.summary[:120])
                     if self._on_event:
                         self._on_event(event)
+                elif event.phase == "advising" and event.action == "advisor" and self._on_event:
+                    self._on_event(event)
                 break
-            return
-        if isinstance(event, ev.LessonLearned):
-            if self._on_event:
-                self._on_event(event)
             return
         self.last_event = event
         if isinstance(event, ev.GameVoiceChanged):

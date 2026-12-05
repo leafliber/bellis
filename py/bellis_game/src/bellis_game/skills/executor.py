@@ -45,7 +45,7 @@ class ExecutionStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ExecutionConfig:
-    action_deadline_s: float = 0.8
+    action_deadline_s: float = 1.4
     receipt_timeout_s: float = 1.5
     post_action_delay_s: float = 0.6
     verify_timeout_s: float = 1.5
@@ -85,6 +85,19 @@ class ExecutionOutcome:
         return replace(
             self, status=ExecutionStatus.CONTROL_RELEASED, detail=rel.reason, release=rel
         )
+
+
+def _drag_rois(proposal: actions.InputProposal) -> tuple[rpc.NormRect, rpc.NormRect] | None:
+    if not isinstance(proposal, actions.DragProposal):
+        return None
+    pad = 0.06
+
+    def box(x: float, y: float) -> rpc.NormRect:
+        return rpc.NormRect(
+            max(0.0, x - pad), max(0.0, y - pad), min(1.0, x + pad), min(1.0, y + pad)
+        )
+
+    return box(proposal.from_nx, proposal.from_ny), box(proposal.to_nx, proposal.to_ny)
 
 
 class ActionExecutor:
@@ -230,8 +243,10 @@ class ActionExecutor:
         outcome: ExecutionOutcome,
         *,
         before_frame: RingFrame,
+        ref_frame: RingFrame | None = None,
         min_capture_ns: int,
         verify_roi: rpc.NormRect | None,
+        drag_rois: tuple[rpc.NormRect, rpc.NormRect] | None = None,
         signal: asyncio.Future[rpc.InputReleasedParams],
         baseline_ratio: float = 0.0,
         baseline_mean: float = 0.0,
@@ -239,6 +254,8 @@ class ActionExecutor:
         cfg = self._cfg
         loop = asyncio.get_running_loop()
         base = before_frame.frame_number
+        compare = ref_frame if ref_frame is not None else before_frame
+        rebased = ref_frame is not None and ref_frame is not before_frame
         deadline = loop.time() + cfg.verify_timeout_s
         while not signal.done():
             remaining = deadline - loop.time()
@@ -246,35 +263,40 @@ class ActionExecutor:
                 return replace(outcome, status=ExecutionStatus.NO_NEW_FRAME, detail="no new frame")
             frame = self._read_frame()
             if frame and frame.frame_number > base and frame.capture_ns >= min_capture_ns:
-                diff = perception.frame_diff(before_frame, frame, roi=verify_roi)
+                diff = perception.frame_diff(compare, frame, roi=verify_roi)
                 sig_diff = perception.signature_distance(
-                    perception.frame_signature(before_frame), perception.frame_signature(frame)
+                    perception.frame_signature(compare), perception.frame_signature(frame)
                 )
-                eff_ratio = min(
-                    max(cfg.min_changed_ratio, baseline_ratio * cfg.baseline_noise_factor),
-                    cfg.max_effective_changed_ratio,
-                )
+                scale = 1.1 if rebased else cfg.baseline_noise_factor
+                ratio_cap = 0.35 if rebased else cfg.max_effective_changed_ratio
+                eff_ratio = min(max(cfg.min_changed_ratio, baseline_ratio * scale), ratio_cap)
                 eff_mean = min(
-                    max(cfg.min_mean_abs_diff, baseline_mean * cfg.baseline_noise_factor),
-                    cfg.max_effective_mean_diff,
+                    max(cfg.min_mean_abs_diff, baseline_mean * scale), cfg.max_effective_mean_diff
                 )
                 changed = diff.changed_ratio >= eff_ratio or diff.mean_abs_diff >= eff_mean
+                drag_local_major = False
+                if drag_rois is not None and not rebased:
+                    src_diff = perception.frame_diff(compare, frame, roi=drag_rois[0])
+                    dst_diff = perception.frame_diff(compare, frame, roi=drag_rois[1])
+                    if dst_diff.changed_ratio >= 0.08 and (
+                        src_diff.changed_ratio >= 0.05 or changed
+                    ):
+                        changed = drag_local_major = True
                 level: Literal["none", "minor", "major"] = "none"
                 status = ExecutionStatus.NO_VISUAL_CHANGE
                 if changed:
                     status = ExecutionStatus.VERIFIED_CHANGED
-                    major = diff.changed_ratio >= cfg.minor_change_max_ratio
+                    major_ratio = (
+                        max(cfg.minor_change_max_ratio, baseline_ratio * 1.35)
+                        if rebased
+                        else cfg.minor_change_max_ratio
+                    )
+                    major = drag_local_major or diff.changed_ratio >= major_ratio
                     level = "major" if major or sig_diff >= cfg.major_signature_diff else "minor"
                 return replace(
-                    outcome,
-                    status=status,
-                    detail=status.value,
-                    after_frame=frame,
-                    diff=diff,
-                    change_level=level,
-                    signature_diff=sig_diff,
-                    baseline_ratio=baseline_ratio,
-                )
+                    outcome, status=status, detail=status.value, after_frame=frame, diff=diff,
+                    change_level=level, signature_diff=sig_diff, baseline_ratio=baseline_ratio,
+                )  # fmt: skip
             await asyncio.wait((signal,), timeout=min(cfg.poll_interval_s, remaining))
         return outcome.with_release(signal.result())
 
@@ -323,6 +345,9 @@ class ActionExecutor:
             baseline_diff = perception.frame_diff(before_frame, latest, roi=verify_roi)
             baseline_ratio = baseline_diff.changed_ratio
             baseline_mean = baseline_diff.mean_abs_diff
+        # Rebase onto the pre-injection frame when heavy 3D background motion (>8%) already
+        # drifted from before_frame during VLM inference, so dead clicks don't look "major".
+        ref_frame = latest if (latest is not None and baseline_ratio > 0.08) else None
         if isinstance(proposal, actions.HoldKeyProposal):
             outcome = ExecutionOutcome(
                 ExecutionStatus.NO_NEW_FRAME,
@@ -349,6 +374,7 @@ class ActionExecutor:
             return await self._verify_after_frame(
                 outcome,
                 before_frame=before_frame,
+                ref_frame=ref_frame,
                 min_capture_ns=before_frame.capture_ns + 1,
                 verify_roi=verify_roi,
                 signal=signal,
@@ -367,6 +393,12 @@ class ActionExecutor:
             baseline_ratio=baseline_ratio,
         )
 
+        receipt_timeout = cfg.receipt_timeout_s + (
+            proposal.duration_ms / 1000.0 + 0.5
+            if isinstance(proposal, actions.DragProposal)
+            else 0.0
+        )
+
         async def submit_and_wait() -> rpc.Rejected | rpc.ActionReceiptParams | None:
             if signal.done():
                 return None
@@ -374,7 +406,7 @@ class ActionExecutor:
             if isinstance(result, rpc.Rejected):
                 return result
             try:
-                return await asyncio.wait_for(receipt, cfg.receipt_timeout_s)
+                return await asyncio.wait_for(receipt, receipt_timeout)
             except TimeoutError:
                 return None
 
@@ -398,16 +430,13 @@ class ActionExecutor:
             return replace(outcome, status=ExecutionStatus.DROPPED, detail=event.reason)
         if isinstance(event, rpc.Uncertain):
             return replace(outcome, status=ExecutionStatus.UNCERTAIN, detail="execution uncertain")
+        drag_rois = _drag_rois(proposal) if verify_roi is None else None
         await asyncio.wait((signal,), timeout=cfg.post_action_delay_s)
         return await self._verify_after_frame(
-            outcome,
-            before_frame=before_frame,
-            min_capture_ns=event.at_ns,
-            verify_roi=verify_roi,
-            signal=signal,
-            baseline_ratio=baseline_ratio,
-            baseline_mean=baseline_mean,
-        )
+            outcome, before_frame=before_frame, ref_frame=ref_frame, min_capture_ns=event.at_ns,
+            verify_roi=verify_roi, drag_rois=drag_rois, signal=signal,
+            baseline_ratio=baseline_ratio, baseline_mean=baseline_mean,
+        )  # fmt: skip
 
     async def execute_wait(
         self, proposal: actions.WaitProposal, *, before_frame: RingFrame

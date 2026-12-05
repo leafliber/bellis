@@ -147,19 +147,27 @@ pub(super) fn action_id(action: &Action) -> u64 {
         Action::Click(click) => click.id,
         Action::KeyPress(press) => press.id,
         Action::Scroll(scroll) => scroll.id,
+        Action::Drag(drag) => drag.id,
         Action::MouseMove(moved) => moved.id,
     }
 }
 
 pub(super) fn has_coordinates(action: &Action) -> bool {
-    matches!(action, Action::Click(_) | Action::Scroll(_))
+    matches!(
+        action,
+        Action::Click(_) | Action::Scroll(_) | Action::Drag(_)
+    )
 }
 
-pub(super) fn coordinates(action: &Action) -> Option<(u32, u32)> {
+pub(super) fn coordinate_points(action: &Action) -> [Option<(u32, u32)>; 2] {
     match action {
-        Action::Click(click) => Some((click.x, click.y)),
-        Action::Scroll(scroll) => Some((scroll.x, scroll.y)),
-        Action::KeyPress(_) | Action::MouseMove(_) => None,
+        Action::Click(click) => [Some((click.x, click.y)), None],
+        Action::Scroll(scroll) => [Some((scroll.x, scroll.y)), None],
+        Action::Drag(drag) => [
+            Some((drag.from_x, drag.from_y)),
+            Some((drag.to_x, drag.to_y)),
+        ],
+        Action::KeyPress(_) | Action::MouseMove(_) => [None, None],
     }
 }
 

@@ -19,6 +19,7 @@ pub struct InputPolicy {
     pub click_buttons: Vec<MouseButton>,
     pub press_keys: Vec<u16>,
     pub scroll: bool,
+    pub drag: bool,
     pub click_regions: Vec<NormRect>,
     pub forbidden_zones: Vec<NormRect>,
     pub press_duration_ms: u32,
@@ -85,6 +86,7 @@ pub enum Action {
     Click(Click),
     KeyPress(KeyPress),
     Scroll(Scroll),
+    Drag(Drag),
     MouseMove(MouseMove),
 }
 
@@ -111,6 +113,18 @@ pub struct Scroll {
     pub x: u32,
     pub y: u32,
     pub notches: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Drag {
+    pub id: u64,
+    pub from_x: u32,
+    pub from_y: u32,
+    pub to_x: u32,
+    pub to_y: u32,
+    pub button: MouseButton,
+    pub duration_ms: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

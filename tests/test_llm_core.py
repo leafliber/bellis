@@ -813,3 +813,42 @@ async def test_chat_finish_without_done(reason: str) -> None:
                 _ = [text async for text in client.stream_chat(TEXT)]
     finally:
         await client.close()
+
+
+async def test_local_openai_chat_disables_thinking_and_handles_reasoning_truncation() -> None:
+    seen: list[dict[str, object]] = []
+
+    def respond(req: httpx2.Request) -> httpx2.Response:
+        seen.append(json.loads(req.content))
+        if len(seen) == 1:
+            return httpx2.Response(
+                200,
+                json={"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": "", "reasoning_content": "still thinking..."},
+                        "finish_reason": "length",
+                    }
+                ]
+            },
+        )
+
+    base = candidate("openai_chat")
+    local_c = replace(
+        base,
+        provider=replace(base.provider, base_url="http://127.0.0.1:8080/v1", auth_mode="none"),
+        model=replace(base.model, reasoning_effort="none"),
+    )
+    client = LlmProtocolClient(transport=httpx2.MockTransport(respond))
+    try:
+        res = await client.complete(local_c, TEXT)
+        assert res.text == "OK"
+        assert seen[0]["chat_template_kwargs"] == {"enable_thinking": False}
+        with pytest.raises(LlmCallError, match="truncated"):
+            await client.complete(local_c, TEXT)
+    finally:
+        await client.close()

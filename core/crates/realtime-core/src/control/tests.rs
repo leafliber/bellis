@@ -7,7 +7,7 @@ use crate::capture::{FrameStatus, Geometry};
 use crate::control::{Configured, Control, Limits, Notice, Notices, Rejection, check_block};
 use crate::input::ledger::tests::{Recorder, axis, key};
 use crate::protocol::{
-    Action, ActionBlock, ActionOutcome, ActionSubmitResult, Click, ControlStep, DropReason,
+    Action, ActionBlock, ActionOutcome, ActionSubmitResult, Click, ControlStep, Drag, DropReason,
     InputPolicy, KeyPress, LatestFrame, LeaseRenewParams, LeaseStatus, MouseButton, NormRect,
     Producer, ProducerHeartbeatParams, RejectReason, ReleaseReason,
 };
@@ -188,6 +188,7 @@ fn policy_enforces_whitelist_regions_rate_momentary_and_max_hold() {
         click_buttons: vec![MouseButton::Left],
         press_keys: vec![0x1C],
         scroll: false,
+        drag: false,
         click_regions: vec![NormRect {
             left: 0.0,
             top: 0.0,
@@ -367,4 +368,360 @@ fn check_block_and_heartbeat_rejections() {
         Rejection::StaleSeq
     );
     let _ = DropReason::Duplicate;
+}
+
+#[derive(Clone)]
+struct CursorRecorder {
+    pos: Arc<std::sync::Mutex<(i32, i32)>>,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl CursorRecorder {
+    fn new(start: (i32, i32)) -> Self {
+        Self {
+            pos: Arc::new(std::sync::Mutex::new(start)),
+            log: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+}
+
+impl crate::input::InputBackend for CursorRecorder {
+    fn press(&mut self, _input: &crate::protocol::HeldInput) -> crate::input::Inject {
+        crate::input::Inject::Done
+    }
+
+    fn release(&mut self, _input: &crate::protocol::HeldInput) -> bool {
+        true
+    }
+
+    fn act(&mut self, _action: &Action) -> crate::input::Inject {
+        crate::input::Inject::Done
+    }
+
+    fn begin_momentary(&mut self, momentary: &crate::input::Momentary) -> crate::input::Inject {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("begin {momentary:?}"));
+        crate::input::Inject::Done
+    }
+
+    fn end_momentary(&mut self, momentary: &crate::input::Momentary) -> bool {
+        self.log.lock().unwrap().push(format!("end {momentary:?}"));
+        true
+    }
+
+    fn released_all(&mut self, reason: ReleaseReason, _release_id: u64) {
+        self.log.lock().unwrap().push(format!("release {reason:?}"));
+    }
+
+    fn cursor_client_pos(&self) -> Option<(i32, i32)> {
+        Some(*self.pos.lock().unwrap())
+    }
+
+    fn move_cursor(&mut self, x: i32, y: i32) -> crate::input::Inject {
+        *self.pos.lock().unwrap() = (x, y);
+        self.log.lock().unwrap().push(format!("move {x},{y}"));
+        crate::input::Inject::Done
+    }
+
+    fn scroll_here(&mut self, notches: i32) -> crate::input::Inject {
+        self.log.lock().unwrap().push(format!("scroll {notches}"));
+        crate::input::Inject::Done
+    }
+}
+
+fn pointer_test_harness(start: (i32, i32)) -> (Arc<FrameStatus>, CursorRecorder, Control) {
+    let frames = Arc::new(FrameStatus::default());
+    frames.record(
+        LatestFrame {
+            frame_number: 1,
+            capture_ns: T0,
+        },
+        Geometry {
+            width: 1000,
+            height: 1000,
+            dpi: 96,
+        },
+        None,
+    );
+    let rec = CursorRecorder::new(start);
+    let control = Control::new(
+        Limits {
+            heartbeat_timeout: Duration::from_millis(2000),
+            max_frame_age: Duration::from_millis(500),
+        },
+        Arc::clone(&frames),
+        Some(Box::new(rec.clone())),
+        true,
+    );
+    let policy = InputPolicy {
+        click_buttons: vec![MouseButton::Left],
+        press_keys: vec![],
+        scroll: true,
+        drag: true,
+        click_regions: vec![NormRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        }],
+        forbidden_zones: vec![NormRect {
+            left: 0.9,
+            top: 0.9,
+            right: 1.0,
+            bottom: 1.0,
+        }],
+        press_duration_ms: 40,
+        max_rate: 10.0,
+        hold_keys: vec![],
+        hold_buttons: vec![],
+        max_hold_ms: None,
+    };
+    assert_eq!(control.configure(&policy).unwrap(), Configured::Accepted);
+    control
+        .grant_lease(
+            &LeaseRenewParams {
+                token: 1,
+                expires_ns: T0 + 10_000 * MS,
+            },
+            || T0,
+        )
+        .0
+        .unwrap();
+    control.heartbeat(&beat("a", 1, 1), T0).unwrap();
+    (frames, rec, control)
+}
+
+fn record_pointer_frame(frames: &FrameStatus, n: u64, ts: u64) {
+    frames.record(
+        LatestFrame {
+            frame_number: n,
+            capture_ns: ts,
+        },
+        Geometry {
+            width: 1000,
+            height: 1000,
+            dpi: 96,
+        },
+        None,
+    );
+}
+
+#[test]
+fn smooth_pointer_glides_before_click() {
+    let (frames, rec, control) = pointer_test_harness((50, 50));
+    let click_blk = block(
+        1,
+        T0,
+        1500,
+        vec![ControlStep {
+            offset_ns: 0,
+            held: vec![],
+            actions: vec![Action::Click(Click {
+                id: 1,
+                x: 450,
+                y: 350,
+                button: MouseButton::Left,
+            })],
+        }],
+    );
+    assert!(matches!(
+        control.submit(click_blk, T0).0,
+        ActionSubmitResult::Accepted(_)
+    ));
+    let mut click_receipt = Vec::new();
+    for step in 0..=40 {
+        let t = T0 + step * 10 * MS;
+        record_pointer_frame(&frames, 1 + step, t);
+        click_receipt.extend(receipts(&control.tick(t)));
+    }
+    assert_eq!(click_receipt, vec![(1, vec!["executed 1".to_owned()])]);
+    let events = rec.take();
+    let moves: Vec<&String> = events.iter().filter(|e| e.starts_with("move ")).collect();
+    assert!(
+        moves.len() >= 10,
+        "expected smooth waypoints, got {events:?}"
+    );
+    assert_eq!(moves.last().unwrap().as_str(), "move 450,350");
+    let first_click_idx = events.iter().position(|e| e.starts_with("begin ")).unwrap();
+    let last_move_idx = events.iter().rposition(|e| e.starts_with("move ")).unwrap();
+    assert!(last_move_idx < first_click_idx);
+}
+
+#[test]
+fn smooth_drag_validates_policy_and_releases_fail_closed() {
+    let (frames, rec, control) = pointer_test_harness((450, 350));
+    let bad_drag = block(
+        1,
+        T0,
+        1500,
+        vec![ControlStep {
+            offset_ns: 0,
+            held: vec![],
+            actions: vec![Action::Drag(Drag {
+                id: 1,
+                from_x: 100,
+                from_y: 100,
+                to_x: 950,
+                to_y: 950,
+                button: MouseButton::Left,
+                duration_ms: 200,
+            })],
+        }],
+    );
+    assert!(matches!(
+        control.submit(bad_drag, T0).0,
+        ActionSubmitResult::Accepted(_)
+    ));
+    assert_eq!(
+        receipts(&control.tick(T0)),
+        vec![(1, vec!["dropped 1 NotAllowed".to_owned()])]
+    );
+
+    let t1 = T0 + 50 * MS;
+    record_pointer_frame(&frames, 2, t1);
+    let drag_blk = block(
+        2,
+        t1,
+        2000,
+        vec![ControlStep {
+            offset_ns: 0,
+            held: vec![],
+            actions: vec![Action::Drag(Drag {
+                id: 2,
+                from_x: 450,
+                from_y: 350,
+                to_x: 700,
+                to_y: 360,
+                button: MouseButton::Left,
+                duration_ms: 200,
+            })],
+        }],
+    );
+    assert!(matches!(
+        control.submit(drag_blk, t1).0,
+        ActionSubmitResult::Accepted(_)
+    ));
+    let mut drag_receipt = Vec::new();
+    for step in 0..=40 {
+        let t = t1 + step * 10 * MS;
+        record_pointer_frame(&frames, 3 + step, t);
+        drag_receipt.extend(receipts(&control.tick(t)));
+    }
+    assert_eq!(drag_receipt, vec![(2, vec!["executed 2".to_owned()])]);
+    let drag_events = rec.take();
+    let press_idx = drag_events
+        .iter()
+        .position(|e| e.starts_with("begin "))
+        .unwrap();
+    let end_idx = drag_events
+        .iter()
+        .position(|e| e.starts_with("end "))
+        .unwrap();
+    let mid_moves = drag_events[press_idx + 1..end_idx]
+        .iter()
+        .filter(|e| e.starts_with("move "))
+        .count();
+    assert!(
+        mid_moves >= 10,
+        "expected smooth drag moves, got {drag_events:?}"
+    );
+    assert_eq!(drag_events[end_idx - 1].as_str(), "move 700,360");
+}
+
+#[test]
+fn smooth_drag_takeover_releases_fail_closed() {
+    let (frames, rec, control) = pointer_test_harness((700, 360));
+    let mid_blk = block(
+        1,
+        T0,
+        2000,
+        vec![ControlStep {
+            offset_ns: 0,
+            held: vec![],
+            actions: vec![Action::Drag(Drag {
+                id: 1,
+                from_x: 700,
+                from_y: 360,
+                to_x: 200,
+                to_y: 360,
+                button: MouseButton::Left,
+                duration_ms: 300,
+            })],
+        }],
+    );
+    assert!(matches!(
+        control.submit(mid_blk, T0).0,
+        ActionSubmitResult::Accepted(_)
+    ));
+    let _ = control.tick(T0);
+    record_pointer_frame(&frames, 2, T0 + 50 * MS);
+    let _ = control.tick(T0 + 50 * MS);
+    let stop_notices = control.local_revoke(ReleaseReason::Takeover);
+    assert_eq!(stop_notices.released(), [ReleaseReason::Takeover]);
+    assert_eq!(
+        receipts(&stop_notices),
+        vec![(1, vec!["uncertain 1".to_owned()])]
+    );
+    assert!(rec.take().iter().any(|e| e.starts_with("end ")));
+}
+
+#[test]
+fn smooth_drag_enforces_press_hold_and_release_settle_dwell() {
+    let (frames, rec, control) = pointer_test_harness((400, 400));
+    let drag_blk = block(
+        1,
+        T0,
+        2000,
+        vec![ControlStep {
+            offset_ns: 0,
+            held: vec![],
+            actions: vec![Action::Drag(Drag {
+                id: 1,
+                from_x: 400,
+                from_y: 400,
+                to_x: 700,
+                to_y: 400,
+                button: MouseButton::Left,
+                duration_ms: 200,
+            })],
+        }],
+    );
+    assert!(matches!(
+        control.submit(drag_blk, T0).0,
+        ActionSubmitResult::Accepted(_)
+    ));
+    // T0 presses MouseDown; during the 70ms press-hold dwell no drag move fires yet.
+    let _ = control.tick(T0);
+    assert!(rec.take().iter().any(|e| e.starts_with("begin ")));
+    record_pointer_frame(&frames, 2, T0 + 50 * MS);
+    let _ = control.tick(T0 + 50 * MS);
+    assert!(
+        rec.take().is_empty(),
+        "expected press-hold dwell before moving"
+    );
+
+    // Finish moving by T0 + 270ms; release must NOT happen until after 95ms settle (T0 + 365ms).
+    let mut executed = Vec::new();
+    for step in 6..=32 {
+        let t = T0 + step * 10 * MS;
+        record_pointer_frame(&frames, 2 + step, t);
+        executed.extend(receipts(&control.tick(t)));
+    }
+    assert!(
+        executed.is_empty(),
+        "expected release settle dwell before lifting"
+    );
+    let moves = rec.take();
+    assert_eq!(moves.last().map(String::as_str), Some("move 700,400"));
+
+    record_pointer_frame(&frames, 40, T0 + 370 * MS);
+    executed.extend(receipts(&control.tick(T0 + 370 * MS)));
+    assert_eq!(executed, vec![(1, vec!["executed 1".to_owned()])]);
+    assert!(rec.take().iter().any(|e| e.starts_with("end ")));
 }

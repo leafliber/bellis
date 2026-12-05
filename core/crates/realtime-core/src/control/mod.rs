@@ -7,6 +7,7 @@ mod execute;
 pub(crate) mod lease;
 mod permit;
 mod plan;
+mod pointer;
 mod state;
 mod submit;
 
@@ -25,6 +26,7 @@ use crate::protocol::{
 
 use lease::Lease;
 use plan::{Outcomes, Plan, nanos};
+use pointer::PointerOp;
 use state::State;
 
 /// `input.configure` 的结果。
@@ -131,6 +133,7 @@ impl Control {
                 pending_verification: None,
                 last_verification_posted: None,
                 plan: Plan::default(),
+                pointer: None,
                 policy: None,
                 requires_policy,
                 rate: VecDeque::new(),
@@ -243,6 +246,11 @@ impl Control {
             state.current.as_ref().and_then(|c| c.deadline),
             state.lease.expires_at(),
             next_entry.map(|entry| entry.at_ns),
+            state
+                .pointer
+                .as_ref()
+                .filter(|_| !state.input_unavailable())
+                .map(PointerOp::next_at_ns),
             state.plan.active.map(|a| a.deadline_ns),
             frame_stale_at,
             state.ledger.next_lift(),

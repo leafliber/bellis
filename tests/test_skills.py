@@ -19,12 +19,14 @@ from bellis_game.skills import (
     AskDecisionProposal,
     ClickProposal,
     DoneProposal,
+    DragProposal,
     ExecutionConfig,
     ExecutionStatus,
     HoldKeyProposal,
     KeyProposal,
     ProposalError,
     ResolvedClick,
+    ResolvedDrag,
     ResolvedHoldKey,
     ResolvedKeyPress,
     ResolvedScroll,
@@ -218,6 +220,7 @@ def test_thousand_scale_coordinates_and_whole_float_durations() -> None:
         dict(action="key_press", key="esc"),
         dict(action="scroll", nx=0.5, ny=0.5, notches=-2, target="list"),
         dict(action="hold_key", key="w", duration_ms=300),
+        dict(action="drag", from_x=100, from_y=200, to_x=500, to_y=600, target="slider"),
         dict(action="wait", duration_ms=100),
         dict(action="done", evidence="proof"),
         dict(action="stop", reason="unknown"),
@@ -251,6 +254,17 @@ def test_action_specific_fields() -> None:
             reason="",
         ),
         dict(
+            action="drag",
+            from_x=200,
+            from_y=300,
+            to_x=600,
+            to_y=700,
+            duration_ms=400,
+            target="slider",
+            expected_effect="moved",
+            reason="",
+        ),
+        dict(
             action="hold_key",
             key="w",
             duration_ms=300,
@@ -265,7 +279,17 @@ def test_action_specific_fields() -> None:
     ]
     assert (
         DECISION_REQUIRED_KEYS.union(
-            {"highlight", "screen_kind", "dialogue_line", "prev_succeeded", "x", "y", "bbox_2d"},
+            {
+                "highlight",
+                "screen_kind",
+                "dialogue_line",
+                "prev_succeeded",
+                "x",
+                "y",
+                "bbox_2d",
+                "from_bbox_2d",
+                "to_bbox_2d",
+            },
             *payloads,
         )
         == DECISION_ALLOWED_KEYS
@@ -776,3 +800,82 @@ async def test_settle_timeout(last: RingFrame | None) -> None:
     executor, _, frames = setup_executor(last, None, config=replace(FAST, settle_timeout_s=0.02))
     assert await executor.wait_for_settle() == last
     assert frames.reads >= 2
+
+
+def test_drag_proposal_and_qwen_bbox_tolerances() -> None:
+    # Nested single-box [[x1, y1, x2, y2]], 2-element [x, y] fallback, and empty [] placeholders.
+    nested = parse_agent_decision(
+        {
+            "observation": "btn",
+            "action": "click",
+            "bbox_2d": [[100, 200, 300, 400]],
+            "target": "Confirm",
+            "options": [],
+        }
+    )
+    assert isinstance(nested.proposal, ClickProposal)
+    assert (nested.proposal.nx, nested.proposal.ny) == (0.2, 0.3)
+
+    pt2 = parse_agent_decision(
+        {"observation": "btn", "action": "click", "bbox_2d": [250, 750], "target": "Pair"}
+    )
+    assert pt2.proposal == ClickProposal(0.25, 0.75, "Pair")
+
+    # Empty bbox_2d fails with sanitized shape detail (no raw values).
+    with pytest.raises(ProposalError, match=r"got len=0"):
+        parse_agent_decision(
+            {"observation": "btn", "action": "click", "bbox_2d": [], "target": "x"}
+        )
+
+    # Drag parsing with bare coords (distance-adaptive default duration) and bbox_2d pairs.
+    dec = parse_agent_decision(
+        {
+            "observation": "slider",
+            "action": "drag",
+            "from_x": 250,
+            "from_y": 500,
+            "to_x": 750,
+            "to_y": 500,
+            "target": "scroll",
+        }
+    )
+    assert isinstance(dec.proposal, DragProposal) and dec.proposal.duration_ms == 745
+    bbox_drag = parse_agent_decision(
+        {
+            "observation": "bench->board",
+            "action": "drag",
+            "from_bbox_2d": [[200, 800, 260, 880]],
+            "to_bbox_2d": [430, 320, 490, 420],
+            "target": "deploy unit",
+            "duration_ms": 600,
+        }
+    )
+    assert bbox_drag.proposal == DragProposal(0.23, 0.84, 0.46, 0.37, 600, "deploy unit")
+
+    # Reject degenerate micro-drags (< 20 in 0-1000 space).
+    with pytest.raises(ProposalError, match="drag distance too short"):
+        parse_agent_decision(
+            {
+                "observation": "noop",
+                "action": "drag",
+                "from_x": 495,
+                "from_y": 410,
+                "to_x": 500,
+                "to_y": 410,
+                "target": "tiny",
+            }
+        )
+
+    resolved = resolve_input_action(dec.proposal, profile=PROFILE, transform=TRANSFORM)
+    assert isinstance(resolved, ResolvedDrag) and resolved.button == rpc.MouseButton.LEFT
+    no_drag = replace(PROFILE, input_policy=replace(PROFILE.input_policy, drag=False))
+    with pytest.raises(ActionPolicyError, match="drag_not_allowed"):
+        resolve_input_action(dec.proposal, profile=no_drag, transform=TRANSFORM)
+    forbid_end = replace(
+        PROFILE,
+        input_policy=replace(
+            PROFILE.input_policy, forbidden_zones=(rpc.NormRect(0.6, 0.4, 0.85, 0.6),)
+        ),
+    )
+    with pytest.raises(ActionPolicyError, match="point_not_allowed"):
+        resolve_input_action(dec.proposal, profile=forbid_end, transform=TRANSFORM)

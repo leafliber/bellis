@@ -42,6 +42,7 @@ pub struct Policy {
     click_buttons: HashSet<MouseButton>,
     press_keys: HashSet<u16>,
     scroll: bool,
+    drag: bool,
     click_regions: Vec<Rect>,
     forbidden_zones: Vec<Rect>,
     press_duration: Duration,
@@ -79,8 +80,13 @@ impl Policy {
         for (index, rect) in policy.forbidden_zones.iter().enumerate() {
             forbidden_zones.push(Rect::parse(index, "forbidden_zones", rect)?);
         }
-        if (!policy.click_buttons.is_empty() || policy.scroll) && click_regions.is_empty() {
-            return Err("允许点击或滚动时 click_regions 不能为空".into());
+        if (!policy.click_buttons.is_empty() || policy.scroll || policy.drag)
+            && click_regions.is_empty()
+        {
+            return Err("允许点击、滚动或拖拽时 click_regions 不能为空".into());
+        }
+        if policy.drag && policy.click_buttons.is_empty() {
+            return Err("允许拖拽时 click_buttons 不能为空".into());
         }
         let allows_hold = !policy.hold_keys.is_empty() || !policy.hold_buttons.is_empty();
         if allows_hold != policy.max_hold_ms.is_some() {
@@ -93,6 +99,7 @@ impl Policy {
             click_buttons: policy.click_buttons.iter().copied().collect(),
             press_keys: policy.press_keys.iter().copied().collect(),
             scroll: policy.scroll,
+            drag: policy.drag,
             click_regions,
             forbidden_zones,
             press_duration: Duration::from_millis(u64::from(policy.press_duration_ms)),
@@ -160,6 +167,27 @@ impl Policy {
             ))),
             Action::Scroll(_) if self.scroll => Ok(()),
             Action::Scroll(_) => Err(NotAllowed("不允许滚动".into())),
+            Action::Drag(drag) => {
+                if !self.drag {
+                    return Err(NotAllowed("不允许拖拽".into()));
+                }
+                if !self.click_buttons.contains(&drag.button) {
+                    return Err(NotAllowed(format!(
+                        "鼠标键 {:?} 不在 click_buttons 内",
+                        drag.button
+                    )));
+                }
+                let max_ms = self.max_hold.map_or(1500, |d| {
+                    u32::try_from(d.as_millis()).unwrap_or(1500).min(1500)
+                });
+                if !(100..=max_ms).contains(&drag.duration_ms) {
+                    return Err(NotAllowed(format!(
+                        "拖拽时长 duration_ms 须在 100..={max_ms} 之间，得到 {}",
+                        drag.duration_ms
+                    )));
+                }
+                Ok(())
+            }
             Action::MouseMove(_) => Err(NotAllowed("不允许相对位移".into())),
         }
     }
@@ -182,7 +210,7 @@ impl Policy {
 mod tests {
     use super::Policy;
     use crate::protocol::{
-        Action, Click, HeldAxis, HeldInput, HeldKey, HeldMouseButton, InputPolicy, KeyPress,
+        Action, Click, Drag, HeldAxis, HeldInput, HeldKey, HeldMouseButton, InputPolicy, KeyPress,
         MouseButton, MouseMove, NormRect, Scroll,
     };
 
@@ -200,6 +228,7 @@ mod tests {
             click_buttons: vec![MouseButton::Left],
             press_keys: vec![0x1C],
             scroll: true,
+            drag: true,
             click_regions: vec![rect(0.25, 0.25, 0.75, 0.75)],
             forbidden_zones: vec![rect(0.4, 0.4, 0.6, 0.6)],
             press_duration_ms: 50,
@@ -267,6 +296,32 @@ mod tests {
                     notches: 1
                 }))
                 .is_ok()
+        );
+        assert!(
+            policy
+                .allows_action(&Action::Drag(Drag {
+                    id: 5,
+                    from_x: 30,
+                    from_y: 30,
+                    to_x: 70,
+                    to_y: 70,
+                    button: MouseButton::Left,
+                    duration_ms: 400,
+                }))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .allows_action(&Action::Drag(Drag {
+                    id: 6,
+                    from_x: 30,
+                    from_y: 30,
+                    to_x: 70,
+                    to_y: 70,
+                    button: MouseButton::Left,
+                    duration_ms: 2000,
+                }))
+                .is_err()
         );
         assert!(
             policy

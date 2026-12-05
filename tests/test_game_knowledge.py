@@ -6,7 +6,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from bellis_common import agent_events as ev
 from bellis_host.game_knowledge import (
     GameKnowledgeConfig,
     GameKnowledgeService,
@@ -77,6 +76,7 @@ def test_ephemeral_state(log: str) -> None:
     ("category", "content"),
     [
         ("risky_action", "点商城抽卡充值"),
+        ("risky_action", "去星琼商城支付礼包"),
         ("risky_action", "ＡＬＴ ＋ Ｆ４"),
         ("risky_action", "去做 top-up"),
         ("secret", "token=private"),
@@ -96,6 +96,17 @@ def test_dual_screen_including_suffix_beyond_display_limit(category: str, conten
             game_id="hsr", content=raw, kind="tip", source="operator", max_entries=10
         )
         assert not knowledge.list_recent() and not knowledge.recall("hsr")
+
+
+def test_in_mode_temporary_currency_tips_are_allowed() -> None:
+    with HostStore(":memory:") as store:
+        knowledge = GameKnowledgeService(store)
+        for tip in (
+            "货币战争备战阶段可点击右下商店用局内金币买棋子",
+            "按F可购买经验升级人口上限后再拖拽满编上阵",
+        ):
+            saved = knowledge.learn("hsr", tip, kind="tip", source="advisor")
+            assert saved is not None and saved.content == tip
 
 
 def test_validation_and_screened_metadata() -> None:
@@ -151,7 +162,7 @@ def test_existing_database_dedup_per_game_rank_lru_and_reopen(tmp_path: Path) ->
         assert service.delete(b.id) and not service.delete(b.id)
 
 
-async def test_fastloop_receives_screened_ordered_constraints_and_advisor_lessons(
+async def test_fastloop_receives_screened_ordered_operator_constraints(
     studio: Studio,
 ) -> None:
     app, _ = studio
@@ -163,16 +174,7 @@ async def test_fastloop_receives_screened_ordered_constraints_and_advisor_lesson
         assert app.game_knowledge.learn(gid, AVOID, kind="avoid")
         assert app.game_knowledge.learn(gid, "打开 指南")
         assert app.game_knowledge.learn("other", "unrelated")
-        # Advisor LessonLearned events persist to SQLite game_knowledge with source="advisor",
-        # while unsafe or transient lessons are screened out.
-        app.director.submit_game_event(ev.LessonLearned("g1", "左侧栏可切换每日实训页签", "tip"))
-        app.director.submit_game_event(ev.LessonLearned("g1", LOG, "avoid"))
-        saved = [
-            (item.content, item.kind, item.source)
-            for item in app.game_knowledge.list_recent(game_id=gid)
-        ]
-        assert ("左侧栏可切换每日实训页签", "tip", "advisor") in saved
-        assert all(content != LOG for content, _, _ in saved)
+        assert app.game_knowledge.learn(gid, LOG, kind="avoid") is None
         app.game.add_operator_hint("打开指南")
         app.game.add_operator_hint("左侧")
         hints = ("左侧", "查看页签", "2", "3", "4", "5")
@@ -183,7 +185,7 @@ async def test_fastloop_receives_screened_ordered_constraints_and_advisor_lesson
         assert prompt["avoid"] == ["右侧", AVOID]
 
 
-async def test_director_cannot_write_game_tip_and_reads_advisor_knowledge(
+async def test_director_cannot_write_game_tip_and_reads_operator_knowledge(
     studio: Studio,
 ) -> None:
     app, model = studio
@@ -196,12 +198,12 @@ async def test_director_cannot_write_game_tip_and_reads_advisor_knowledge(
         assert result.action == "error"
         assert not app.game_knowledge.list_recent()
 
-        # Knowledge persisted by advisor/operator IS visible in read-only director context.
-        app.director.submit_game_event(ev.LessonLearned("g1", AVOID, "avoid"))
+        # Knowledge authored by operator IS visible in read-only director context.
+        assert app.game_knowledge.learn(gid, AVOID, kind="avoid", source="operator")
         model.answers.append({"action": "silence", "reason": "watching"})
         assert (await app.director.run_once("idle")).action == "silence"
         assert model.context()["game"]["knowledge"] == [
-            {"content": AVOID, "kind": "avoid", "source": "advisor"}
+            {"content": AVOID, "kind": "avoid", "source": "operator"}
         ]
         assert not app.memory.list_recent()
 

@@ -270,22 +270,6 @@ class HighlightObserved(TaggedModel):
         _count(self.frame_number)
 
 
-@dataclass(frozen=True, slots=True)
-class LessonLearned(TaggedModel):
-    TAG = "lesson_learned"
-    goal_id: str
-    content: str
-    kind: str = "tip"
-
-    def __post_init__(self) -> None:
-        _text(self.goal_id)
-        _text(self.content)
-        if len(self.content) > 120:
-            raise ProtocolError("lesson content exceeds 120 chars")
-        if self.kind not in ("tip", "avoid"):
-            raise ProtocolError("lesson kind must be tip or avoid")
-
-
 VALID_VOICE_STATES: Final = frozenset({"busy", "idle", "unknown"})
 VALID_SCREEN_KINDS: Final = frozenset(
     {"dialogue", "choice", "menu", "overworld", "combat", "loading", "cutscene", "unknown"}
@@ -365,7 +349,6 @@ type FastEvent = (
     LoopOutcome
     | DecisionNeeded
     | HighlightObserved
-    | LessonLearned
     | GameVoiceChanged
     | SceneObserved
     | StepProgress
@@ -403,7 +386,6 @@ def parse_fast_event(raw: object) -> FastEvent:
             ControlReleased,
             DecisionNeeded,
             HighlightObserved,
-            LessonLearned,
             GameVoiceChanged,
             SceneObserved,
             StepProgress,

@@ -158,6 +158,7 @@ class InputPolicy(WireModel):
     click_buttons: tuple[MouseButton, ...]
     press_keys: tuple[U16, ...]
     scroll: bool
+    drag: bool
     click_regions: tuple[NormRect, ...]
     forbidden_zones: tuple[NormRect, ...]
     press_duration_ms: U32
@@ -193,6 +194,18 @@ class Scroll(TaggedModel):
 
 
 @dataclass(frozen=True, slots=True)
+class Drag(TaggedModel):
+    TAG: ClassVar[str] = "drag"
+    id: U64
+    from_x: U32
+    from_y: U32
+    to_x: U32
+    to_y: U32
+    button: MouseButton
+    duration_ms: U32
+
+
+@dataclass(frozen=True, slots=True)
 class MouseMove(TaggedModel):
     TAG: ClassVar[str] = "mouse_move"
     id: U64
@@ -200,7 +213,7 @@ class MouseMove(TaggedModel):
     dy: I32
 
 
-type Action = Click | KeyPress | Scroll | MouseMove
+type Action = Click | KeyPress | Scroll | Drag | MouseMove
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +311,7 @@ __all__ = [
     "CoreHelloParams",
     "CoreHelloResult",
     "CoreMethods",
+    "Drag",
     "DropReason",
     "Dropped",
     "Empty",

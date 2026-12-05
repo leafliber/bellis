@@ -114,12 +114,36 @@ def signature_distance(first: bytes, second: bytes) -> float:
 class FrameMarker:
     nx: float
     ny: float
-    kind: Literal["last_click", "dead_point"]
+    kind: Literal["last_click", "dead_point", "last_drag", "dead_drag"]
     label: str = ""
+    to_nx: float | None = None
+    to_ny: float | None = None
 
     def __post_init__(self) -> None:
-        if not (_unit(self.nx) and _unit(self.ny) and self.kind in ("last_click", "dead_point")):
+        valid_kinds = ("last_click", "dead_point", "last_drag", "dead_drag")
+        if not (_unit(self.nx) and _unit(self.ny) and self.kind in valid_kinds):
             raise ValueError("invalid frame marker")
+        is_drag = self.kind in ("last_drag", "dead_drag")
+        has_to = self.to_nx is not None or self.to_ny is not None
+        if is_drag:
+            if not (
+                self.to_nx is not None
+                and self.to_ny is not None
+                and _unit(self.to_nx)
+                and _unit(self.to_ny)
+            ):
+                raise ValueError("drag marker requires valid to_nx and to_ny in [0, 1]")
+        elif has_to:
+            raise ValueError("point marker must not specify to_nx or to_ny")
+
+
+def _draw_arrow_head(
+    draw: ImageDraw.ImageDraw, x1: int, y1: int, x2: int, y2: int, *, fill: str, size: int
+) -> None:
+    ang = math.atan2(y2 - y1, x2 - x1)
+    a1 = (x2 - size * math.cos(ang - 0.5), y2 - size * math.sin(ang - 0.5))
+    a2 = (x2 - size * math.cos(ang + 0.5), y2 - size * math.sin(ang + 0.5))
+    draw.polygon([(x2, y2), a1, a2], fill=fill)
 
 
 def _draw_markers(image: Image.Image, markers: Sequence[FrameMarker]) -> None:
@@ -135,11 +159,25 @@ def _draw_markers(image: Image.Image, markers: Sequence[FrameMarker]) -> None:
             draw.ellipse(bounds, outline="red", width=2)
             draw.line((x - radius, y, x + radius, y), fill="red", width=2)
             draw.line((x, y - radius, x, y + radius), fill="red", width=2)
-        else:
+        elif marker.kind == "dead_point":
             draw.ellipse(bounds, fill="orangered", outline="black", width=2)
             arm = radius // 2
             draw.line((x - arm, y - arm, x + arm, y + arm), fill="white", width=2)
             draw.line((x - arm, y + arm, x + arm, y - arm), fill="white", width=2)
+        else:
+            assert marker.to_nx is not None and marker.to_ny is not None
+            tx, ty = min(w - 1, int(marker.to_nx * w)), min(h - 1, int(marker.to_ny * h))
+            color = "red" if marker.kind == "last_drag" else "orangered"
+            draw.line((x, y, tx, ty), fill="white", width=5)
+            draw.line((x, y, tx, ty), fill=color, width=3)
+            r0 = max(5, dead_radius - 2)
+            draw.ellipse((x - r0, y - r0, x + r0, y + r0), fill=color, outline="white", width=2)
+            _draw_arrow_head(draw, x, y, tx, ty, fill=color, size=max(10, dead_radius + 3))
+            if marker.kind == "dead_drag":
+                arm = max(4, r0 // 2)
+                for cx, cy in ((x, y), (tx, ty)):
+                    draw.line((cx - arm, cy - arm, cx + arm, cy + arm), fill="white", width=2)
+                    draw.line((cx - arm, cy + arm, cx + arm, cy - arm), fill="white", width=2)
 
 
 def _region(

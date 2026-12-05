@@ -415,3 +415,152 @@ async def test_session_remembers_points_until_disconnect(monkeypatch: pytest.Mon
         )
         assert len(submissions) == 1
     assert frames.frame and not guards.dead_points_for(frame_signature(frames.frame))
+
+
+async def test_3d_background_baseline_noise_and_dead_point_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A 14% animated 3D background drift before the click must NOT turn a dead click into "major".
+    before = screen(80, first_row=80)
+    # Change 14 rows out of 100 (14% pixel change) to simulate 3D background sway.
+    sway1 = bytes([160]) * (14 * 400) + bytes([80]) * (86 * 400)
+    sway2 = bytes([165]) * (14 * 400) + bytes([80]) * (86 * 400)
+    mid = replace(before, frame_number=2, capture_ns=before.capture_ns + 10_000_000, pixels=sway1)
+    after = replace(before, frame_number=3, capture_ns=before.capture_ns + 20_000_000, pixels=sway2)
+    executor, _, _ = setup_executor(mid, after)
+    from bellis_game.perception import FrameTransform, PixelRect
+
+    transform = FrameTransform(
+        before.frame_number,
+        before.capture_ns,
+        before.transform_version,
+        before.width,
+        before.height,
+        PixelRect(0, 0, before.width, before.height),
+        before.width,
+        before.height,
+    )
+    out = await executor.execute_input(
+        ClickProposal(0.5, 0.5, "btn"), before_frame=before, transform=transform
+    )
+    assert out.baseline_ratio == pytest.approx(0.14)
+    assert out.change_level != "major"
+
+    # DeadPoint auto-expires after dead_ttl_s so a point isn't banned forever in long sessions.
+    now = 1000.0
+    monkeypatch.setattr("bellis_game.loop.guards.monotonic", lambda: now)
+    g = SessionGuards(dead_ttl_s=60.0)
+    sig = frame_signature(before)
+    g.mark_dead(sig, 0.5, 0.5, "old", reason="no_visual_change")
+    assert g.find_dead_click(sig, 0.5, 0.5) is not None
+    now = 1061.0
+    assert g.find_dead_click(sig, 0.5, 0.5) is None
+
+
+async def test_rebased_heavy_3d_drift_does_not_mark_noop_drag_major() -> None:
+    from bellis_game.skills import DragProposal
+
+    before = screen(80, first_row=80)
+    # 20% animated background drift before injection, and another 18% drift after injection.
+    mid_px = bytes([200]) * (20 * 400) + bytes([80]) * (80 * 400)
+    after_px = bytes([80]) * (2 * 400) + bytes([200]) * (20 * 400) + bytes([80]) * (78 * 400)
+    mid = replace(before, frame_number=2, capture_ns=before.capture_ns + 10_000_000, pixels=mid_px)
+    after = replace(
+        before, frame_number=3, capture_ns=before.capture_ns + 20_000_000, pixels=after_px
+    )
+    executor, _, _ = setup_executor(mid, after)
+    out = await executor.execute_input(
+        DragProposal(0.2, 0.8, 0.5, 0.4, 500, "card->slot"),
+        before_frame=before,
+        transform=encode_frame(before).transform,
+    )
+    assert out.baseline_ratio == pytest.approx(0.20)
+    assert out.status == ExecutionStatus.NO_VISUAL_CHANGE
+    assert out.change_level == "none"
+
+
+async def test_drag_local_roi_promotes_small_card_placement_to_major() -> None:
+    from bellis_game.skills import DragProposal
+
+    before = screen(80, first_row=80)
+    # Change only an 8x8 patch (0.64% of 100x100 frame) at drop target (0.5, 0.4).
+    after_buf = bytearray(before.pixels)
+    for y in range(36, 44):
+        for x in range(46, 54):
+            off = (y * 100 + x) * 4
+            after_buf[off : off + 4] = bytes([240, 220, 180, 255])
+    mid = replace(before, frame_number=2, capture_ns=before.capture_ns + 10_000_000)
+    after = replace(
+        before, frame_number=3, capture_ns=before.capture_ns + 20_000_000, pixels=bytes(after_buf)
+    )
+    executor, _, _ = setup_executor(mid, after)
+    out = await executor.execute_input(
+        DragProposal(0.2, 0.8, 0.5, 0.4, 500, "card->slot"),
+        before_frame=before,
+        transform=encode_frame(before).transform,
+    )
+    assert out.diff is not None and out.diff.changed_ratio < 0.02
+    assert out.status == ExecutionStatus.VERIFIED_CHANGED
+    assert out.change_level == "major"
+
+
+async def test_drag_dead_guard_markers_and_wait_history_compaction() -> None:
+    from bellis_game.loop.guards import PendingDrag
+    from bellis_game.loop.step_runner import record_step_entry
+    from bellis_game.skills import DragProposal
+
+    frame = screen(80, first_row=80)
+    sig = frame_signature(frame)
+    guards = SessionGuards()
+    pending = guards.record_drag_attempt(
+        sig,
+        sig,
+        0.13,
+        0.86,
+        0.44,
+        0.36,
+        "wrong card",
+        status=ExecutionStatus.NO_VISUAL_CHANGE,
+        change_level="none",
+        expected_effect="deploy unit",
+    )
+    assert isinstance(pending, PendingDrag)
+    assert guards.find_dead_drag(sig, 0.14, 0.85, 0.45, 0.37) is not None
+    markers = guards.markers_for(sig, pending)
+    assert {m.kind for m in markers} == {"last_drag", "dead_drag"}
+    encoded = encode_frame(frame, image_format="png", markers=markers)
+    assert encoded.data
+    dead_prompt = guards.prompt_dead_points(sig)
+    assert dead_prompt[0]["kind"] == "drag" and dead_prompt[0]["from_x"] == 130
+
+    # End-to-end FastLoop blocks repeated dead drags and escalates to dead_point_loop.
+    bad_drag: dict[str, object] = {
+        "action": "drag",
+        "from_x": 130,
+        "from_y": 860,
+        "to_x": 440,
+        "to_y": 360,
+        "target": "buy_xp_by_mistake",
+        "expected_effect": "deploy",
+    }
+    s = Session(bad_drag, bad_drag, bad_drag)
+    s.changes.append(False)
+    outcome = await s.loop.run_goal(GOAL)
+    assert isinstance(outcome, GoalStuck) and outcome.reason == "dead_point_loop"
+    assert [r.status for r in s.records] == [
+        "no_visual_change",
+        "dead_drag_blocked",
+        "dead_drag_blocked",
+    ]
+    assert len(s.blocks) == 1
+    assert "last_drag" in json.loads(s.model.prompts[1])
+    assert isinstance(DragProposal(0.2, 0.8, 0.5, 0.4, 500, "ok"), DragProposal)
+
+    # Consecutive waits coalesce in prompt history while preserving individual on_step records.
+    hist: list[ActionRecord] = []
+    emitted: list[ActionRecord] = []
+    for i in range(1, 5):
+        rec = ActionRecord(i, i, "combat", "wait", "3000 ms", "waited", 0.9)
+        record_step_entry(hist, emitted.append, lambda *a, **kw: None, GOAL, i, rec)
+    assert len(emitted) == 4 and len(hist) == 1
+    assert hist[0].summary == "3000 ms (x4, total 12000 ms)"

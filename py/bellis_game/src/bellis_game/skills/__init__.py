@@ -8,12 +8,14 @@ from .actions import AgentDecision as AgentDecision
 from .actions import AskDecisionProposal as AskDecisionProposal
 from .actions import ClickProposal as ClickProposal
 from .actions import DoneProposal as DoneProposal
+from .actions import DragProposal as DragProposal
 from .actions import HoldKeyProposal as HoldKeyProposal
 from .actions import InputProposal as InputProposal
 from .actions import KeyProposal as KeyProposal
 from .actions import ProposalError as ProposalError
 from .actions import ResolvedAction as ResolvedAction
 from .actions import ResolvedClick as ResolvedClick
+from .actions import ResolvedDrag as ResolvedDrag
 from .actions import ResolvedHoldKey as ResolvedHoldKey
 from .actions import ResolvedKeyPress as ResolvedKeyPress
 from .actions import ResolvedScroll as ResolvedScroll

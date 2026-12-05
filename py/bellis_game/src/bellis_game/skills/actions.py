@@ -38,39 +38,56 @@ def _whole_int(value: object, name: str) -> int:
     raise ProposalError(f"{name} must be an integer")
 
 
-def _coordinate(value: object) -> float:
-    if (type(value) is int or (type(value) is float and math.isfinite(value))) and 0 <= value <= 1:
+def _bounded_float(value: object, upper: float, message: str) -> float:
+    if (
+        isinstance(value, int | float) and type(value) is not bool
+        and math.isfinite(value) and 0 <= value <= upper
+    ):  # fmt: skip
         return float(value)
-    raise ProposalError("expected normalized coordinates in [0, 1]")
+    raise ProposalError(message)
+
+
+def _coordinate(value: object) -> float:
+    return _bounded_float(value, 1.0, "expected normalized coordinates in [0, 1]")
 
 
 def _thousand_coord(value: object) -> float:
-    if (
-        type(value) is int or (type(value) is float and math.isfinite(value))
-    ) and 0 <= value <= 1000:
-        return round(float(value) / 1000.0, 4)
-    raise ProposalError("expected 0-1000 coordinates")
+    return round(_bounded_float(value, 1000.0, "expected 0-1000 coordinates") / 1000.0, 4)
 
 
-def _extract_point(raw: Mapping[str, object], *, allow_bbox: bool = False) -> tuple[float, float]:
-    has_bbox = allow_bbox and "bbox_2d" in raw
-    has_xy = "x" in raw or "y" in raw
-    has_norm = "nx" in raw or "ny" in raw
+def _extract_bbox(box: object, field: str) -> tuple[float, float]:
+    if not isinstance(box, list):
+        raise ProposalError(f"{field} must be [x1, y1, x2, y2] in [0, 1000]")
+    coords = cast(list[object], box)
+    if len(coords) == 1 and isinstance(coords[0], list):
+        coords = cast(list[object], coords[0])
+    if len(coords) == 2:
+        return _thousand_coord(coords[0]), _thousand_coord(coords[1])
+    if len(coords) != 4:
+        raise ProposalError(
+            f"{field} must be [x1, y1, x2, y2] in [0, 1000] (got len={len(coords)})"
+        )
+    x1, y1, x2, y2 = (_thousand_coord(v) for v in coords)
+    if x1 > x2 or y1 > y2:
+        raise ProposalError(f"{field} must satisfy x1 <= x2 and y1 <= y2")
+    return round((x1 + x2) / 2.0, 4), round((y1 + y2) / 2.0, 4)
+
+
+def _extract_coords(
+    raw: Mapping[str, object], bbox_key: str, x_key: str, y_key: str, *, allow_norm: bool = False
+) -> tuple[float, float]:
+    has_bbox, has_xy = bool(bbox_key) and bbox_key in raw, x_key in raw or y_key in raw
+    has_norm = allow_norm and ("nx" in raw or "ny" in raw)
     if sum((has_bbox, has_xy, has_norm)) != 1:
-        raise ProposalError("provide exactly one coordinate form: bbox_2d, (x, y), or (nx, ny)")
+        raise ProposalError(
+            "provide exactly one coordinate form: bbox_2d, (x, y), or (nx, ny)"
+            if allow_norm
+            else f"provide exactly one of {bbox_key} or ({x_key}, {y_key})"
+        )
     if has_bbox:
-        box = raw["bbox_2d"]
-        if not isinstance(box, list):
-            raise ProposalError("bbox_2d must be [x1, y1, x2, y2] in [0, 1000]")
-        coords = cast(list[object], box)
-        if len(coords) != 4:
-            raise ProposalError("bbox_2d must be [x1, y1, x2, y2] in [0, 1000]")
-        x1, y1, x2, y2 = (_thousand_coord(v) for v in coords)
-        if x1 > x2 or y1 > y2:
-            raise ProposalError("bbox_2d must satisfy x1 <= x2 and y1 <= y2")
-        return round((x1 + x2) / 2.0, 4), round((y1 + y2) / 2.0, 4)
+        return _extract_bbox(raw[bbox_key], bbox_key)
     if has_xy:
-        return _thousand_coord(raw.get("x")), _thousand_coord(raw.get("y"))
+        return _thousand_coord(raw.get(x_key)), _thousand_coord(raw.get(y_key))
     return _coordinate(raw.get("nx")), _coordinate(raw.get("ny"))
 
 
@@ -102,6 +119,27 @@ class ScrollProposal:
             raise ProposalError("notches must be a non-zero integer in [-10, 10]")
 
 
+def _check_duration(value: int, high: int, label: str = "duration_ms") -> None:
+    if type(value) is not int or not 100 <= value <= high:
+        raise ProposalError(f"{label} must be an integer in [100, {high}]")
+
+
+@dataclass(frozen=True, slots=True)
+class DragProposal:
+    from_nx: float
+    from_ny: float
+    to_nx: float
+    to_ny: float
+    duration_ms: int
+    target: str
+    expected_effect: str = ""
+
+    def __post_init__(self) -> None:
+        _check_duration(self.duration_ms, 1500, "drag duration_ms")
+        if math.hypot(self.to_nx - self.from_nx, self.to_ny - self.from_ny) < 0.02:
+            raise ProposalError("drag distance too short (must be >= 20 in 0-1000 coordinates)")
+
+
 @dataclass(frozen=True, slots=True)
 class HoldKeyProposal:
     key: str
@@ -110,8 +148,7 @@ class HoldKeyProposal:
     expected_effect: str = ""
 
     def __post_init__(self) -> None:
-        if type(self.duration_ms) is not int or not 100 <= self.duration_ms <= 1500:
-            raise ProposalError("hold duration_ms must be an integer in [100, 1500]")
+        _check_duration(self.duration_ms, 1500, "hold duration_ms")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,8 +157,7 @@ class WaitProposal:
     reason: str = ""
 
     def __post_init__(self) -> None:
-        if type(self.duration_ms) is not int or not 100 <= self.duration_ms <= 5000:
-            raise ProposalError("duration_ms must be an integer in [100, 5000]")
+        _check_duration(self.duration_ms, 5000)
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +190,7 @@ class AskDecisionProposal:
             raise ProposalError("expected 2 to 4 distinct non-empty options")
 
 
-type InputProposal = ClickProposal | KeyProposal | ScrollProposal | HoldKeyProposal
+type InputProposal = ClickProposal | KeyProposal | ScrollProposal | DragProposal | HoldKeyProposal
 
 
 def describe_input(proposal: InputProposal) -> tuple[str, str]:
@@ -162,6 +198,9 @@ def describe_input(proposal: InputProposal) -> tuple[str, str]:
         return "click", f"{proposal.target} ({proposal.nx}, {proposal.ny})"
     if isinstance(proposal, ScrollProposal):
         return "scroll", f"{proposal.target} ({proposal.nx}, {proposal.ny}, {proposal.notches:+d})"
+    if isinstance(proposal, DragProposal):
+        pts = f"{proposal.from_nx},{proposal.from_ny}->{proposal.to_nx},{proposal.to_ny}"
+        return "drag", f"{proposal.target} ({pts})"
     if isinstance(proposal, HoldKeyProposal):
         return "hold_key", f"{proposal.key} ({proposal.duration_ms} ms)"
     return "key_press", proposal.key
@@ -186,36 +225,25 @@ class AgentDecision:
         if self.prev_succeeded is not None and type(self.prev_succeeded) is not bool:
             raise ProposalError("invalid prev_succeeded")
         _text(self.observation, "observation")
-        object.__setattr__(
-            self, "highlight", _text(self.highlight, "highlight", optional=True).strip()
-        )
         kind = _text(self.screen_kind, "screen_kind", optional=True).strip().casefold()
         if kind and kind not in VALID_SCREEN_KINDS:
             raise ProposalError("invalid screen_kind")
-        object.__setattr__(self, "screen_kind", kind)
-        object.__setattr__(
-            self,
-            "dialogue_line",
-            _text(self.dialogue_line, "dialogue_line", optional=True).strip()[:200],
-        )
+        hl = _text(self.highlight, "highlight", optional=True).strip()
+        line = _text(self.dialogue_line, "dialogue_line", optional=True).strip()[:200]
+        for k, v in (("highlight", hl), ("screen_kind", kind), ("dialogue_line", line)):
+            object.__setattr__(self, k, v)
 
 
 DECISION_REQUIRED_KEYS = frozenset({"observation", "action"})
+_OPT = {"target", "expected_effect", "reason"}
+_PT = {"nx", "ny", "x", "y", "bbox_2d"}
 _ACTION_FIELDS = {
-    "click": {"nx", "ny", "x", "y", "bbox_2d", "target", "expected_effect", "reason"},
-    "key_press": {"key", "target", "reason", "expected_effect"},
-    "scroll": {
-        "nx",
-        "ny",
-        "x",
-        "y",
-        "bbox_2d",
-        "notches",
-        "target",
-        "expected_effect",
-        "reason",
-    },
-    "hold_key": {"key", "duration_ms", "target", "reason", "expected_effect"},
+    "click": _PT | _OPT,
+    "key_press": {"key"} | _OPT,
+    "scroll": _PT | {"notches"} | _OPT,
+    "drag": {"from_bbox_2d", "to_bbox_2d", "from_x", "from_y", "to_x", "to_y", "duration_ms"}
+    | _OPT,
+    "hold_key": {"key", "duration_ms"} | _OPT,
     "wait": {"duration_ms", "reason", "expected_effect"},
     "ask_decision": {"question", "options", "reason"},
     "done": {"evidence", "reason"},
@@ -243,20 +271,19 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
             allowed = _ACTION_FIELDS.get(action)
             if allowed is None:
                 raise ProposalError("unknown action")
-            # Tolerate empty string placeholders emitted by small VLMs on unused schema keys.
+            # Tolerate empty string or empty list placeholders emitted by small VLMs on unused keys.
             unused_schema = _NULLABLE_KEYS - _COMMON_KEYS - allowed
-            raw = {k: v for k, v in raw.items() if not (k in unused_schema and v == "")}
+            raw = {k: v for k, v in raw.items() if not (k in unused_schema and v in ("", []))}
             extra = raw.keys() - _COMMON_KEYS - allowed
             if extra:
                 # Reject cross-action schema conflicts, privileged internal keys, and unsafe names;
                 # safely drop benign lowercase commentary keys (e.g. thought/note/label) unread.
                 rejected = {
-                    k
-                    for k in extra
+                    k for k in extra
                     if k in unused_schema
                     or k in _FORBIDDEN_INTERNAL_KEYS
                     or not _SAFE_KEY.fullmatch(k)
-                }
+                }  # fmt: skip
                 if rejected:
                     names = sorted(k if _SAFE_KEY.fullmatch(k) else "<invalid>" for k in rejected)
                     raise ProposalError(f"unexpected fields for {action}: {', '.join(names[:4])}")
@@ -271,12 +298,9 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
     match action:
         case "click":
             optional("reason")
-            nx, ny = _extract_point(raw, allow_bbox=True)
+            nx, ny = _extract_coords(raw, "bbox_2d", "x", "y", allow_norm=True)
             proposal = ClickProposal(
-                nx,
-                ny,
-                _text(raw.get("target"), "target"),
-                optional("expected_effect"),
+                nx, ny, _text(raw.get("target"), "target"), optional("expected_effect")
             )
         case "key_press":
             optional("target")
@@ -285,28 +309,31 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
             )
         case "scroll":
             optional("reason")
-            notches = _whole_int(raw.get("notches"), "notches")
-            nx, ny = _extract_point(raw, allow_bbox=True)
+            nx, ny = _extract_coords(raw, "bbox_2d", "x", "y", allow_norm=True)
             proposal = ScrollProposal(
-                nx,
-                ny,
-                notches,
-                _text(raw.get("target"), "target"),
-                optional("expected_effect"),
-            )
+                nx, ny, _whole_int(raw.get("notches"), "notches"),
+                _text(raw.get("target"), "target"), optional("expected_effect"),
+            )  # fmt: skip
+        case "drag":
+            optional("reason")
+            fx, fy = _extract_coords(raw, "from_bbox_2d", "from_x", "from_y")
+            tx, ty = _extract_coords(raw, "to_bbox_2d", "to_x", "to_y")
+            default_ms = round(min(900, max(450, 320 + math.hypot(tx - fx, ty - fy) * 850)))
+            proposal = DragProposal(
+                fx, fy, tx, ty, _whole_int(raw.get("duration_ms", default_ms), "duration_ms"),
+                _text(raw.get("target"), "target"), optional("expected_effect"),
+            )  # fmt: skip
         case "hold_key":
             optional("target")
-            duration = _whole_int(raw.get("duration_ms"), "duration_ms")
             proposal = HoldKeyProposal(
-                _text(raw.get("key"), "key"),
-                duration,
-                optional("reason"),
-                optional("expected_effect"),
-            )
+                _text(raw.get("key"), "key"), _whole_int(raw.get("duration_ms"), "duration_ms"),
+                optional("reason"), optional("expected_effect"),
+            )  # fmt: skip
         case "wait":
             optional("expected_effect")
-            duration = _whole_int(raw.get("duration_ms"), "duration_ms")
-            proposal = WaitProposal(duration, optional("reason"))
+            proposal = WaitProposal(
+                _whole_int(raw.get("duration_ms"), "duration_ms"), optional("reason")
+            )
         case "ask_decision":
             options = raw.get("options")
             if not isinstance(options, list):
@@ -322,14 +349,9 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
         case _:
             proposal = StopProposal(_text(raw.get("reason"), "reason"), optional("detail"))
     return AgentDecision(
-        observation,
-        proposal,
-        optional("highlight"),
-        optional("screen_kind"),
-        optional("dialogue_line"),
-        cast(bool | None, raw.get("prev_succeeded")),  # Validated by AgentDecision.
-        ignored,
-    )
+        observation, proposal, optional("highlight"), optional("screen_kind"),
+        optional("dialogue_line"), cast(bool | None, raw.get("prev_succeeded")), ignored,
+    )  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,17 +381,34 @@ class ResolvedScroll:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolvedDrag:
+    from_x: int
+    from_y: int
+    to_x: int
+    to_y: int
+    button: rpc.MouseButton
+    duration_ms: int
+    from_nx: float
+    from_ny: float
+    to_nx: float
+    to_ny: float
+    target: str
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedHoldKey:
     key: str
     scan_code: int
     duration_ms: int
 
 
-type ResolvedAction = ResolvedClick | ResolvedKeyPress | ResolvedScroll | ResolvedHoldKey
+type ResolvedAction = (
+    ResolvedClick | ResolvedKeyPress | ResolvedScroll | ResolvedDrag | ResolvedHoldKey
+)
 
 
 def _resolve_point(
-    nx: float, ny: float, *, profile: GameProfile, transform: FrameTransform
+    nx: float, ny: float, profile: GameProfile, transform: FrameTransform
 ) -> tuple[int, int]:
     try:
         x, y = transform.norm_to_client(nx, ny)
@@ -383,67 +422,76 @@ def _resolve_point(
 def resolve_input_action(
     proposal: InputProposal, *, profile: GameProfile, transform: FrameTransform
 ) -> ResolvedAction:
-    if isinstance(proposal, KeyProposal):
-        code = profile.scan_code_for(proposal.key)
-        if code is None:
+    policy = profile.input_policy
+    if isinstance(proposal, KeyProposal | HoldKeyProposal):
+        if (code := profile.scan_code_for(proposal.key)) is None:
             raise ActionPolicyError("unknown_key")
-        if code not in profile.input_policy.press_keys:
-            raise ActionPolicyError("key_not_allowed")
-        return ResolvedKeyPress(proposal.key, code)
-    if isinstance(proposal, HoldKeyProposal):
-        code = profile.scan_code_for(proposal.key)
-        if code is None:
-            raise ActionPolicyError("unknown_key")
-        max_hold = profile.input_policy.max_hold_ms
-        if code not in profile.input_policy.hold_keys or max_hold is None:
+        if isinstance(proposal, KeyProposal):
+            if code not in policy.press_keys:
+                raise ActionPolicyError("key_not_allowed")
+            return ResolvedKeyPress(proposal.key, code)
+        if code not in policy.hold_keys or policy.max_hold_ms is None:
             raise ActionPolicyError("hold_not_allowed")
-        if proposal.duration_ms > max_hold - 100:
+        if proposal.duration_ms > policy.max_hold_ms - 100:
             raise ActionPolicyError("hold_too_long")
         return ResolvedHoldKey(proposal.key, code, proposal.duration_ms)
     if isinstance(proposal, ScrollProposal):
-        if not profile.input_policy.scroll:
+        if not policy.scroll:
             raise ActionPolicyError("scroll_not_allowed")
-        x, y = _resolve_point(proposal.nx, proposal.ny, profile=profile, transform=transform)
+        x, y = _resolve_point(proposal.nx, proposal.ny, profile, transform)
         return ResolvedScroll(x, y, proposal.notches, proposal.nx, proposal.ny, proposal.target)
-    if rpc.MouseButton.LEFT not in profile.input_policy.click_buttons:
+    if isinstance(proposal, DragProposal) and not policy.drag:
+        raise ActionPolicyError("drag_not_allowed")
+    if rpc.MouseButton.LEFT not in policy.click_buttons:
         raise ActionPolicyError("button_not_allowed")
-    x, y = _resolve_point(proposal.nx, proposal.ny, profile=profile, transform=transform)
+    if isinstance(proposal, DragProposal):
+        if policy.max_hold_ms is not None and proposal.duration_ms > policy.max_hold_ms:
+            raise ActionPolicyError("drag_too_long")
+        fx, fy = _resolve_point(proposal.from_nx, proposal.from_ny, profile, transform)
+        tx, ty = _resolve_point(proposal.to_nx, proposal.to_ny, profile, transform)
+        return ResolvedDrag(
+            fx, fy, tx, ty, rpc.MouseButton.LEFT, proposal.duration_ms,
+            proposal.from_nx, proposal.from_ny, proposal.to_nx, proposal.to_ny, proposal.target,
+        )  # fmt: skip
+    x, y = _resolve_point(proposal.nx, proposal.ny, profile, transform)
     return ResolvedClick(x, y, rpc.MouseButton.LEFT, proposal.nx, proposal.ny, proposal.target)
 
 
 def build_action_block(
-    proposal: InputProposal,
-    profile: GameProfile,
-    producer: rpc.Producer,
-    seq: int,
-    frame: RingFrame,
-    transform: FrameTransform,
-    deadline_s: float,
-) -> rpc.ActionBlock:
+    proposal: InputProposal, profile: GameProfile, producer: rpc.Producer, seq: int,
+    frame: RingFrame, transform: FrameTransform, deadline_s: float,
+) -> rpc.ActionBlock:  # fmt: skip
     resolved = resolve_input_action(proposal, profile=profile, transform=transform)
-    if isinstance(resolved, (ResolvedClick, ResolvedScroll)) and (
-        transform.frame_number != frame.frame_number
-        or transform.capture_ns != frame.capture_ns
-        or transform.transform_version != frame.transform_version
+    if isinstance(resolved, (ResolvedClick, ResolvedScroll, ResolvedDrag)) and (
+        (transform.frame_number, transform.capture_ns, transform.transform_version)
+        != (frame.frame_number, frame.capture_ns, frame.transform_version)
         or (transform.source_width, transform.source_height) != (frame.width, frame.height)
     ):
         raise ActionPolicyError("invalid_coordinates")
-    start = perf_counter_ns()
+    start, dl_ns = perf_counter_ns(), int(deadline_s * 1e9)
     if isinstance(resolved, ResolvedHoldKey):
-        duration_ns = resolved.duration_ms * 1_000_000
-        deadline = start + duration_ns + int(deadline_s * 1e9)
+        dur_ns = resolved.duration_ms * 1_000_000
         steps = (
             rpc.ControlStep(0, held=(rpc.HeldKey(resolved.scan_code),)),
-            rpc.ControlStep(duration_ns, held=()),
+            rpc.ControlStep(dur_ns, held=()),
         )
-        return rpc.ActionBlock(producer, seq, frame.frame_number, start, deadline, steps)
-    action: rpc.Action
-    if isinstance(resolved, ResolvedClick):
-        action = rpc.Click(seq, resolved.x, resolved.y, resolved.button)
-    elif isinstance(resolved, ResolvedScroll):
-        action = rpc.Scroll(seq, resolved.x, resolved.y, resolved.notches)
-    else:
-        action = rpc.KeyPress(seq, resolved.scan_code)
-    deadline = start + int(deadline_s * 1e9)
-    step = rpc.ControlStep(0, actions=(action,))
-    return rpc.ActionBlock(producer, seq, frame.frame_number, start, deadline, (step,))
+        return rpc.ActionBlock(
+            producer, seq, frame.frame_number, start, start + dur_ns + dl_ns, steps
+        )
+    extra_ns = resolved.duration_ms * 1_000_000 if isinstance(resolved, ResolvedDrag) else 0
+    action: rpc.Action = (
+        rpc.Click(seq, resolved.x, resolved.y, resolved.button)
+        if isinstance(resolved, ResolvedClick)
+        else rpc.Scroll(seq, resolved.x, resolved.y, resolved.notches)
+        if isinstance(resolved, ResolvedScroll)
+        else rpc.Drag(
+            seq, resolved.from_x, resolved.from_y, resolved.to_x, resolved.to_y,
+            resolved.button, resolved.duration_ms,
+        )
+        if isinstance(resolved, ResolvedDrag)
+        else rpc.KeyPress(seq, resolved.scan_code)
+    )  # fmt: skip
+    return rpc.ActionBlock(
+        producer, seq, frame.frame_number, start, start + extra_ns + dl_ns,
+        (rpc.ControlStep(0, actions=(action,)),),
+    )  # fmt: skip

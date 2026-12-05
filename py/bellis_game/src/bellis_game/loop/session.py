@@ -10,7 +10,7 @@ from bellis_common import channel as ch
 from bellis_common.agent_events import AgentLinkMethods as Methods
 from bellis_common.cred import CredError, read_session_info
 from bellis_common.llm import LlmConfigError, ResolvedRoute
-from bellis_common.permit_messages import Empty, InputReleasedParams, Producer
+from bellis_common.permit_messages import Empty, InputReleasedParams, Producer, ReleaseReason
 from bellis_common.telemetry import JsonlTelemetry
 from bellis_common.wire_codec import ProtocolError
 
@@ -19,6 +19,7 @@ from bellis_game.io.protocol import ActionReceiptParams
 from bellis_game.perception import GameProfile, encode_frame
 from bellis_game.skills import ActionExecutor, FrameReader
 
+from .advisor import SearchClient, SessionNotebook
 from .agent import FastLoop
 from .events import ActionRecord, LoopConfig, LoopControl, LoopCore, VisionModel, VoiceMonitor
 from .guards import SessionGuards
@@ -82,6 +83,7 @@ class GameSession:
         config: GameSessionConfig = GameSessionConfig(),
         *,
         advisor: VisionModel | None = None,
+        searcher: SearchClient | None = None,
         lock_vlm_route: bool = False,
         telemetry: JsonlTelemetry | None = None,
         voice: VoiceMonitor | None = None,
@@ -92,7 +94,7 @@ class GameSession:
         on_event: Callable[[ev.FastEvent], None] | None = None,
     ) -> None:
         self._core, self._frames, self._vlm, self._profile = core, frames, vlm, profile
-        self._advisor = advisor
+        self._advisor, self._searcher = advisor, searcher
         self._config, self._telemetry, self._voice = config, telemetry, voice
         self._lock_vlm_route = lock_vlm_route
         self._on_step = on_step
@@ -101,6 +103,7 @@ class GameSession:
         self._on_connected, self._on_command, self._on_event = on_connected, on_command, on_event
         self._generation = 0
         self._guards = SessionGuards()
+        self._saved_notebook: tuple[str, SessionNotebook] | None = None
         self._executor: ActionExecutor | None = None
         self._loop: FastLoop | None = None
         self._control: LoopControl | None = None
@@ -231,6 +234,8 @@ class GameSession:
             if not (adv_update := getattr(self._advisor, "update_route", None)):
                 return ev.CommandAck(False, "unsupported").to_dict()
             adv_update(route)
+            if search_update := getattr(self._searcher, "update_route", None):
+                search_update(route)
             return ev.CommandAck(True).to_dict()
         if route.slot != "fast_vlm":
             return ev.CommandAck(False, "invalid_route").to_dict()
@@ -258,6 +263,7 @@ class GameSession:
     def _cancel_goal(self) -> None:
         self._peer = self._goals = None
         self._hello_done = self._paused = False
+        self._saved_notebook = None
         if self._control:
             self._control.cancel("host_disconnected")
 
@@ -332,9 +338,19 @@ class GameSession:
             self._goal_id = cmd.goal_id
             producer = self._next_producer()
             self._executor = ActionExecutor(self._core, self._frames, self._profile, producer)
+            resumed_nb: SessionNotebook | None = None
+            if (
+                cmd.continuous
+                and self._saved_notebook is not None
+                and self._saved_notebook[0] == cmd.description.strip()
+                and self._saved_notebook[1].autonomous == cmd.autonomous
+            ):
+                resumed_nb = self._saved_notebook[1]
+            self._saved_notebook = None
             loop = FastLoop(
                 self._core, self._frames, self._vlm, self._executor, self._profile, producer,
-                advisor=self._advisor, config=self._config.loop_config, telemetry=self._telemetry,
+                advisor=self._advisor, searcher=self._searcher, notebook=resumed_nb,
+                config=self._config.loop_config, telemetry=self._telemetry,
                 voice=self._voice, guards=self._guards,
                 on_step=lambda record: _observe(self._on_step, record),
                 on_event=self._emit_event, on_progress=self._send_event,
@@ -371,6 +387,15 @@ class GameSession:
             if self._goal_id == goal.goal_id:
                 self._loop = self._control = self._executor = None
                 self._goal_id = self._active_task = None
+        recoverable_release = isinstance(outcome, ev.ControlReleased) and outcome.reason in (
+            ReleaseReason.TAKEOVER,
+            ReleaseReason.FOCUS_LOST,
+            ReleaseReason.FRAME_STALE,
+        )
+        if goal.continuous and recoverable_release and loop.notebook is not None:
+            self._saved_notebook = (goal.description.strip(), loop.notebook)
+        else:
+            self._saved_notebook = None
         self._emit_event(outcome)
 
     def _send_event(self, event: ev.StepProgress | ev.FastEvent) -> None:

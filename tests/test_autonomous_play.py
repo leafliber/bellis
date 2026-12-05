@@ -496,3 +496,57 @@ def test_idle_vision_while_playing_and_legacy_transient_logs() -> None:
     ):
         assert is_transient_gameplay_log(legacy)
     assert not is_transient_gameplay_log("委托和每日实训不一样,委托自己完成,不用等")
+
+
+async def test_advising_warmup_commentary_and_autonomous_resume_past_max_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = TurnModel()
+    cfg = HostConfig(
+        db_path=tmp_path / "adv.sqlite3",
+        stage=StageConfig(port=0),
+        console=ConsoleConfig(port=0),
+        enable_obs=False,
+        enable_watchdog=False,
+        director=DirectorConfig(batch_window_s=0.01, commentary_cooldown_s=20.0),
+    )
+    app = HostApp(cfg, tts=Voice(), llm=model)
+    await app.start()
+    try:
+        app.safety.start_live()
+        fast = Model((DONE,))
+        fast.gate = asyncio.Event()
+        async with agent(app, fast):
+            monkeypatch.setattr(type(app.game_permit), "armed", property(lambda _: True))
+            assert (await app.game.dispatch(GOAL)).accepted
+            await fast.called.wait()
+            # Game-agent entering advising wakes SlowDirector in parallel with trigger="advising"
+            # and attaches a live screen snapshot so the room stays lively.
+            app.game_link._receive_event(  # pyright: ignore[reportPrivateUsage]
+                ev.StepProgress(
+                    GOAL.goal_id, 1, 5, "advising", "advisor", "会诊（stuck）"
+                ).to_dict()
+            )
+            await until(lambda: len(model.calls) == 1)
+            assert model.context()["trigger"] == "advising"
+            assert "image_base64" in model.calls[-1][-1]
+            fast.gate.set()
+
+        # Autonomous objective past max_auto_steps (30+) still resumes after takeover.
+        obj = app.game.set_objective(
+            "自主玩", auto_continue=True, max_auto_steps=30, autonomous=True
+        )
+        for i in range(32):
+            app.game.on_game_event(
+                ev.StepProgress("g", i + 1, 30, "step_done", "milestone", f"完成 {i + 1}", "done")
+            )
+        snap = app.game.objective_snapshot()
+        assert snap is not None and snap["completed_steps"] == 32 and obj.autonomous
+        from bellis_common.permit import ReleaseReason, ReleaseVerification
+
+        app.game.on_game_event(
+            ev.ControlReleased("g", ReleaseReason.TAKEOVER, ReleaseVerification.VERIFIED, 32)
+        )
+        assert app.game.resume_objective_after_takeover() is True
+    finally:
+        await app.close()

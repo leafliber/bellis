@@ -354,8 +354,12 @@ async def test_game_session_routes_advisor_slot_and_live_hint_update() -> None:
         )
         assert hint_ack == ACK
         model.gate.set()
+        advising_start = await events.get()
+        assert isinstance(advising_start, ev.StepProgress) and advising_start.action == "advisor"
         milestone = await events.get()
         assert isinstance(milestone, ev.StepProgress) and milestone.action == "milestone"
+        advising_next = await events.get()
+        assert isinstance(advising_next, ev.StepProgress) and advising_next.action == "advisor"
         outcome = await events.get()
         assert isinstance(outcome, ev.GoalCompleted) and outcome.goal_id == "auto-4"
         assert "先领左上角邮箱" in advisor.prompts[-1]["operator_hints"]
@@ -376,18 +380,14 @@ def test_agent_events_hint_update_and_continuous_goal_wire_roundtrip() -> None:
 
     hint = ev.HintUpdate(hints=("走左边",), avoid=("勿点网页",))
     assert ev.parse_slow_command(hint.to_dict()) == hint
-    lesson = ev.LessonLearned("g1", "左侧栏可切换每日实训页签", "tip")
-    assert ev.parse_fast_event(lesson.to_dict()) == lesson
     assert ev.StepProgress("g1", 1, 10, "advising", "advisor", "会诊").phase == "advising"
     assert isinstance(GameSessionConfig(), GameSessionConfig)
     assert GameSession is not None
     with pytest.raises(ev.ProtocolError):
         ev.HintUpdate(hints=("",))
-    with pytest.raises(ev.ProtocolError):
-        ev.LessonLearned("g1", "x" * 121)
 
 
-def test_vlm_client_defaults_fast_vlm_temperature_to_zero() -> None:
+def test_vlm_client_defaults_fast_vlm_temperature_and_caps_max_tokens() -> None:
     cfg = default_llm_config()
     fast_route = cfg.resolve_slot("fast_vlm")
     first = fast_route.candidates[0]
@@ -396,7 +396,7 @@ def test_vlm_client_defaults_fast_vlm_temperature_to_zero() -> None:
         candidates=(replace(first, model=replace(first.model, temperature=None)),),
     )
     client = VlmClient(null_temp)
-    assert client._client.route.candidates[0].model.temperature == 0.0  # pyright: ignore[reportPrivateUsage]
+    assert client._client.route.candidates[0].model.temperature == 0.2  # pyright: ignore[reportPrivateUsage]
 
     explicit_temp = replace(
         fast_route,
@@ -409,10 +409,15 @@ def test_vlm_client_defaults_fast_vlm_temperature_to_zero() -> None:
     s_first = slow_route.candidates[0]
     slow_null = replace(
         slow_route,
-        candidates=(replace(s_first, model=replace(s_first.model, temperature=None)),),
+        candidates=(
+            replace(s_first, model=replace(s_first.model, temperature=None, max_tokens=4096)),
+        ),
     )
-    advisor_client = VlmClient(slow_null)
+    advisor_client = VlmClient(slow_null, max_tokens_cap=1200)
     assert advisor_client._client.route.candidates[0].model.temperature is None  # pyright: ignore[reportPrivateUsage]
+    assert advisor_client._client.route.candidates[0].model.max_tokens == 1200  # pyright: ignore[reportPrivateUsage]
+    advisor_client.update_route(slow_null)
+    assert advisor_client._client.route.candidates[0].model.max_tokens == 1200  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates() -> None:
@@ -476,18 +481,17 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
         "next_milestone",
     ]
 
-    # Two consecutive 0-action done milestones must escalate to Cloud Advisor & emit LessonLearned.
+    # Two consecutive 0-action done milestones must escalate to Cloud Advisor & record facts.
     s_zero = Session(DONE, DONE)
     adv_zero = FakeAdvisor(
         {
             "observation": "start",
             "status": "continue",
             "plan": ["第一步", "第二步", "第三步"],
-            "lesson": {"content": "按 f4 可直接打开指南界面", "kind": "tip"},
+            "facts": {"指南快捷键": "按 f4 可直接打开指南界面"},
         },
         {"observation": "verified", "status": "done", "evidence": "经云端核实已完成"},
     )
-    emitted: list[ev.FastEvent] = []
     progress: list[ev.StepProgress] = []
     loop2 = FastLoop(
         s_zero,
@@ -498,7 +502,6 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
         PRODUCER,
         advisor=adv_zero,
         config=CONFIG,
-        on_event=emitted.append,
         on_progress=progress.append,
     )
     out2 = await loop2.run_goal(
@@ -508,8 +511,10 @@ async def test_autonomous_vlm_error_skips_advisor_and_zero_action_done_escalates
     assert isinstance(out2, ev.GoalCompleted) and out2.evidence == "经云端核实已完成"
     assert [p["trigger"] for p in adv_zero.prompts] == ["start", "stuck"]
     assert "zero-action" in adv_zero.prompts[1]["stuck_reason"]
-    assert ev.LessonLearned("zero-1", "按 f4 可直接打开指南界面", "tip") in emitted
-    assert "按 f4 可直接打开指南界面" in json.loads(s_zero.model.prompts[0])["hints"]
+    assert (
+        json.loads(s_zero.model.prompts[0])["session"]["facts"]["指南快捷键"]
+        == "按 f4 可直接打开指南界面"
+    )
     assert any(p.action == "plan" and "第一步 → 第二步 → 第三步" in p.summary for p in progress)
 
 
@@ -664,7 +669,8 @@ async def test_autonomous_agenda_facts_skip_isolation_and_host_sync(tmp_path: Pa
     assert nb.update_facts({"体力": None}) and nb.facts == {"每日活跃度": "500/500"}
 
     # End-to-end autonomous FastLoop:
-    # 1) Start on daily -> DONE -> advisor marks daily done + updates facts -> moves to stamina
+    # 1) Start immediately on daily (skips redundant startup advisor when [[agenda]] is loaded!)
+    #    -> DONE -> advisor marks daily done + updates facts -> moves to stamina
     # 2) Stamina hits 2 consecutive stucks (> max_consecutive_stuck=1) -> skipped cleanly to quest
     # 3) Repeatable quest completes a round and reactivates itself; then advisor stops cleanly.
     prof = replace(PROFILE, agenda=activities)
@@ -677,12 +683,6 @@ async def test_autonomous_agenda_facts_skip_isolation_and_host_sync(tmp_path: Pa
         DONE,
     )
     adv = FakeAdvisor(
-        {
-            "observation": "overworld",
-            "status": "continue",
-            "plan": ["打开每日实训"],
-            "facts": {"活跃度": "400/500"},
-        },
         {
             "observation": "500/500 claimed",
             "status": "continue",
@@ -710,6 +710,7 @@ async def test_autonomous_agenda_facts_skip_isolation_and_host_sync(tmp_path: Pa
     s_auto.model.answers.append(DONE)
     out = await loop.run_goal(goal, control=LoopControl())
     assert isinstance(out, ev.GoalStuck) and out.reason == "advisor_stop"
+    assert adv.prompts[0]["trigger"] == "next_milestone"
     agenda_events = [p for p in prog if p.action == "agenda"]
     assert agenda_events
     last_agenda = json.loads(agenda_events[-1].summary)
@@ -757,3 +758,70 @@ async def test_autonomous_agenda_facts_skip_isolation_and_host_sync(tmp_path: Pa
         assert "不限于 pending_decision" in msgs[0]["content"]
     finally:
         await app.close()
+
+
+async def test_advisor_dead_click_rescue_filtered_and_autonomous_ignores_short_timeout() -> None:
+    from bellis_game.loop.guards import SessionGuards
+    from bellis_game.perception import frame_signature
+
+    s = Session({"action": "stop", "reason": "need_advisor"}, DONE)
+    guards = SessionGuards()
+    assert s.frames.frame is not None
+    sig = frame_signature(s.frames.frame)
+    guards.mark_dead(sig, 0.25, 0.25, "dead_tab", reason="no_visual_change")
+    adv = FakeAdvisor(
+        {
+            "observation": "start",
+            "status": "continue",
+            "plan": ["点菜单"],
+        },
+        {
+            "observation": "stuck on dead tab",
+            "status": "continue",
+            "plan": ["换方法"],
+            "next_action": {
+                "action": "click",
+                "x": 250,
+                "y": 250,
+                "target": "dead_tab",
+            },
+        },
+        {"observation": "finished", "status": "done", "evidence": "ok"},
+    )
+    loop = FastLoop(
+        s,
+        s.frames,
+        s.model,
+        s.executor,
+        PROFILE,
+        PRODUCER,
+        advisor=adv,
+        config=CONFIG,
+        guards=guards,
+    )
+    out = await loop.run_goal(
+        ev.GoalSet("dead-rescue", "test", max_steps=3, timeout_s=30.0, continuous=True)
+    )
+    assert isinstance(out, ev.GoalCompleted)
+    # Rescue click targeting a known dead point must be dropped before execution.
+    assert not s.blocks
+
+    # Autonomous goal with tiny timeout_s=0.02 must NOT terminate due to goal_timeout.
+    async def slow_complete(**kwargs: object) -> object:
+        await asyncio.sleep(0.05)
+        return await orig(**kwargs)  # type: ignore[misc]
+
+    s2 = Session(DONE)
+    orig = s2.model.complete_json
+    s2.model.complete_json = slow_complete  # type: ignore[method-assign]
+    adv2 = FakeAdvisor({"observation": "done", "status": "stop", "reason": "wrapped"})
+    prof = replace(PROFILE, agenda=(AgendaActivity("a1", "日常", "清日常"),))
+    loop2 = FastLoop(
+        s2, s2.frames, s2.model, s2.executor, prof, PRODUCER, advisor=adv2, config=CONFIG
+    )
+    out2 = await loop2.run_goal(
+        ev.GoalSet(
+            "auto-no-to", "auto", max_steps=1, timeout_s=0.02, continuous=True, autonomous=True
+        )
+    )
+    assert isinstance(out2, ev.GoalStuck) and out2.reason == "advisor_stop"

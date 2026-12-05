@@ -623,14 +623,16 @@ def test_system_prompt_scopes_actions_and_logical_keys() -> None:
     ):
         assert rule in prompt
     assert (
-        "click | key_press | scroll | hold_key | wait | done | stop | ask_decision" in prompt
+        "click | key_press | scroll | drag | hold_key | wait | done | stop | ask_decision" in prompt
         and '["a", "d", "s", "w"]' in prompt
         and "f4: open Interastral Peace Guide" in prompt
         and "游戏工具" in prompt
     )
     restricted = replace(
         PROFILE,
-        input_policy=replace(PROFILE.input_policy, scroll=False, hold_keys=(), max_hold_ms=None),
+        input_policy=replace(
+            PROFILE.input_policy, scroll=False, drag=False, hold_keys=(), max_hold_ms=None
+        ),
         hold_key_names=frozenset(),
     )
     assert "click | key_press | wait | done | stop | ask_decision" in build_system_prompt(

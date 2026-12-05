@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, replace
 from time import perf_counter
+from urllib.parse import urlsplit
 
 import httpx2
 
@@ -125,12 +126,13 @@ class LlmProtocolClient:
         self, candidate: ResolvedCandidate, messages: Sequence[LlmMessage], *, stream: bool
     ) -> httpx2.Request:
         p, m = candidate.provider, candidate.model
+        local = p.protocol == "openai_chat" and urlsplit(p.base_url).scheme == "http"
         return self._http.build_request(
             "POST",
             request_url(p, m.model, stream),
             headers=self._headers(p),
             timeout=m.timeout_s,
-            json=request_body(p.protocol, m, messages, stream),
+            json=request_body(p.protocol, m, messages, stream, local_openai_compat=local),
         )
 
     async def complete(

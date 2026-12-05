@@ -1,43 +1,35 @@
 """Screen-local click evidence for a session and transition tracking for a single goal."""
 
-import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import hypot, isfinite
-from typing import Any, Protocol
+from time import monotonic
 
-from bellis_game.io import FrameRingTornError, RingFrame, frame_age_ns
-from bellis_game.perception import (
-    FrameMarker,
-    FrameTransform,
-    detect_transition,
-    frame_signature,
-    signature_distance,
-)
+from bellis_game.io import FrameRingTornError
+from bellis_game.perception import FrameMarker, frame_signature, signature_distance
 from bellis_game.skills import (
-    ActionExecutor,
     ClickProposal,
+    DragProposal,
     ExecutionOutcome,
     ExecutionStatus,
     FrameReader,
     HoldKeyProposal,
-    InputProposal,
     KeyProposal,
     ScrollProposal,
-    WaitProposal,
 )
-from bellis_game.skills.actions import describe_input
 
 _MENU_TOGGLE_KEYS = frozenset({"key:f4", "key:esc", "key:m", "key:j", "key:v"})
-type ActionKey = str | tuple[str, float, float]
+type ActionKey = str | tuple[str, float, float] | tuple[str, float, float, float, float]
 
 
 def action_fingerprint(proposal: object) -> ActionKey:
     """Action key for sequence-loop detection independent of 3D background motion."""
     if isinstance(proposal, ClickProposal):
         return ("click", proposal.nx, proposal.ny)
+    if isinstance(proposal, DragProposal):
+        return ("drag", proposal.from_nx, proposal.from_ny, proposal.to_nx, proposal.to_ny)
     if isinstance(proposal, KeyProposal):
         return f"key:{proposal.key}"
     if isinstance(proposal, ScrollProposal):
@@ -48,13 +40,22 @@ def action_fingerprint(proposal: object) -> ActionKey:
 
 
 def _same_action(a: ActionKey, b: ActionKey) -> bool:
-    if isinstance(a, tuple) and isinstance(b, tuple):
-        return a[0] == b[0] and hypot(a[1] - b[1], a[2] - b[2]) <= 0.04
+    if isinstance(a, tuple) and isinstance(b, tuple) and a[0] == b[0] and len(a) == len(b):
+        if len(a) == 3 and len(b) == 3:
+            return hypot(a[1] - b[1], a[2] - b[2]) <= 0.04
+        if len(a) == 5 and len(b) == 5:
+            return (
+                hypot(a[1] - b[1], a[2] - b[2]) <= 0.04 and hypot(a[3] - b[3], a[4] - b[4]) <= 0.04
+            )
     return a == b
 
 
 def _format_action(key: ActionKey) -> str:
-    return f"{key[0]}({key[1]:.2f},{key[2]:.2f})" if isinstance(key, tuple) else key
+    if not isinstance(key, tuple):
+        return key
+    if len(key) == 5:
+        return f"{key[0]}({key[1]:.2f},{key[2]:.2f}->{key[3]:.2f},{key[4]:.2f})"
+    return f"{key[0]}({key[1]:.2f},{key[2]:.2f})"
 
 
 def after_signature(outcome: ExecutionOutcome, frames: FrameReader, before_sig: bytes) -> bytes:
@@ -65,45 +66,16 @@ def after_signature(outcome: ExecutionOutcome, frames: FrameReader, before_sig: 
     return frame_signature(frame) if frame else before_sig
 
 
-class FrameTiming(Protocol):
-    @property
-    def max_frame_age_s(self) -> float: ...
-    @property
-    def frame_wait_timeout_s(self) -> float: ...
-    @property
-    def frame_poll_interval_s(self) -> float: ...
-    @property
-    def max_transition_wait_s(self) -> float: ...
-
-
-async def fresh_frame(frames: FrameReader, cfg: FrameTiming) -> RingFrame | None:
-    max_age = cfg.max_frame_age_s * 1e9
-    with suppress(TimeoutError):
-        async with asyncio.timeout(cfg.frame_wait_timeout_s):
-            while True:
-                with suppress(FrameRingTornError):
-                    frame = frames.read_latest()
-                    if frame and frame_age_ns(frame.capture_ns) <= max_age:
-                        return frame
-                await asyncio.sleep(cfg.frame_poll_interval_s)
+def _has_cycle[T](items: Sequence[T], same: Callable[[T, T], bool]) -> list[T] | None:
+    for period in (2, 3, 4):
+        if len(items) < period * 2:
+            continue
+        first, second = items[-period * 2 : -period], items[-period:]
+        if all(same(a, b) for a, b in zip(first, second, strict=True)) and any(
+            not same(first[0], x) for x in first[1:]
+        ):
+            return list(second)
     return None
-
-
-async def stable_frame(frames: FrameReader, cfg: FrameTiming) -> RingFrame | None:
-    frame = await fresh_frame(frames, cfg)
-    if frame is None or detect_transition(frame) is None:
-        return frame
-    clock = asyncio.get_running_loop().time
-    deadline, prev = clock() + cfg.max_transition_wait_s, frame
-    while clock() < deadline:
-        await asyncio.sleep(min(0.15, max(0.0, deadline - clock())))
-        nxt = await fresh_frame(frames, cfg)
-        if nxt is None:
-            return None
-        if detect_transition(nxt, prev) is None:
-            return nxt
-        prev = nxt
-    return prev
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +86,49 @@ class DeadPoint:
     target: str
     failures: int = 1
     reason: str = ""
+    created_at: float = field(default_factory=lambda: monotonic())
+
+    def to_marker(self) -> FrameMarker:
+        return FrameMarker(self.nx, self.ny, "dead_point", self.target)
+
+    def to_prompt_dict(self) -> dict[str, object]:
+        return {
+            "x": round(self.nx * 1000),
+            "y": round(self.ny * 1000),
+            "target": self.target[:160],
+            "failures": self.failures,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DeadDrag:
+    signature: bytes
+    from_nx: float
+    from_ny: float
+    to_nx: float
+    to_ny: float
+    target: str
+    failures: int = 1
+    reason: str = ""
+    created_at: float = field(default_factory=lambda: monotonic())
+
+    def to_marker(self) -> FrameMarker:
+        return FrameMarker(
+            self.from_nx, self.from_ny, "dead_drag", self.target, to_nx=self.to_nx, to_ny=self.to_ny
+        )
+
+    def to_prompt_dict(self) -> dict[str, object]:
+        return {
+            "kind": "drag",
+            "from_x": round(self.from_nx * 1000),
+            "from_y": round(self.from_ny * 1000),
+            "to_x": round(self.to_nx * 1000),
+            "to_y": round(self.to_ny * 1000),
+            "target": self.target[:160],
+            "failures": self.failures,
+            "reason": self.reason,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +140,9 @@ class PendingClick:
     expected_effect: str
     change_level: str
 
+    def to_marker(self) -> FrameMarker:
+        return FrameMarker(self.nx, self.ny, "last_click", self.target)
+
     def to_prompt_dict(self) -> dict[str, object]:
         return {
             "x": round(self.nx * 1000),
@@ -135,6 +153,38 @@ class PendingClick:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class PendingDrag:
+    signature: bytes
+    from_nx: float
+    from_ny: float
+    to_nx: float
+    to_ny: float
+    target: str
+    expected_effect: str
+    change_level: str
+
+    def to_marker(self) -> FrameMarker:
+        return FrameMarker(
+            self.from_nx, self.from_ny, "last_drag", self.target, to_nx=self.to_nx, to_ny=self.to_ny
+        )
+
+    def to_prompt_dict(self) -> dict[str, object]:
+        return {
+            "from_x": round(self.from_nx * 1000),
+            "from_y": round(self.from_ny * 1000),
+            "to_x": round(self.to_nx * 1000),
+            "to_y": round(self.to_ny * 1000),
+            "target": self.target[:160],
+            "expected_effect": self.expected_effect[:160],
+            "change_level": self.change_level,
+        }
+
+
+type PendingInput = PendingClick | PendingDrag
+type DeadEntry = DeadPoint | DeadDrag
+
+
 class SessionGuards:
     def __init__(
         self,
@@ -142,6 +192,7 @@ class SessionGuards:
         same_screen_threshold: float = 0.035,
         dead_radius: float = 0.035,
         max_dead_points: int = 32,
+        dead_ttl_s: float = 180.0,
     ) -> None:
         if not (0 <= same_screen_threshold <= 1 and isfinite(dead_radius) and dead_radius >= 0):
             raise ValueError("invalid screen threshold or dead radius")
@@ -149,99 +200,167 @@ class SessionGuards:
             raise ValueError("max_dead_points must be a positive integer")
         self.same_screen_threshold = same_screen_threshold
         self.dead_radius = dead_radius
+        self.dead_ttl_s = dead_ttl_s
         self._dead: deque[DeadPoint] = deque(maxlen=max_dead_points)
         self._minor: deque[DeadPoint] = deque(maxlen=max_dead_points)
+        self._dead_drags: deque[DeadDrag] = deque(maxlen=max_dead_points)
+        self._minor_drags: deque[DeadDrag] = deque(maxlen=max_dead_points)
 
-    def dead_points_for(self, sig: bytes) -> tuple[DeadPoint, ...]:
-        return tuple(
-            dp
-            for dp in self._dead
-            if signature_distance(dp.signature, sig) <= self.same_screen_threshold
+    def _prune(self) -> None:
+        if self.dead_ttl_s <= 0:
+            return
+        cutoff = monotonic() - self.dead_ttl_s
+        for bucket in (self._dead, self._minor, self._dead_drags, self._minor_drags):
+            while bucket and bucket[0].created_at < cutoff:
+                bucket.popleft()
+
+    def _same_screen(self, a: bytes, b: bytes) -> bool:
+        return signature_distance(a, b) <= self.same_screen_threshold
+
+    def _find[T: DeadEntry](
+        self, bucket: deque[T], sig: bytes, match: Callable[[T], bool]
+    ) -> T | None:
+        self._prune()
+        return next(
+            (e for e in reversed(bucket) if self._same_screen(e.signature, sig) and match(e)), None
         )
 
-    def _find(self, points: deque[DeadPoint], sig: bytes, nx: float, ny: float) -> DeadPoint | None:
-        for dp in reversed(points):
-            if (
-                hypot(nx - dp.nx, ny - dp.ny) <= self.dead_radius
-                and signature_distance(dp.signature, sig) <= self.same_screen_threshold
-            ):
-                return dp
-        return None
-
-    def find_dead_click(self, sig: bytes, nx: float, ny: float) -> DeadPoint | None:
-        return self._find(self._dead, sig, nx, ny)
-
-    def mark_dead(self, sig: bytes, nx: float, ny: float, target: str, *, reason: str) -> DeadPoint:
-        if minor := self._find(self._minor, sig, nx, ny):
-            self._minor.remove(minor)
-        previous = self.find_dead_click(sig, nx, ny)
-        if previous is None:
-            point = DeadPoint(sig, nx, ny, target, reason=reason)
+    def _mark[T: DeadEntry](
+        self, dead: deque[T], minor: deque[T], sig: bytes, fresh: T, match: Callable[[T], bool]
+    ) -> T:
+        if prev_minor := self._find(minor, sig, match):
+            minor.remove(prev_minor)
+        if prev := self._find(dead, sig, match):
+            dead.remove(prev)
+            entry = replace(
+                prev, failures=prev.failures + 1, reason=fresh.reason, created_at=monotonic()
+            )
         else:
-            self._dead.remove(previous)
-            point = replace(previous, failures=previous.failures + 1, reason=reason)
-        self._dead.append(point)
-        return point
+            entry = fresh
+        dead.append(entry)
+        return entry
 
-    def record_click_attempt(
-        self,
-        before_sig: bytes,
-        after_sig: bytes,
-        nx: float,
-        ny: float,
-        target: str,
-        *,
-        status: str,
-        change_level: str,
-        expected_effect: str = "",
-    ) -> PendingClick | None:
+    def _record[T: DeadEntry](
+        self, dead: deque[T], minor: deque[T], before_sig: bytes, after_sig: bytes,
+        fresh: T, match: Callable[[T], bool], *, status: str, change_level: str,
+    ) -> None:  # fmt: skip
         if status == ExecutionStatus.NO_VISUAL_CHANGE:
-            self.mark_dead(before_sig, nx, ny, target, reason="no_visual_change")
+            self._mark(dead, minor, before_sig, replace(fresh, reason="no_visual_change"), match)
         elif (
             status == ExecutionStatus.VERIFIED_CHANGED
             and change_level == "minor"
-            and signature_distance(before_sig, after_sig) <= self.same_screen_threshold
+            and self._same_screen(before_sig, after_sig)
         ):
-            if self._find(self._minor, before_sig, nx, ny):
-                self.mark_dead(before_sig, nx, ny, target, reason="minor_no_transition")
+            if self._find(minor, before_sig, match):
+                self._mark(
+                    dead, minor, before_sig, replace(fresh, reason="minor_no_transition"), match
+                )
             else:
-                self._minor.append(DeadPoint(before_sig, nx, ny, target))
+                minor.append(fresh)
+
+    def _match_click(self, nx: float, ny: float) -> Callable[[DeadPoint], bool]:
+        return lambda dp: hypot(nx - dp.nx, ny - dp.ny) <= self.dead_radius
+
+    def _match_drag(self, fx: float, fy: float, tx: float, ty: float) -> Callable[[DeadDrag], bool]:
+        rad = max(self.dead_radius, 0.045)
+        return lambda dd: (
+            hypot(fx - dd.from_nx, fy - dd.from_ny) <= rad
+            and hypot(tx - dd.to_nx, ty - dd.to_ny) <= rad
+        )
+
+    def dead_points_for(self, sig: bytes) -> tuple[DeadPoint, ...]:
+        self._prune()
+        return tuple(p for p in self._dead if self._same_screen(p.signature, sig))
+
+    def dead_drags_for(self, sig: bytes) -> tuple[DeadDrag, ...]:
+        self._prune()
+        return tuple(d for d in self._dead_drags if self._same_screen(d.signature, sig))
+
+    def find_dead_click(self, sig: bytes, nx: float, ny: float) -> DeadPoint | None:
+        return self._find(self._dead, sig, self._match_click(nx, ny))
+
+    def find_dead_drag(
+        self, sig: bytes, fx: float, fy: float, tx: float, ty: float
+    ) -> DeadDrag | None:
+        return self._find(self._dead_drags, sig, self._match_drag(fx, fy, tx, ty))
+
+    def find_dead_proposal(self, sig: bytes, proposal: object) -> DeadEntry | None:
+        if isinstance(proposal, ClickProposal):
+            return self.find_dead_click(sig, proposal.nx, proposal.ny)
+        if isinstance(proposal, DragProposal):
+            return self.find_dead_drag(
+                sig, proposal.from_nx, proposal.from_ny, proposal.to_nx, proposal.to_ny
+            )
+        return None
+
+    def mark_dead(self, sig: bytes, nx: float, ny: float, target: str, *, reason: str) -> DeadPoint:
+        return self._mark(
+            self._dead, self._minor, sig, DeadPoint(sig, nx, ny, target, reason=reason),
+            self._match_click(nx, ny),
+        )  # fmt: skip
+
+    def mark_dead_drag(
+        self, sig: bytes, fx: float, fy: float, tx: float, ty: float, target: str, *, reason: str
+    ) -> DeadDrag:
+        return self._mark(
+            self._dead_drags, self._minor_drags, sig,
+            DeadDrag(sig, fx, fy, tx, ty, target, reason=reason),
+            self._match_drag(fx, fy, tx, ty),
+        )  # fmt: skip
+
+    def record_click_attempt(
+        self, before_sig: bytes, after_sig: bytes, nx: float, ny: float, target: str, *,
+        status: str, change_level: str, expected_effect: str = "",
+    ) -> PendingClick | None:  # fmt: skip
+        self._record(
+            self._dead, self._minor, before_sig, after_sig, DeadPoint(before_sig, nx, ny, target),
+            self._match_click(nx, ny), status=status, change_level=change_level,
+        )  # fmt: skip
         if change_level != "major":
             return PendingClick(before_sig, nx, ny, target, expected_effect, change_level)
         return None
 
-    def review_click(self, pending: PendingClick | None, succeeded: bool | None) -> None:
-        if pending and succeeded is False:
+    def record_drag_attempt(
+        self, before_sig: bytes, after_sig: bytes, fx: float, fy: float, tx: float, ty: float,
+        target: str, *, status: str, change_level: str, expected_effect: str = "",
+    ) -> PendingDrag | None:  # fmt: skip
+        self._record(
+            self._dead_drags, self._minor_drags, before_sig, after_sig,
+            DeadDrag(before_sig, fx, fy, tx, ty, target), self._match_drag(fx, fy, tx, ty),
+            status=status, change_level=change_level,
+        )  # fmt: skip
+        if change_level != "major":
+            return PendingDrag(before_sig, fx, fy, tx, ty, target, expected_effect, change_level)
+        return None
+
+    def review_click(self, pending: PendingInput | None, succeeded: bool | None) -> None:
+        if pending is None or succeeded is not False:
+            return
+        if isinstance(pending, PendingDrag):
+            self.mark_dead_drag(
+                pending.signature, pending.from_nx, pending.from_ny,
+                pending.to_nx, pending.to_ny, pending.target, reason="vlm_prev_failed",
+            )  # fmt: skip
+        else:
             self.mark_dead(
                 pending.signature, pending.nx, pending.ny, pending.target, reason="vlm_prev_failed"
             )
 
-    def markers_for(self, sig: bytes, last_click: PendingClick | None) -> list[FrameMarker]:
-        markers: list[FrameMarker] = []
-        if last_click is not None:
-            markers.append(
-                FrameMarker(last_click.nx, last_click.ny, "last_click", last_click.target)
-            )
-        markers.extend(
-            FrameMarker(p.nx, p.ny, "dead_point", p.target) for p in self.dead_points_for(sig)
-        )
+    def markers_for(self, sig: bytes, last_input: PendingInput | None) -> list[FrameMarker]:
+        markers = [last_input.to_marker()] if last_input is not None else []
+        markers.extend(p.to_marker() for p in self.dead_points_for(sig))
+        markers.extend(d.to_marker() for d in self.dead_drags_for(sig))
         return markers
 
     def prompt_dead_points(self, sig: bytes) -> list[dict[str, object]]:
         return [
-            {
-                "x": round(p.nx * 1000),
-                "y": round(p.ny * 1000),
-                "target": p.target[:160],
-                "failures": p.failures,
-                "reason": p.reason,
-            }
-            for p in self.dead_points_for(sig)
+            *(p.to_prompt_dict() for p in self.dead_points_for(sig)),
+            *(d.to_prompt_dict() for d in self.dead_drags_for(sig)),
         ]
 
     def clear(self) -> None:
-        self._dead.clear()
-        self._minor.clear()
+        for bucket in (self._dead, self._minor, self._dead_drags, self._minor_drags):
+            bucket.clear()
 
 
 class StateLoopTracker:
@@ -279,16 +398,9 @@ class StateLoopTracker:
         ):
             self.last_loop = f"{_format_action(actions[-1])} x3"
             return True
-        for period in (2, 3, 4):
-            if len(actions) < period * 2:
-                continue
-            first = actions[-period * 2 : -period]
-            second = actions[-period:]
-            if all(_same_action(a, b) for a, b in zip(first, second, strict=True)) and any(
-                not _same_action(first[0], item) for item in first[1:]
-            ):
-                self.last_loop = " -> ".join(_format_action(item) for item in second)
-                return True
+        if cycle := _has_cycle(actions, _same_action):
+            self.last_loop = " -> ".join(_format_action(item) for item in cycle)
+            return True
         return False
 
     def observe_transition(
@@ -317,173 +429,8 @@ class StateLoopTracker:
             self._states.clear()
             self._states.append(before_sig)
         self._states.append(after_sig)
-        states = list(self._states)
-        for period in (2, 3, 4):
-            if len(states) < period * 2:
-                continue
-            first = states[-period * 2 : -period]
-            second = states[-period:]
-            if all(
-                signature_distance(a, b) <= threshold for a, b in zip(first, second, strict=True)
-            ) and any(signature_distance(first[0], s) > threshold for s in first[1:]):
-                return "state_loop"
+        if _has_cycle(list(self._states), lambda a, b: signature_distance(a, b) <= threshold):
+            return "state_loop"
         if self._detect_action_loop(action_key):
             return "action_loop"
         return None
-
-
-def record_execution_guards(
-    guards: SessionGuards,
-    tracker: StateLoopTracker,
-    frames: FrameReader,
-    before_sig: bytes,
-    proposal: object,
-    execution: ExecutionOutcome,
-    *,
-    action: str,
-    expected_effect: str,
-) -> tuple[PendingClick | None, str | None]:
-    after_sig = after_signature(execution, frames, before_sig)
-    pending = (
-        guards.record_click_attempt(
-            before_sig,
-            after_sig,
-            proposal.nx,
-            proposal.ny,
-            proposal.target,
-            status=execution.status,
-            change_level=execution.change_level,
-            expected_effect=expected_effect,
-        )
-        if isinstance(proposal, ClickProposal)
-        else None
-    )
-    reason = tracker.observe_transition(
-        before_sig,
-        after_sig,
-        action=action,
-        status=execution.status,
-        change_level=execution.change_level,
-        action_key=action_fingerprint(proposal),
-    )
-    return pending, reason
-
-
-_EXECUTED_STATUSES = (
-    ExecutionStatus.VERIFIED_CHANGED,
-    ExecutionStatus.NO_VISUAL_CHANGE,
-    ExecutionStatus.NO_NEW_FRAME,
-)
-
-
-async def run_proposal_step(
-    executor: ActionExecutor,
-    guards: SessionGuards,
-    tracker: StateLoopTracker,
-    frames: FrameReader,
-    sig: bytes,
-    proposal: InputProposal | WaitProposal,
-    frame: RingFrame,
-    transform: FrameTransform,
-    *,
-    attrs: dict[str, object],
-    on_acting: Callable[..., None],
-    no_change: int,
-    max_no_change: int,
-) -> tuple[str, str, str, ExecutionOutcome, PendingClick | None, int, tuple[str, str] | None]:
-    if isinstance(proposal, WaitProposal):
-        action, summary, expected = "wait", f"{proposal.duration_ms} ms", ""
-        execution = await executor.execute_wait(proposal, before_frame=frame)
-    else:
-        action, summary = describe_input(proposal)
-        if isinstance(proposal, ClickProposal):
-            attrs["nx"], attrs["ny"] = round(proposal.nx, 3), round(proposal.ny, 3)
-        elif isinstance(proposal, KeyProposal | HoldKeyProposal):
-            attrs["key"] = proposal.key
-        expected = proposal.expected_effect
-        on_acting(action=action, summary=summary)
-        execution = await executor.execute_input(proposal, before_frame=frame, transform=transform)
-        if execution.status == ExecutionStatus.VERIFIED_CHANGED:
-            await executor.wait_for_settle()
-            if (release := executor.last_release) is not None:
-                execution = execution.with_release(release)
-    pending: PendingClick | None = None
-    loop_reason: str | None = None
-    if execution.status in _EXECUTED_STATUSES:
-        attrs["change_level"] = execution.change_level
-        pending, loop_reason = record_execution_guards(
-            guards,
-            tracker,
-            frames,
-            sig,
-            proposal,
-            execution,
-            action=action,
-            expected_effect=expected,
-        )
-    no_change, stuck = evaluate_step_stuck(
-        execution,
-        no_change=no_change,
-        max_no_change=max_no_change,
-        loop_reason=loop_reason,
-        loop_detail=tracker.last_loop or summary,
-    )
-    return action, summary, expected, execution, pending, no_change, stuck
-
-
-def evaluate_step_stuck(
-    execution: ExecutionOutcome,
-    *,
-    no_change: int,
-    max_no_change: int,
-    loop_reason: str | None,
-    loop_detail: str,
-) -> tuple[int, tuple[str, str] | None]:
-    status = execution.status
-    stuck: tuple[str, str] | None = None
-    if status == ExecutionStatus.VERIFIED_CHANGED:
-        no_change = 0
-    elif status in (ExecutionStatus.NO_NEW_FRAME, ExecutionStatus.NO_VISUAL_CHANGE):
-        no_change += 1
-        if no_change >= max_no_change:
-            stuck = (status.value, execution.detail)
-    elif status != ExecutionStatus.WAITED:
-        stuck = (status.value, execution.detail)
-    if loop_reason and stuck is None:
-        stuck = (loop_reason, loop_detail)
-    return no_change, stuck
-
-
-async def wait_voice_turn(
-    wait_fn: Callable[[Any, float, Any], Any],
-    voice: Any,
-    release_signal: Any,
-    *,
-    max_wait_s: float,
-    deadline: float,
-    on_wait: Callable[[], None],
-) -> bool:
-    on_wait()
-    rem = min(max_wait_s, deadline - asyncio.get_running_loop().time())
-    await wait_fn(voice, rem, release_signal)
-    return asyncio.get_running_loop().time() >= deadline
-
-
-def record_step_entry(
-    history: Any,
-    on_step: Callable[[Any], None] | None,
-    progress_fn: Callable[..., None],
-    goal: Any,
-    step: int,
-    rec: Any,
-    *,
-    append: bool = True,
-) -> None:
-    if append:
-        history.append(rec)
-    if on_step is not None:
-        on_step(rec)
-    progress_fn(
-        goal, step, "step_done", action=rec.action, summary=rec.summary,
-        status=str(rec.status), observation=rec.observation,
-    )  # fmt: skip

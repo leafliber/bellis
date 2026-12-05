@@ -193,6 +193,13 @@ impl Win32 for RealWin32 {
         metric(SM_SWAPBUTTON) != 0
     }
 
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        let mut point = POINT::default();
+        // SAFETY: 只读当前光标屏幕坐标。
+        unsafe { GetCursorPos(&raw mut point) }.ok()?;
+        Some((point.x, point.y))
+    }
+
     fn send(&self, events: &[Event]) -> u32 {
         let sent = send_events(events, self.marker);
         self.injected

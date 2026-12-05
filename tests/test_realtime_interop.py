@@ -181,6 +181,7 @@ async def test_core_client_hello_health_rings_policy_and_graceful_shutdown(
                 click_buttons=(MouseButton.LEFT,),
                 press_keys=(57,),
                 scroll=False,
+                drag=False,
                 click_regions=(NormRect(0.0, 0.0, 1.0, 1.0),),
                 forbidden_zones=(),
                 press_duration_ms=40,

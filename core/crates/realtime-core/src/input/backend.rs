@@ -79,9 +79,9 @@ pub enum VerifyKey {
     Mouse(PhysicalButton),
 }
 
-/// 客户区物理像素 `(cx, cy)` 换算为虚拟桌面 0–65535 绝对坐标。
+/// 客户区物理像素 `(cx, cy)`（允许负值，供窗口外平滑滑入）换算为虚拟桌面 0–65535 绝对坐标。
 #[must_use]
-pub fn absolute(cx: u32, cy: u32, target: Target, desktop: Desktop) -> (u16, u16) {
+pub fn absolute_signed(cx: i32, cy: i32, target: Target, desktop: Desktop) -> (u16, u16) {
     let screen_x = i64::from(target.client_x) + i64::from(cx);
     let screen_y = i64::from(target.client_y) + i64::from(cy);
     let norm = |value: i64, origin: i32, span: i32| -> u16 {
@@ -94,6 +94,14 @@ pub fn absolute(cx: u32, cy: u32, target: Target, desktop: Desktop) -> (u16, u16
         norm(screen_x, desktop.left, desktop.width),
         norm(screen_y, desktop.top, desktop.height),
     )
+}
+
+/// 客户区物理像素 `(cx, cy)` 换算为虚拟桌面 0–65535 绝对坐标。
+#[must_use]
+pub fn absolute(cx: u32, cy: u32, target: Target, desktop: Desktop) -> (u16, u16) {
+    let cx = i32::try_from(cx).unwrap_or(i32::MAX);
+    let cy = i32::try_from(cy).unwrap_or(i32::MAX);
+    absolute_signed(cx, cy, target, desktop)
 }
 
 /// 按 `SM_SWAPBUTTON` 将逻辑鼠标键换算为物理鼠标键。
@@ -125,6 +133,7 @@ pub trait Win32: Send + Sync {
     fn foreground_target(&self) -> Option<Target>;
     fn virtual_desktop(&self) -> Desktop;
     fn buttons_swapped(&self) -> bool;
+    fn cursor_pos(&self) -> Option<(i32, i32)>;
     fn send(&self, events: &[Event]) -> u32;
     fn can_verify(&self) -> bool;
     fn is_down(&self, key: VerifyKey) -> Option<bool>;
@@ -345,8 +354,30 @@ impl InputBackend for SendInputBackend {
                     vec![Event::MouseMoveAbs { x, y }, Event::Wheel { notches }]
                 })
             }
-            Action::Click(_) | Action::KeyPress(_) | Action::MouseMove(_) => Inject::Done,
+            Action::Click(_) | Action::KeyPress(_) | Action::Drag(_) | Action::MouseMove(_) => {
+                Inject::Done
+            }
         }
+    }
+
+    fn cursor_client_pos(&self) -> Option<(i32, i32)> {
+        let target = self.win32.foreground_target()?;
+        let (sx, sy) = self.win32.cursor_pos()?;
+        Some((
+            sx.saturating_sub(target.client_x),
+            sy.saturating_sub(target.client_y),
+        ))
+    }
+
+    fn move_cursor(&mut self, x: i32, y: i32) -> Inject {
+        self.inject_down(move |target, desktop| {
+            let (ax, ay) = absolute_signed(x, y, target, desktop);
+            vec![Event::MouseMoveAbs { x: ax, y: ay }]
+        })
+    }
+
+    fn scroll_here(&mut self, notches: i32) -> Inject {
+        self.inject_down(move |_, _| vec![Event::Wheel { notches }])
     }
 
     fn begin_momentary(&mut self, momentary: &Momentary) -> Inject {

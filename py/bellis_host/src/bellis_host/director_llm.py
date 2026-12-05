@@ -79,9 +79,9 @@ class DirectorConfig:
     batch_window_s: float = 1.0
     max_voice_defer_s: float = 10.0
     max_speak_chars: int = 200
-    idle_interval_s: float = 0.0
+    idle_interval_s: float = 22.0
     max_consecutive_idle: int = 2
-    commentary_cooldown_s: float = 35.0
+    commentary_cooldown_s: float = 20.0
 
     def __post_init__(self) -> None:
         if (
@@ -182,8 +182,14 @@ def should_attach_vision(
     )
     return (
         playing
-        and (has_danmaku or trigger in ("idle", "highlight"))
+        and (has_danmaku or trigger in ("idle", "highlight", "advising"))
         and now - last_vision_at >= min_danmaku_interval_s
+    )
+
+
+def is_advising_event(event: object) -> bool:
+    return (
+        isinstance(event, StepProgress) and event.phase == "advising" and event.action == "advisor"
     )
 
 
@@ -196,6 +202,20 @@ def is_highlight_only(events: Sequence[object], *, has_danmaku: bool, trigger: s
             isinstance(event, HighlightObserved)
             or (isinstance(event, StepProgress) and event.action == "milestone")
             for event in events
+        )
+    )
+
+
+def is_advising_only(events: Sequence[object], *, has_danmaku: bool, trigger: str) -> bool:
+    return (
+        trigger == "danmaku"
+        and not has_danmaku
+        and any(is_advising_event(e) for e in events)
+        and all(
+            is_advising_event(e)
+            or isinstance(e, HighlightObserved)
+            or (isinstance(e, StepProgress) and e.action == "milestone")
+            for e in events
         )
     )
 
@@ -284,6 +304,9 @@ def build_messages(
             '{"command":"resume_pacing","reason":"…"}。'
             "收到里程碑、亮点、完成、卡住或接管事件时，请用 20–40 个汉字自然简短地口播解说"
             "当前画面与进展，只依据当前画面、台词与事件，绝不编造未出现的内容；"
+            "当 trigger 为 advising 时，游戏端正在后台规划或排障思考（通常耗时数秒），"
+            "请用 15–35 个汉字自然暖场（聊聊当前画面、吐槽卡住的界面、预告接下来的议程，"
+            "或用 vote 发起互动投票），绝不声称新方案已执行或操作已生效；"
             "不要重复最近说过的话。"
             "查看 game.last_dispatch，指令被拒绝即未生效，确认前不可声称已生效。"
             "当 game.permit_armed 为 false 时说明尚未开启代打，仅做只读解说或等待操作员开启。"

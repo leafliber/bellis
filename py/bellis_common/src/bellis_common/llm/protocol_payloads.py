@@ -137,7 +137,12 @@ def _parts(protocol: ProtocolKind, m: LlmMessage) -> list[Object]:
 
 
 def request_body(
-    protocol: ProtocolKind, model: LlmModelProfile, messages: Sequence[LlmMessage], stream: bool
+    protocol: ProtocolKind,
+    model: LlmModelProfile,
+    messages: Sequence[LlmMessage],
+    stream: bool,
+    *,
+    local_openai_compat: bool = False,
 ) -> Object:
     if not messages or any(
         m.image_base64 is not None
@@ -198,6 +203,8 @@ def request_body(
             body["response_format"] = {"type": "json_object"}
         if effort is not None:
             body["reasoning_effort"] = effort
+            if effort == "none" and local_openai_compat:
+                body["chat_template_kwargs"] = {"enable_thinking": False}
     return body
 
 
@@ -262,7 +269,11 @@ def completion(protocol: ProtocolKind, data: Object) -> tuple[str, str | None, L
         reason = choice.get("finish_reason")
         if reason not in (None, "length", "stop", "content_filter", "function_call", "tool_calls"):
             reason = "unknown"
-        text = _str(obj(choice.get("message")).get("content"))
+        msg = obj(choice.get("message"))
+        content = msg.get("content")
+        if (content is None or content == "") and isinstance(msg.get("reasoning_content"), str):
+            raise LlmCallError("truncated")
+        text = _str(content)
     elif protocol == "openai_responses":
         text = data.get("output_text")
         if text is None:

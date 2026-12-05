@@ -2,7 +2,8 @@
 
 use super::Limits;
 use super::Notices;
-use super::plan::{Entry, Outcomes, action_id, coordinates, dropped, has_coordinates, nanos};
+use super::plan::{Entry, Outcomes, action_id, coordinate_points, dropped, has_coordinates, nanos};
+use super::pointer::PointerOp;
 use super::state::State;
 use crate::capture::FrameStatus;
 use crate::clock;
@@ -12,6 +13,7 @@ use crate::protocol::{Action, ActionOutcome, DropReason, Executed, ReleaseReason
 enum Step {
     Done,
     Defer(u64),
+    WaitPointer,
     Release { reason: ReleaseReason, revoke: bool },
 }
 
@@ -23,10 +25,13 @@ impl State {
         limits: &Limits,
         notices: &mut Notices,
     ) {
-        if self.input_unavailable() {
+        if self.input_unavailable() || self.pointer.is_some() {
             return;
         }
         loop {
+            if self.pointer.is_some() {
+                return;
+            }
             let Some(front) = self.plan.entries.front() else {
                 return;
             };
@@ -51,6 +56,21 @@ impl State {
                 Step::Defer(at) => {
                     entry.at_ns = at;
                     self.plan.entries.push_front(entry);
+                    return;
+                }
+                Step::WaitPointer => {
+                    if !entry.done.is_empty() {
+                        let producer = self.current_producer();
+                        let mut outcomes = Outcomes::default();
+                        for outcome in entry.done.drain(..) {
+                            outcomes.add(entry.block_seq, outcome);
+                        }
+                        outcomes.emit(producer.as_ref(), notices);
+                    }
+                    if !entry.actions.is_empty() {
+                        self.plan.entries.push_front(entry);
+                    }
+                    self.step_pointer(now, frames, limits, notices);
                     return;
                 }
                 Step::Release { reason, revoke } => {
@@ -143,6 +163,11 @@ impl State {
                     revoke: false,
                 };
             }
+            if let Some(op) = self.start_pointer_op(entry.block_seq, entry.base_frame, &action, now)
+            {
+                self.pointer = Some(op);
+                return Step::WaitPointer;
+            }
             match self.inject(&action, now) {
                 Inject::Done => {
                     entry.done.push(ActionOutcome::Executed(Executed {
@@ -183,9 +208,30 @@ impl State {
         Step::Done
     }
 
+    fn start_pointer_op(
+        &self,
+        block_seq: u64,
+        base_frame: u64,
+        action: &Action,
+        now: u64,
+    ) -> Option<PointerOp> {
+        let cursor = self.ledger.cursor_client_pos();
+        match action {
+            Action::Click(click) => {
+                cursor.and_then(|from| PointerOp::click(block_seq, base_frame, from, click, now))
+            }
+            Action::Scroll(scroll) => {
+                cursor.and_then(|from| PointerOp::scroll(block_seq, base_frame, from, scroll, now))
+            }
+            Action::Drag(drag) => Some(PointerOp::drag(block_seq, base_frame, cursor, drag, now)),
+            Action::KeyPress(_) | Action::MouseMove(_) => None,
+        }
+    }
+
     fn policy_drop(&self, action: &Action, frames: &FrameStatus) -> Option<DropReason> {
         let policy = self.policy.as_ref()?;
-        if let Some((x, y)) = coordinates(action) {
+        for point in coordinate_points(action).into_iter().flatten() {
+            let (x, y) = point;
             let allowed = frames.latest_geometry().is_some_and(|geometry| {
                 policy.point_allowed(x, y, geometry.width, geometry.height)
             });
@@ -215,7 +261,9 @@ impl State {
                         },
                         lift_ns,
                     ),
-                    Action::Scroll(_) | Action::MouseMove(_) => self.ledger.act(action),
+                    Action::Scroll(_) | Action::Drag(_) | Action::MouseMove(_) => {
+                        self.ledger.act(action)
+                    }
                 }
             }
             None => self.ledger.act(action),

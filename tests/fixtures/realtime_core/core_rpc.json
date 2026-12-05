@@ -170,6 +170,7 @@
           "click_buttons": ["left", "right"],
           "press_keys": [28, 57],
           "scroll": true,
+          "drag": true,
           "click_regions": [
             {
               "left": 0.05,
@@ -312,6 +313,16 @@
                   "x": 640,
                   "y": 360,
                   "notches": -2
+                },
+                {
+                  "type": "drag",
+                  "id": 105,
+                  "from_x": 300,
+                  "from_y": 400,
+                  "to_x": 700,
+                  "to_y": 420,
+                  "button": "left",
+                  "duration_ms": 350
                 },
                 {
                   "type": "mouse_move",

@@ -260,7 +260,7 @@ class GameController:
             and not obj.auto_continue
             and not self._paused_for_takeover
             and not self._emergency_halted
-            and obj.completed_steps < obj.max_auto_steps
+            and (obj.autonomous or obj.completed_steps < obj.max_auto_steps)
         ):
             self._objective = replace(obj, auto_continue=True)
         return self.operator_hints()
@@ -317,7 +317,7 @@ class GameController:
 
     def resume_objective_after_takeover(self) -> bool:
         obj = self._objective
-        if obj is None or obj.completed_steps >= obj.max_auto_steps:
+        if obj is None or (not obj.autonomous and obj.completed_steps >= obj.max_auto_steps):
             self._paused_for_takeover = False
             return False
         if self._paused_for_takeover:
@@ -364,7 +364,11 @@ class GameController:
 
     def dispatch_objective_queued(self) -> bool:
         obj = self._objective
-        if obj is None or not obj.auto_continue or obj.completed_steps >= obj.max_auto_steps:
+        if (
+            obj is None
+            or not obj.auto_continue
+            or (not obj.autonomous and obj.completed_steps >= obj.max_auto_steps)
+        ):
             return False
         snap = self.link.snapshot()
         if not snap.connected or snap.active_goal_id is not None:
@@ -383,13 +387,6 @@ class GameController:
         return False
 
     def on_game_event(self, event: ev.FastEvent) -> None:
-        if isinstance(event, ev.LessonLearned):
-            snap = self.link.snapshot()
-            if self._knowledge and snap.connected and snap.game_id:
-                kind = "avoid" if event.kind == "avoid" else "tip"
-                with suppress(StoreError, ValueError):
-                    self._knowledge.learn(snap.game_id, event.content, kind=kind, source="advisor")
-            return
         replaced = (
             isinstance(event, ev.GoalStuck)
             and event.reason == "cancelled"

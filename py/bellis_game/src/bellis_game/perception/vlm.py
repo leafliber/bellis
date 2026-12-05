@@ -124,6 +124,7 @@ def _finite(text: str) -> float:
 
 
 _THINK_PREFIX = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_THINK_END = re.compile(r"</think>\s*", re.IGNORECASE)
 
 
 def parse_strict_json_object(
@@ -133,6 +134,9 @@ def parse_strict_json_object(
     allowed_keys: frozenset[str] | None = None,
 ) -> dict[str, object]:
     text = _THINK_PREFIX.sub("", text).strip()
+    # Handle llama.cpp templates that pre-fill "<think>" in the prompt, leaving "... </think>".
+    if not text.startswith(("{", "```")) and (end := _THINK_END.search(text)):
+        text = text[end.end() :].strip()
     fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL | re.IGNORECASE)
     try:
         obj: object = json.loads(
@@ -173,12 +177,35 @@ def _vlm_error(exc: LlmCallError) -> VlmError:
     return VlmError(exc.code, message, status_code=exc.status_code, schema_issue=exc.schema_issue)
 
 
-def _deterministic_route(route: ResolvedRoute) -> ResolvedRoute:
-    """Default fast_vlm models without explicit temperature to 0.0 for stable GUI grounding."""
-    if route.slot != "fast_vlm":
-        return route
+def _deterministic_route(
+    route: ResolvedRoute,
+    *,
+    max_tokens_cap: int | None = None,
+    min_timeout_s: float | None = None,
+) -> ResolvedRoute:
+    """Apply fast_vlm temperature default and optional token/timeout bounds."""
     candidates = tuple(
-        replace(c, model=replace(c.model, temperature=0.0)) if c.model.temperature is None else c
+        replace(
+            c,
+            model=replace(
+                c.model,
+                temperature=(
+                    0.2
+                    if route.slot == "fast_vlm" and c.model.temperature is None
+                    else c.model.temperature
+                ),
+                max_tokens=(
+                    min(c.model.max_tokens, max_tokens_cap)
+                    if max_tokens_cap is not None
+                    else c.model.max_tokens
+                ),
+                timeout_s=(
+                    max(c.model.timeout_s, min_timeout_s)
+                    if min_timeout_s is not None
+                    else c.model.timeout_s
+                ),
+            ),
+        )
         for c in route.candidates
     )
     return replace(route, candidates=candidates)
@@ -196,13 +223,21 @@ class VlmClient:
         cred_reader: Callable[[str], str | None] | None = None,
         health: RouteHealthTracker | None = None,
         on_status_change: Callable[[dict[str, object]], None] | None = None,
+        max_tokens_cap: int | None = None,
+        min_timeout_s: float | None = None,
     ) -> None:
+        self._max_tokens_cap = max_tokens_cap
+        self._min_timeout_s = min_timeout_s
         legacy = isinstance(config, VlmConfig)
         if isinstance(config, VlmConfig):
             resolve_vlm_api_key(config, explicit_key=api_key, env=env, cred_reader=cred_reader)
-            route = _deterministic_route(config.to_route())
+            route = _deterministic_route(
+                config.to_route(), max_tokens_cap=max_tokens_cap, min_timeout_s=min_timeout_s
+            )
         else:
-            route = _deterministic_route(config)
+            route = _deterministic_route(
+                config, max_tokens_cap=max_tokens_cap, min_timeout_s=min_timeout_s
+            )
         self._legacy_telemetry = telemetry if legacy else None
         self._client = RoutedLlmClient(
             route,
@@ -216,7 +251,11 @@ class VlmClient:
         )
 
     def update_route(self, route: ResolvedRoute) -> None:
-        self._client.update_route(_deterministic_route(route))
+        self._client.update_route(
+            _deterministic_route(
+                route, max_tokens_cap=self._max_tokens_cap, min_timeout_s=self._min_timeout_s
+            )
+        )
 
     def reset_health(self) -> None:
         self._client.reset_health()

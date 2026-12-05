@@ -14,7 +14,6 @@ from bellis_common.agent_events import (
     FastEvent,
     GameVoiceChanged,
     HighlightObserved,
-    LessonLearned,
     SceneObserved,
     StepProgress,
 )
@@ -96,19 +95,24 @@ class SlowDirector:
             if event.state != "busy":
                 self._wake_if_live()
             return True
-        if isinstance(event, LessonLearned | SceneObserved):
+        if isinstance(event, SceneObserved):
             return True
-        if isinstance(event, StepProgress) and not self._is_commentary_event(event):
+        is_adv = dllm.is_advising_event(event)
+        is_comm = self._is_commentary_event(event)
+        if isinstance(event, StepProgress) and not (is_comm or is_adv):
             return True
-        # Non-blocking read-only narrator throttle: let milestones and highlights trigger
-        # periodic live commentary without spamming or ever blocking/controlling bellis_game.
-        if (
-            self._is_commentary_event(event)
-            and not self.audience.pending_count()
-            and self.config.commentary_cooldown_s > 0
-            and time.monotonic() - self._last_commentary_at < self.config.commentary_cooldown_s
-        ):
+        # Non-blocking read-only narrator throttle: let advising warm-ups, milestones, and
+        # highlights fill dead air without spamming or ever blocking/controlling bellis_game.
+        if is_adv and self._turn is not None:
             return True
+        if (is_comm or is_adv) and not self.audience.pending_count():
+            cooldown = (
+                min(12.0, self.config.commentary_cooldown_s)
+                if is_adv
+                else self.config.commentary_cooldown_s
+            )
+            if cooldown > 0 and time.monotonic() - self._last_commentary_at < cooldown:
+                return True
         with self._events_lock:
             gid = self.game.link.snapshot().game_id if self.game else None
             self._game_events.append((gid, event))
@@ -243,7 +247,9 @@ class SlowDirector:
             gid = self.game.link.snapshot().game_id if self.game else None
             events = tuple(e for game_id, e in self._game_events if gid is None or game_id == gid)
             self._game_events.clear()
-        if dllm.is_highlight_only(events, has_danmaku=bool(candidates), trigger=trigger):
+        if dllm.is_advising_only(events, has_danmaku=bool(candidates), trigger=trigger):
+            trigger = "advising"
+        elif dllm.is_highlight_only(events, has_danmaku=bool(candidates), trigger=trigger):
             trigger = "highlight"
         token = current_trace_id.set(trace_id)
         try:
@@ -302,7 +308,9 @@ class SlowDirector:
         events: tuple[FastEvent, ...],
         trace_id: str,
     ) -> DirectorResult:
-        if trigger == "highlight" or any(self._is_commentary_event(e) for e in events):
+        if trigger in ("highlight", "advising") or any(
+            self._is_commentary_event(e) or dllm.is_advising_event(e) for e in events
+        ):
             self._last_commentary_at = time.monotonic()
         votes = self.audience.active_vote(), self.audience.last_ended_vote()
         game = (
