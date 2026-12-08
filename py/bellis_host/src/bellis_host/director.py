@@ -39,13 +39,18 @@ _DEFAULT_CONFIG = DirectorConfig()
 
 class SlowDirector:
     def __init__(
-        self, safety: SafetyCore, audience: AudienceHub, speech: SpeechArbiter,
-        llm: LlmStreamer, *, config: DirectorConfig = _DEFAULT_CONFIG,
+        self,
+        safety: SafetyCore,
+        audience: AudienceHub,
+        speech: SpeechArbiter,
+        llm: LlmStreamer,
+        *,
+        config: DirectorConfig = _DEFAULT_CONFIG,
         game: GameController | None = None,
         memory: PublicMemoryService | None = None,
         vts: VtsClient | None = None,
         telemetry: JsonlTelemetry | None = None,
-    ):  # fmt: skip
+    ):
         self._telemetry = telemetry
         self.safety, self.audience, self.speech = safety, audience, speech
         self.llm, self.config, self.game, self.vts = llm, config, game, vts

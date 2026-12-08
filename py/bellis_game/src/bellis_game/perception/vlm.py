@@ -76,9 +76,12 @@ class VlmConfig:
     @classmethod
     def from_profile(cls, profile_vlm: VlmProfileConfig) -> Self:
         return cls(
-            profile_vlm.base_url, profile_vlm.model, timeout_s=profile_vlm.timeout_s,
-            reasoning_effort=profile_vlm.reasoning_effort, cred_targets=profile_vlm.cred_targets,
-        )  # fmt: skip
+            profile_vlm.base_url,
+            profile_vlm.model,
+            timeout_s=profile_vlm.timeout_s,
+            reasoning_effort=profile_vlm.reasoning_effort,
+            cred_targets=profile_vlm.cred_targets,
+        )
 
 
 def resolve_vlm_api_key(

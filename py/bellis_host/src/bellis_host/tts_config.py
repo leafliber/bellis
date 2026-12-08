@@ -312,15 +312,29 @@ def evaluate_tts_readiness(
 
 
 def synthesis_settings(source: TtsVoiceProfile | MinimaxConfig) -> dict[str, Any]:
-    fields = ("model", "voice_id", "sample_rate", "speed", "vol",
-              "pitch", "emotion", "language_boost")  # fmt: skip
+    fields = (
+        "model",
+        "voice_id",
+        "sample_rate",
+        "speed",
+        "vol",
+        "pitch",
+        "emotion",
+        "language_boost",
+    )
     return {name: getattr(source, name) for name in fields}
 
 
 def seed_tts_config(minimax: MinimaxConfig | None = None) -> TtsRegistryConfig:
     cfg = minimax or MinimaxConfig()
-    p = TtsProvider("minimax", "MiniMax", "minimax", cfg.endpoint,
-                    cred_targets=cfg.cred_targets, api_key_env=cfg.api_key_env)  # fmt: skip
+    p = TtsProvider(
+        "minimax",
+        "MiniMax",
+        "minimax",
+        cfg.endpoint,
+        cred_targets=cfg.cred_targets,
+        api_key_env=cfg.api_key_env,
+    )
     v = TtsVoiceProfile("minimax/default", p.id, **synthesis_settings(cfg))
     return TtsRegistryConfig(1, (p,), (v,), TtsRoute(v.id))
 

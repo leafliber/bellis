@@ -51,6 +51,7 @@ class AgendaActivity:
     goal: str
     done_when: str = ""
     repeatable: bool = False
+    steps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,10 +122,15 @@ def _vlm(raw: object) -> VlmProfileConfig:
     if not isinstance(targets, list):
         raise ProfileError("expected an array of credential targets")
     return VlmProfileConfig(
-        checked_base_url(_text(v["base_url"])), _text(v["model"]), effort,
-        _int(v["max_long_edge"]), fmt, _int(v["jpeg_quality"], 100),
-        timeout_seconds(v["timeout_s"]), tuple(_text(s) for s in cast("list[object]", targets)),
-    )  # fmt: skip
+        checked_base_url(_text(v["base_url"])),
+        _text(v["model"]),
+        effort,
+        _int(v["max_long_edge"]),
+        fmt,
+        _int(v["jpeg_quality"], 100),
+        timeout_seconds(v["timeout_s"]),
+        tuple(_text(s) for s in cast("list[object]", targets)),
+    )
 
 
 def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputPolicy]:
@@ -187,7 +193,7 @@ def _agenda(raw: object) -> tuple[AgendaActivity, ...]:
     items: list[AgendaActivity] = []
     seen: set[str] = set()
     for entry in cast("list[object]", raw):
-        t = _table(entry, "id title goal", optional="done_when repeatable")
+        t = _table(entry, "id title goal", optional="done_when repeatable steps")
         aid = _text(t["id"]).strip()
         if aid in seen or len(aid) > 32:
             raise ProfileError(f"invalid or duplicate agenda id: {aid!r}")
@@ -196,12 +202,23 @@ def _agenda(raw: object) -> tuple[AgendaActivity, ...]:
         repeatable = t.get("repeatable", False)
         if type(repeatable) is not bool:
             raise ProfileError("agenda repeatable must be a boolean")
+        raw_steps = t.get("steps", [])
+        if not isinstance(raw_steps, list):
+            raise ProfileError("agenda steps must be an array of at most 6 strings")
+        step_list = cast("list[object]", raw_steps)
+        if len(step_list) > 6:
+            raise ProfileError("agenda steps must be an array of at most 6 strings")
+        steps = tuple(_text(s).strip()[:140] for s in step_list)
         items.append(
             AgendaActivity(
-                aid, _text(t["title"]).strip()[:48], _text(t["goal"]).strip()[:160],
-                done_when, repeatable,
+                aid,
+                _text(t["title"]).strip()[:48],
+                _text(t["goal"]).strip()[:160],
+                done_when,
+                repeatable,
+                steps,
             )
-        )  # fmt: skip
+        )
     if len(items) > 12:
         raise ProfileError("agenda supports at most 12 activities")
     return tuple(items)
@@ -219,10 +236,18 @@ def load_game_profile(path: Path | str) -> GameProfile:
         codes, hold_names, controls_hint, policy = _policy(root["input"])
         agenda = _agenda(root["agenda"]) if "agenda" in root else ()
         return GameProfile(
-            _text(root["game_id"]), _text(root["display_name"]), window,
-            _int(display["expected_width"]), _int(display["expected_height"]),
-            codes, policy, _vlm(root["vlm"]), hold_names, controls_hint, agenda,
-        )  # fmt: skip
+            _text(root["game_id"]),
+            _text(root["display_name"]),
+            window,
+            _int(display["expected_width"]),
+            _int(display["expected_height"]),
+            codes,
+            policy,
+            _vlm(root["vlm"]),
+            hold_names,
+            controls_hint,
+            agenda,
+        )
     except ProfileError:
         raise
     except (ValueError, OSError, OverflowError) as exc:

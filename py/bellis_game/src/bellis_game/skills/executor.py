@@ -1,17 +1,31 @@
 """Submit one authorized input and verify its effect on independently captured pixels."""
 
+from __future__ import annotations
+
 import asyncio
 from contextlib import suppress
-from dataclasses import astuple, dataclass, replace
-from enum import StrEnum, auto
-from math import isfinite
-from typing import Literal, Protocol, Self
+from dataclasses import replace
+from typing import Protocol
 
 import bellis_game.perception as perception
 from bellis_game.io import FrameRingTornError, RingFrame
 from bellis_game.io import protocol as rpc
 
 from . import actions
+from .verify import (
+    ExecutionConfig as ExecutionConfig,
+)
+from .verify import (
+    ExecutionOutcome as ExecutionOutcome,
+)
+from .verify import (
+    ExecutionStatus as ExecutionStatus,
+)
+from .verify import (
+    click_roi,
+    drag_rois,
+    evaluate_post_frame,
+)
 
 _FATAL_VERIFICATIONS = frozenset(
     (
@@ -30,76 +44,6 @@ class ActionCore(Protocol):
     async def submit_action_block(self, block: rpc.ActionBlock) -> rpc.ActionSubmitResult: ...
 
 
-class ExecutionStatus(StrEnum):
-    VERIFIED_CHANGED = auto()
-    NO_VISUAL_CHANGE = auto()
-    WAITED = auto()
-    POLICY_BLOCKED = auto()
-    REJECTED = auto()
-    DROPPED = auto()
-    UNCERTAIN = auto()
-    RECEIPT_TIMEOUT = auto()
-    NO_NEW_FRAME = auto()
-    CONTROL_RELEASED = auto()
-
-
-@dataclass(frozen=True, slots=True)
-class ExecutionConfig:
-    action_deadline_s: float = 1.4
-    receipt_timeout_s: float = 1.5
-    post_action_delay_s: float = 0.6
-    verify_timeout_s: float = 1.5
-    poll_interval_s: float = 0.02
-    min_changed_ratio: float = 0.005
-    min_mean_abs_diff: float = 1.5
-    settle_window_s: float = 0.25
-    settle_max_changed_ratio: float = 0.03
-    settle_timeout_s: float = 1.6
-    minor_change_max_ratio: float = 0.025
-    major_signature_diff: float = 0.035
-    baseline_noise_factor: float = 2.0
-    max_effective_changed_ratio: float = 0.04
-    max_effective_mean_diff: float = 12.0
-
-    def __post_init__(self) -> None:
-        if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in astuple(self)):
-            raise ValueError("execution thresholds and timeouts must be finite and positive")
-
-
-@dataclass(frozen=True, slots=True)
-class ExecutionOutcome:
-    status: ExecutionStatus
-    detail: str
-    base_frame: int
-    block_seq: int | None = None
-    action_id: int | None = None
-    after_frame: RingFrame | None = None
-    diff: perception.FrameDiff | None = None
-    release: rpc.InputReleasedParams | None = None
-    receipt: rpc.ActionReceiptParams | None = None
-    change_level: Literal["none", "minor", "major"] = "none"
-    baseline_ratio: float = 0.0
-    signature_diff: float = 0.0
-
-    def with_release(self, rel: rpc.InputReleasedParams) -> Self:
-        return replace(
-            self, status=ExecutionStatus.CONTROL_RELEASED, detail=rel.reason, release=rel
-        )
-
-
-def _drag_rois(proposal: actions.InputProposal) -> tuple[rpc.NormRect, rpc.NormRect] | None:
-    if not isinstance(proposal, actions.DragProposal):
-        return None
-    pad = 0.06
-
-    def box(x: float, y: float) -> rpc.NormRect:
-        return rpc.NormRect(
-            max(0.0, x - pad), max(0.0, y - pad), min(1.0, x + pad), min(1.0, y + pad)
-        )
-
-    return box(proposal.from_nx, proposal.from_ny), box(proposal.to_nx, proposal.to_ny)
-
-
 class ActionExecutor:
     def __init__(
         self,
@@ -110,10 +54,13 @@ class ActionExecutor:
         *,
         config: ExecutionConfig | None = None,
     ) -> None:
-        self._core, self._frames, self._profile, self._producer = core, frames, profile, producer
+        self._core = core
+        self._frames = frames
+        self._profile = profile
+        self._producer = producer
         self._cfg = config or ExecutionConfig()
-        self._paused_through: int = 0
-        self._paused_active: bool = False
+        self._paused_through = 0
+        self._paused_active = False
         self._seq = 0
         self._receipts: dict[int, asyncio.Future[rpc.ActionReceiptParams]] = {}
         self._last_release: rpc.InputReleasedParams | None = None
@@ -150,7 +97,6 @@ class ActionExecutor:
                 rpc.ReleaseReason.GENERATION_REVOKED,
                 rpc.ReleaseReason.PRODUCER_CHANGED,
             ):
-                # Delayed releases from superseded or paused generations must not kill this one.
                 if rel.producer is None:
                     expected = (
                         self._paused_active
@@ -205,7 +151,6 @@ class ActionExecutor:
         *,
         timeout_s: float = 0.3,
     ) -> rpc.InputReleasedParams:
-        """Wait briefly for an unverified release to receive its physical verification."""
         with suppress(TimeoutError):
             async with asyncio.timeout(timeout_s):
                 while True:
@@ -246,10 +191,13 @@ class ActionExecutor:
         ref_frame: RingFrame | None = None,
         min_capture_ns: int,
         verify_roi: rpc.NormRect | None,
-        drag_rois: tuple[rpc.NormRect, rpc.NormRect] | None = None,
+        target_click_roi: rpc.NormRect | None = None,
+        target_drag_rois: tuple[rpc.NormRect, rpc.NormRect] | None = None,
         signal: asyncio.Future[rpc.InputReleasedParams],
         baseline_ratio: float = 0.0,
         baseline_mean: float = 0.0,
+        local_baseline_ratio: float = 0.0,
+        local_baseline_mean: float = 0.0,
     ) -> ExecutionOutcome:
         cfg = self._cfg
         loop = asyncio.get_running_loop()
@@ -263,40 +211,20 @@ class ActionExecutor:
                 return replace(outcome, status=ExecutionStatus.NO_NEW_FRAME, detail="no new frame")
             frame = self._read_frame()
             if frame and frame.frame_number > base and frame.capture_ns >= min_capture_ns:
-                diff = perception.frame_diff(compare, frame, roi=verify_roi)
-                sig_diff = perception.signature_distance(
-                    perception.frame_signature(compare), perception.frame_signature(frame)
+                return evaluate_post_frame(
+                    outcome,
+                    cfg,
+                    compare=compare,
+                    after=frame,
+                    rebased=rebased,
+                    verify_roi=verify_roi,
+                    target_click_roi=target_click_roi,
+                    target_drag_rois=target_drag_rois,
+                    baseline_ratio=baseline_ratio,
+                    baseline_mean=baseline_mean,
+                    local_baseline_ratio=local_baseline_ratio,
+                    local_baseline_mean=local_baseline_mean,
                 )
-                scale = 1.1 if rebased else cfg.baseline_noise_factor
-                ratio_cap = 0.35 if rebased else cfg.max_effective_changed_ratio
-                eff_ratio = min(max(cfg.min_changed_ratio, baseline_ratio * scale), ratio_cap)
-                eff_mean = min(
-                    max(cfg.min_mean_abs_diff, baseline_mean * scale), cfg.max_effective_mean_diff
-                )
-                changed = diff.changed_ratio >= eff_ratio or diff.mean_abs_diff >= eff_mean
-                drag_local_major = False
-                if drag_rois is not None and not rebased:
-                    src_diff = perception.frame_diff(compare, frame, roi=drag_rois[0])
-                    dst_diff = perception.frame_diff(compare, frame, roi=drag_rois[1])
-                    if dst_diff.changed_ratio >= 0.08 and (
-                        src_diff.changed_ratio >= 0.05 or changed
-                    ):
-                        changed = drag_local_major = True
-                level: Literal["none", "minor", "major"] = "none"
-                status = ExecutionStatus.NO_VISUAL_CHANGE
-                if changed:
-                    status = ExecutionStatus.VERIFIED_CHANGED
-                    major_ratio = (
-                        max(cfg.minor_change_max_ratio, baseline_ratio * 1.35)
-                        if rebased
-                        else cfg.minor_change_max_ratio
-                    )
-                    major = drag_local_major or diff.changed_ratio >= major_ratio
-                    level = "major" if major or sig_diff >= cfg.major_signature_diff else "minor"
-                return replace(
-                    outcome, status=status, detail=status.value, after_frame=frame, diff=diff,
-                    change_level=level, signature_diff=sig_diff, baseline_ratio=baseline_ratio,
-                )  # fmt: skip
             await asyncio.wait((signal,), timeout=min(cfg.poll_interval_s, remaining))
         return outcome.with_release(signal.result())
 
@@ -339,14 +267,18 @@ class ActionExecutor:
         except actions.ActionPolicyError as exc:
             return ExecutionOutcome(ExecutionStatus.POLICY_BLOCKED, exc.reason, base)
         self._seq = seq
+        target_click_roi = click_roi(proposal) if verify_roi is None else None
         latest = self._read_frame()
         baseline_ratio = baseline_mean = 0.0
+        local_baseline_ratio = local_baseline_mean = 0.0
         if latest is not None and latest.frame_number > base:
             baseline_diff = perception.frame_diff(before_frame, latest, roi=verify_roi)
             baseline_ratio = baseline_diff.changed_ratio
             baseline_mean = baseline_diff.mean_abs_diff
-        # Rebase onto the pre-injection frame when heavy 3D background motion (>8%) already
-        # drifted from before_frame during VLM inference, so dead clicks don't look "major".
+            if target_click_roi is not None:
+                loc_base = perception.frame_diff(before_frame, latest, roi=target_click_roi)
+                local_baseline_ratio = loc_base.changed_ratio
+                local_baseline_mean = loc_base.mean_abs_diff
         ref_frame = latest if (latest is not None and baseline_ratio > 0.08) else None
         if isinstance(proposal, actions.HoldKeyProposal):
             outcome = ExecutionOutcome(
@@ -392,7 +324,6 @@ class ActionExecutor:
             seq,
             baseline_ratio=baseline_ratio,
         )
-
         receipt_timeout = cfg.receipt_timeout_s + (
             proposal.duration_ms / 1000.0 + 0.5
             if isinstance(proposal, actions.DragProposal)
@@ -430,13 +361,22 @@ class ActionExecutor:
             return replace(outcome, status=ExecutionStatus.DROPPED, detail=event.reason)
         if isinstance(event, rpc.Uncertain):
             return replace(outcome, status=ExecutionStatus.UNCERTAIN, detail="execution uncertain")
-        drag_rois = _drag_rois(proposal) if verify_roi is None else None
+        target_drag_rois = drag_rois(proposal) if verify_roi is None else None
         await asyncio.wait((signal,), timeout=cfg.post_action_delay_s)
         return await self._verify_after_frame(
-            outcome, before_frame=before_frame, ref_frame=ref_frame, min_capture_ns=event.at_ns,
-            verify_roi=verify_roi, drag_rois=drag_rois, signal=signal,
-            baseline_ratio=baseline_ratio, baseline_mean=baseline_mean,
-        )  # fmt: skip
+            outcome,
+            before_frame=before_frame,
+            ref_frame=ref_frame,
+            min_capture_ns=event.at_ns,
+            verify_roi=verify_roi,
+            target_click_roi=target_click_roi,
+            target_drag_rois=target_drag_rois,
+            signal=signal,
+            baseline_ratio=baseline_ratio,
+            baseline_mean=baseline_mean,
+            local_baseline_ratio=local_baseline_ratio,
+            local_baseline_mean=local_baseline_mean,
+        )
 
     async def execute_wait(
         self, proposal: actions.WaitProposal, *, before_frame: RingFrame

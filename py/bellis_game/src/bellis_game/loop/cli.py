@@ -335,8 +335,15 @@ async def _serve(args: argparse.Namespace) -> int:
             on_change=lambda snap: session.on_voice_changed(snap.state.value, snap.reason),
         )
         session = GameSession(
-            core, ring, vlm, profile, config, advisor=advisor, searcher=searcher,
-            telemetry=telemetry, voice=voice,
+            core,
+            ring,
+            vlm,
+            profile,
+            config,
+            advisor=advisor,
+            searcher=searcher,
+            telemetry=telemetry,
+            voice=voice,
             lock_vlm_route=args.base_url is not None or args.model is not None,
             on_connected=lambda: print(
                 f"[game-agent] connected host ({args.link_cred})", flush=True
@@ -347,7 +354,7 @@ async def _serve(args: argparse.Namespace) -> int:
             on_command=_log_command,
             on_step=lambda record: _log_json("[step]", record.to_prompt_dict()),
             on_event=lambda event: _log_json(f"[event] {event.TAG}", event.to_dict()),
-        )  # fmt: skip
+        )
         await _start_core(stack, core, ring, profile, audio_ring=audio_ring)
         _start_voice_monitor(stack, voice)
         stack.push_async_callback(session.close)

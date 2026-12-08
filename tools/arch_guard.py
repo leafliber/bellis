@@ -18,6 +18,7 @@ GAME_LAYERS: dict[str, int] = {
 }
 
 LOCAL_REF_RE = re.compile(r"""(?:^|[\s"'/\\])\.local(?:$|[\s"'/\\])""")
+FMT_SKIP_RE = re.compile(r"#\s*fmt:\s*skip\b")
 SKIP_DIRS = {"__pycache__", ".venv", "target", "tests", ".git"}
 
 
@@ -223,6 +224,9 @@ def check_repo(root: Path) -> GuardResult:
 
         if LOCAL_REF_RE.search(text):
             errors.append(f"Forbidden '.local' reference in production source: {rel}")
+
+        if path.suffix == ".py" and FMT_SKIP_RE.search(text):
+            errors.append(f"Forbidden '# fmt: skip' line compression in production source: {rel}")
 
     # 2. Python AST dependency graph & layer checks
     mod_to_path: dict[str, Path] = {}

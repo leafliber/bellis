@@ -43,9 +43,11 @@ from .vts import VtsClient, VtsConfig
 
 @dataclass(frozen=True)
 class HostConfig:
-    db_path: Path = field(default_factory=lambda: Path(
-        os.getenv("LOCALAPPDATA") or tempfile.gettempdir(), "Bellis/host.sqlite3"
-    ))  # fmt: skip
+    db_path: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("LOCALAPPDATA") or tempfile.gettempdir(), "Bellis/host.sqlite3"
+        )
+    )
     telemetry_path: Path | None = None
     obs: ObsConfig = ObsConfig()
     enable_obs: bool = True
@@ -203,9 +205,11 @@ class HostApp:
             stack.callback(self.safety.on_emergency(emergency))
         path = cfg.registry_path(cfg.tts_config_path, "tts_config.json")
         self.tts_manager = HostTtsManager(
-            TtsConfigStore(path) if path else None, seed=seed_tts_config(cfg.tts),
-            minimax=cfg.tts, telemetry=telemetry,
-        )  # fmt: skip
+            TtsConfigStore(path) if path else None,
+            seed=seed_tts_config(cfg.tts),
+            minimax=cfg.tts,
+            telemetry=telemetry,
+        )
         stack.push_async_callback(self.tts_manager.close)
         voice = self.tts_manager.client if self._tts is None else self._tts
         if close := getattr(self._tts, "close", None):
@@ -258,14 +262,25 @@ class HostApp:
         self.llm_manager.game_link = self.game_link
         stack.push_async_callback(self.game_link.close)
         self.game = GameController(
-            self.safety, self.store, self.game_link, permit_armed=lambda: self.game_permit.armed,
-            telemetry=telemetry, knowledge=self.game_knowledge,
-        )  # fmt: skip
+            self.safety,
+            self.store,
+            self.game_link,
+            permit_armed=lambda: self.game_permit.armed,
+            telemetry=telemetry,
+            knowledge=self.game_knowledge,
+        )
         stack.push_async_callback(self.game.close)
         self.director = SlowDirector(
-            self.safety, self.audience, self.speech, model, config=cfg.director, game=self.game,
-            memory=self.memory, vts=self.vts, telemetry=telemetry,
-        )  # fmt: skip
+            self.safety,
+            self.audience,
+            self.speech,
+            model,
+            config=cfg.director,
+            game=self.game,
+            memory=self.memory,
+            vts=self.vts,
+            telemetry=telemetry,
+        )
         stack.push_async_callback(self.director.close)
         self.bilibili = None
         if cfg.bilibili.enabled:
@@ -277,19 +292,35 @@ class HostApp:
             )
             stack.push_async_callback(self.bilibili.close)
         self.preflight = HostPreflight(
-            safety=self.safety, obs=self.obs, stage=self.stage, watchdog=self.watchdog,
-            llm_manager=self.llm_manager, check_llm=self._llm is None,
-            tts_manager=self.tts_manager, check_tts=self._tts is None,
-            game_permit=self.game_permit, game=self.game, bilibili=self.bilibili, vts=self.vts,
-        )  # fmt: skip
+            safety=self.safety,
+            obs=self.obs,
+            stage=self.stage,
+            watchdog=self.watchdog,
+            llm_manager=self.llm_manager,
+            check_llm=self._llm is None,
+            tts_manager=self.tts_manager,
+            check_tts=self._tts is None,
+            game_permit=self.game_permit,
+            game=self.game,
+            bilibili=self.bilibili,
+            vts=self.vts,
+        )
         self.console = ConsoleServer(
-            self.safety, director=self.director, game_permit=self.game_permit, game=self.game,
+            self.safety,
+            director=self.director,
+            game_permit=self.game_permit,
+            game=self.game,
             game_knowledge=self.game_knowledge,
-            config=cfg.console, llm_manager=self.llm_manager, tts_manager=self.tts_manager,
+            config=cfg.console,
+            llm_manager=self.llm_manager,
+            tts_manager=self.tts_manager,
             on_emergency_obs=self._console_emergency if self.obs else None,
-            preflight=self.preflight, memory=self.memory, bilibili=self.bilibili, vts=self.vts,
+            preflight=self.preflight,
+            memory=self.memory,
+            bilibili=self.bilibili,
+            vts=self.vts,
             on_unmute_stage=partial(self.obs.set_stage_muted, False) if self.obs else None,
-        )  # fmt: skip
+        )
         stack.push_async_callback(self._drain_background)
         stack.push_async_callback(self.console.close)
 

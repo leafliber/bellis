@@ -403,9 +403,12 @@ class GameController:
             self._active_continuous = False
         if self._objective is not None:
             self._objective, self._paused_for_takeover = apply_objective_event(
-                self._objective, event, replaced=replaced, fatal=fatal,
+                self._objective,
+                event,
+                replaced=replaced,
+                fatal=fatal,
                 paused_for_takeover=self._paused_for_takeover,
-            )  # fmt: skip
+            )
 
     async def cancel_for_stop(self, reason: str = "host_stopped") -> None:
         self._paused_for_takeover = False

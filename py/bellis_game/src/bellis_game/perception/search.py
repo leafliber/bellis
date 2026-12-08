@@ -245,24 +245,36 @@ class DoubaoSearchClient:
         cache_key = clean.casefold()
         if (cached_hits := self._cache.get(cache_key)) is not None:
             self._record(
-                start, trace_id, ok=True, cached=True,
-                query_len=len(clean), result_count=len(cached_hits),
-            )  # fmt: skip
+                start,
+                trace_id,
+                ok=True,
+                cached=True,
+                query_len=len(clean),
+                result_count=len(cached_hits),
+            )
             return SearchResult(clean, cached_hits, cached=True)
         if self._http.is_closed:
             return SearchResult(clean, (), error_code="closed")
         if self._queries_used >= self._max_queries:
             self._record(
-                start, trace_id, ok=False, cached=False,
-                query_len=len(clean), error_code="quota_exhausted",
-            )  # fmt: skip
+                start,
+                trace_id,
+                ok=False,
+                cached=False,
+                query_len=len(clean),
+                error_code="quota_exhausted",
+            )
             return SearchResult(clean, (), error_code="quota_exhausted")
         key = self._resolve_api_key()
         if not key or not key.isascii() or not key.isprintable():
             self._record(
-                start, trace_id, ok=False, cached=False,
-                query_len=len(clean), error_code="missing_credentials",
-            )  # fmt: skip
+                start,
+                trace_id,
+                ok=False,
+                cached=False,
+                query_len=len(clean),
+                error_code="missing_credentials",
+            )
             return SearchResult(clean, (), error_code="missing_credentials")
 
         body: dict[str, object] = {
@@ -285,9 +297,14 @@ class DoubaoSearchClient:
             )
             if not response.is_success:
                 self._record(
-                    start, trace_id, ok=False, cached=False, query_len=len(clean),
-                    error_code="http_error", status_code=response.status_code,
-                )  # fmt: skip
+                    start,
+                    trace_id,
+                    ok=False,
+                    cached=False,
+                    query_len=len(clean),
+                    error_code="http_error",
+                    status_code=response.status_code,
+                )
                 return SearchResult(clean, (), error_code="http_error")
             hits, err = _parse_web_results(response.json())
         except httpx2.TimeoutException:
@@ -297,21 +314,33 @@ class DoubaoSearchClient:
             return SearchResult(clean, (), error_code="timeout")
         except httpx2.RequestError:
             self._record(
-                start, trace_id, ok=False, cached=False,
-                query_len=len(clean), error_code="network_error",
-            )  # fmt: skip
+                start,
+                trace_id,
+                ok=False,
+                cached=False,
+                query_len=len(clean),
+                error_code="network_error",
+            )
             return SearchResult(clean, (), error_code="network_error")
         except (UnicodeError, ValueError, RecursionError):
             self._record(
-                start, trace_id, ok=False, cached=False,
-                query_len=len(clean), error_code="invalid_json",
-            )  # fmt: skip
+                start,
+                trace_id,
+                ok=False,
+                cached=False,
+                query_len=len(clean),
+                error_code="invalid_json",
+            )
             return SearchResult(clean, (), error_code="invalid_json")
         if err is not None or hits is None:
             self._record(
-                start, trace_id, ok=False, cached=False,
-                query_len=len(clean), error_code=err or "bad_envelope",
-            )  # fmt: skip
+                start,
+                trace_id,
+                ok=False,
+                cached=False,
+                query_len=len(clean),
+                error_code=err or "bad_envelope",
+            )
             return SearchResult(clean, (), error_code=err or "bad_envelope")
         self._cache[cache_key] = hits
         self._record(

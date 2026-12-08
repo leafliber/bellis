@@ -75,6 +75,28 @@ class FrameTransform:
             min(c.bottom - 1, c.top + int(ny * (c.bottom - c.top))),
         )
 
+    def crop_norm_to_frame_norm(self, nx: float, ny: float) -> tuple[float, float]:
+        if not (_unit(nx) and _unit(ny)):
+            raise ValueError("expected normalized coordinates in [0, 1]")
+        c = self.crop
+        fx = (c.left + nx * (c.right - c.left)) / self.source_width
+        fy = (c.top + ny * (c.bottom - c.top)) / self.source_height
+        return round(min(1.0, max(0.0, fx)), 4), round(min(1.0, max(0.0, fy)), 4)
+
+    @classmethod
+    def full_frame(cls, frame: RingFrame) -> "FrameTransform":
+        crop = PixelRect(0, 0, frame.width, frame.height)
+        return cls(
+            frame.frame_number,
+            frame.capture_ns,
+            frame.transform_version,
+            frame.width,
+            frame.height,
+            crop,
+            frame.width,
+            frame.height,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class EncodedFrame:
@@ -102,6 +124,13 @@ def frame_signature(frame: RingFrame, *, grid: int = 16) -> bytes:
         raise ValueError("signature grid must be a positive integer")
     gray = ring_frame_to_rgb(frame).convert("L")
     return gray.resize((grid, grid), Image.Resampling.BOX).tobytes()
+
+
+def roi_signature(frame: RingFrame, roi: NormRect, *, grid: int = 16) -> bytes:
+    if not _positive(grid):
+        raise ValueError("signature grid must be a positive integer")
+    patch, _ = _region(frame, roi)
+    return patch.convert("L").resize((grid, grid), Image.Resampling.BOX).tobytes()
 
 
 def signature_distance(first: bytes, second: bytes) -> float:
@@ -214,9 +243,14 @@ def encode_frame(
     image.save(buf, format=image_format, **options)
     data = buf.getvalue()
     transform = FrameTransform(
-        frame.frame_number, frame.capture_ns, frame.transform_version,
-        frame.width, frame.height, pixels, *image.size,
-    )  # fmt: skip
+        frame.frame_number,
+        frame.capture_ns,
+        frame.transform_version,
+        frame.width,
+        frame.height,
+        pixels,
+        *image.size,
+    )
     encoded = base64.b64encode(data).decode("ascii")
     return EncodedFrame(transform, f"image/{image_format}", data, encoded)
 

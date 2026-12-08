@@ -108,6 +108,11 @@ def test_forbidden_sim_file_and_trace_service_fail(tmp_path: Path) -> None:
     _write(tmp_path, "core/crates/channel/src/fake.rs", "pub const X: u8 = 1;\n")
     _write(tmp_path, "core/crates/channel/src/fake_input.rs", "pub const Y: u8 = 2;\n")
     _write(tmp_path, "py/bellis_host/src/bellis_host/obs.py", "class TraceService:\n    pass\n")
+    _write(
+        tmp_path,
+        "py/bellis_game/src/bellis_game/loop/compressed.py",
+        "X = (1, 2, 3)  # fmt: skip\n",
+    )
 
     result = check_repo(tmp_path)
     assert any("sim_device.py" in e for e in result.errors)
@@ -116,6 +121,7 @@ def test_forbidden_sim_file_and_trace_service_fail(tmp_path: Path) -> None:
     assert any("fake.rs" in e for e in result.errors)
     assert any("fake_input.rs" in e for e in result.errors)
     assert any("TraceService" in e for e in result.errors)
+    assert any("fmt: skip" in e and "compressed.py" in e for e in result.errors)
 
 
 def test_cross_process_game_host_import_fails(tmp_path: Path) -> None:

@@ -94,9 +94,12 @@ class CoreClientOptions:
 
     def __post_init__(self) -> None:
         times = (
-            self.heartbeat_timeout, self.health_interval, self.max_frame_age,
-            self.start_timeout, self.rpc_timeout,
-        )  # fmt: skip
+            self.heartbeat_timeout,
+            self.health_interval,
+            self.max_frame_age,
+            self.start_timeout,
+            self.rpc_timeout,
+        )
         if min(times) <= 0:
             raise ValueError("CoreClientOptions timeouts must be positive")
         if (self.executable is None) == (self.core_task is None):
@@ -124,10 +127,14 @@ class CoreClientOptions:
         if self.executable is None:
             raise RuntimeError("argv() is only valid for direct subprocess launch")
         args = [
-            str(self.executable), "--heartbeat-timeout-ms", _ms(self.heartbeat_timeout),
-            "--health-interval-ms", _ms(self.health_interval),
-            "--max-frame-age-ms", _ms(self.max_frame_age),
-        ]  # fmt: skip
+            str(self.executable),
+            "--heartbeat-timeout-ms",
+            _ms(self.heartbeat_timeout),
+            "--health-interval-ms",
+            _ms(self.health_interval),
+            "--max-frame-age-ms",
+            _ms(self.max_frame_age),
+        ]
         if self.permit_cred is not None:
             args += ["--permit-cred", self.permit_cred]
             if self.permit_session_id is not None:
@@ -210,10 +217,12 @@ class CoreClient:
         try:
             creds = stack.enter_context(ch.session_credentials(sid))
             server = await ch.listen(
-                creds.path, creds.key, on_connection=self._on_connection,
+                creds.path,
+                creds.key,
+                on_connection=self._on_connection,
                 on_rejected=lambda e: logger.warning("rejected core connection: %s", e),
                 on_error=lambda e: logger.error("core connection error: %s", e),
-            )  # fmt: skip
+            )
             try:
                 if (task_name := self._options.core_task) is not None:
                     info = cred.SessionInfo.create(creds, sid, launcher_pid=os.getpid())
@@ -223,9 +232,12 @@ class CoreClient:
                     await asyncio.to_thread(runner, task_name)
                 else:
                     proc = ManagedProcess.start(
-                        "realtime-core", self._options.argv(), self._options.child_env(creds),
-                        stdout=self._options.stdout, stderr=self._options.stderr,
-                    )  # fmt: skip
+                        "realtime-core",
+                        self._options.argv(),
+                        self._options.child_env(creds),
+                        stdout=self._options.stdout,
+                        stderr=self._options.stderr,
+                    )
             except BaseException:
                 self._clear_core_cred()
                 await server.close()

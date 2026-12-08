@@ -14,6 +14,7 @@ from .frame import (
     frame_signature,
     norm_rect_to_pixels,
     ring_frame_to_rgb,
+    roi_signature,
     signature_distance,
 )
 from .profile import AgendaActivity, GameProfile, ProfileError, VlmProfileConfig, load_game_profile
@@ -102,6 +103,7 @@ __all__ = [
     "parse_strict_json_object",
     "resolve_vlm_api_key",
     "ring_frame_to_rgb",
+    "roi_signature",
     "signature_distance",
     "verify_vad_model",
 ]

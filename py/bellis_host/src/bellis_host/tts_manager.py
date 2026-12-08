@@ -81,8 +81,9 @@ class RoutedTtsClient:
         self.route, self.health = route, health or TtsHealthTracker()
         self._current = {c: c for c in route.candidates}
         self._key = partial(registry.resolve_tts_provider_key, env=env, cred_reader=cred_reader)
-        self._make = partial(tts_http.make_tts_client, minimax=minimax, transport=transport,
-                             telemetry=telemetry)  # fmt: skip
+        self._make = partial(
+            tts_http.make_tts_client, minimax=minimax, transport=transport, telemetry=telemetry
+        )
         self._idle: dict[ResolvedTtsCandidate, tuple[str | None, Client]] = {}
         self._closing: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -228,9 +229,13 @@ class HostTtsManager:
             tts_http.fetch_custom_voices, env=env, cred_reader=self._read, transport=transport
         )
         self.client = RoutedTtsClient(
-            self.resolve_route(), env=env, cred_reader=self._read,
-            minimax=minimax, transport=transport, telemetry=telemetry,
-        )  # fmt: skip
+            self.resolve_route(),
+            env=env,
+            cred_reader=self._read,
+            minimax=minimax,
+            transport=transport,
+            telemetry=telemetry,
+        )
 
     @property
     def config(self) -> registry.TtsRegistryConfig:
@@ -249,8 +254,11 @@ class HostTtsManager:
         cfg = self.config.to_dict()
         for row, p in zip(cfg["providers"], self.config.providers, strict=True):
             row["has_api_key"] = p.auth_mode != "none" and self._has_key(p)
-        cfg.update(status=self.status_summary(), protocols=list(registry.ALL_TTS_PROTOCOLS),
-                   default_endpoints=dict(registry.DEFAULT_TTS_ENDPOINTS))  # fmt: skip
+        cfg.update(
+            status=self.status_summary(),
+            protocols=list(registry.ALL_TTS_PROTOCOLS),
+            default_endpoints=dict(registry.DEFAULT_TTS_ENDPOINTS),
+        )
         return cfg
 
     def _install(

@@ -87,9 +87,13 @@ class SessionInfo:
 
     @classmethod
     def create(
-        cls, credentials: wire.ChannelCredentials, session_id: str, *, launcher_pid: int,
+        cls,
+        credentials: wire.ChannelCredentials,
+        session_id: str,
+        *,
+        launcher_pid: int,
         started_at: datetime | None = None,
-    ) -> SessionInfo:  # fmt: skip
+    ) -> SessionInfo:
         ts = datetime.now(UTC) if started_at is None else started_at
         _check(ts.tzinfo is not None, "started_at must be timezone-aware")
         stamp = ts.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -100,10 +104,13 @@ class SessionInfo:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "v": self.v, "sessionId": self.session_id, "channelPath": self.channel_path,
-            "channelKey": self.channel_key, "launcherPid": self.launcher_pid,
+            "v": self.v,
+            "sessionId": self.session_id,
+            "channelPath": self.channel_path,
+            "channelKey": self.channel_key,
+            "launcherPid": self.launcher_pid,
             "startedAt": self.started_at,
-        }  # fmt: skip
+        }
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, separators=(",", ":"))
@@ -145,11 +152,19 @@ _BOOL, _PBYTE = wintypes.BOOL, ctypes.POINTER(ctypes.c_byte)
 
 class _CredW(ctypes.Structure):
     _fields_ = [
-        ("Flags", _DW), ("Type", _DW), ("TargetName", _WSTR), ("Comment", _WSTR),
-        ("LastWritten", wintypes.FILETIME), ("CredentialBlobSize", _DW),
-        ("CredentialBlob", _PBYTE), ("Persist", _DW), ("AttributeCount", _DW),
-        ("Attributes", ctypes.c_void_p), ("TargetAlias", _WSTR), ("UserName", _WSTR),
-    ]  # fmt: skip
+        ("Flags", _DW),
+        ("Type", _DW),
+        ("TargetName", _WSTR),
+        ("Comment", _WSTR),
+        ("LastWritten", wintypes.FILETIME),
+        ("CredentialBlobSize", _DW),
+        ("CredentialBlob", _PBYTE),
+        ("Persist", _DW),
+        ("AttributeCount", _DW),
+        ("Attributes", ctypes.c_void_p),
+        ("TargetAlias", _WSTR),
+        ("UserName", _WSTR),
+    ]
 
 
 _PCRED = ctypes.POINTER(_CredW)
@@ -173,9 +188,13 @@ def _write_cred_blob(target: str, blob: bytes) -> None:
     buf = (ctypes.c_byte * len(blob)).from_buffer_copy(blob) if blob else None
     ptr = ctypes.cast(buf, _PBYTE) if buf is not None else _PBYTE()
     cred = _CredW(
-        Type=_CRED_TYPE_GENERIC, TargetName=target, CredentialBlobSize=len(blob),
-        CredentialBlob=ptr, Persist=_CRED_PERSIST_ENTERPRISE, UserName="bellis",
-    )  # fmt: skip
+        Type=_CRED_TYPE_GENERIC,
+        TargetName=target,
+        CredentialBlobSize=len(blob),
+        CredentialBlob=ptr,
+        Persist=_CRED_PERSIST_ENTERPRISE,
+        UserName="bellis",
+    )
     if not _adv.CredWriteW(ctypes.byref(cred), 0):
         raise CredError(f"CredWriteW failed: {ctypes.WinError(ctypes.get_last_error())}")
 

@@ -1,15 +1,13 @@
-"""Frame waiting, single-step proposal execution, phase tracking, and history coalescing."""
+"""Single-step proposal observation, guard evaluation, and input execution."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from contextlib import suppress
-from dataclasses import dataclass, field, replace
-from typing import Any, Protocol
+from dataclasses import dataclass
 
-from bellis_game.io import FrameRingTornError, RingFrame, frame_age_ns
-from bellis_game.perception import FrameTransform, GameProfile, VlmError, detect_transition
+from bellis_game.io import RingFrame
+from bellis_game.perception import FrameTransform, GameProfile
 from bellis_game.skills import (
     ActionExecutor,
     AgentDecision,
@@ -22,11 +20,11 @@ from bellis_game.skills import (
     HoldKeyProposal,
     InputProposal,
     KeyProposal,
-    ProposalError,
     StopProposal,
     WaitProposal,
+    describe_input,
+    is_repeatable_target,
 )
-from bellis_game.skills.actions import describe_input
 
 from . import events
 from .guards import (
@@ -38,106 +36,34 @@ from .guards import (
     action_fingerprint,
     after_signature,
 )
+from .phase_tracker import (
+    FrameTiming as FrameTiming,
+)
+from .phase_tracker import (
+    LoopCounters as LoopCounters,
+)
+from .phase_tracker import (
+    PhaseTracker as PhaseTracker,
+)
+from .phase_tracker import (
+    fresh_frame as fresh_frame,
+)
+from .phase_tracker import (
+    handle_step_error as handle_step_error,
+)
+from .phase_tracker import (
+    record_step_entry as record_step_entry,
+)
+from .phase_tracker import (
+    stable_frame as stable_frame,
+)
+from .troubleshooter import Troubleshooter
 
 _EXECUTED = (
     ExecutionStatus.VERIFIED_CHANGED,
     ExecutionStatus.NO_VISUAL_CHANGE,
     ExecutionStatus.NO_NEW_FRAME,
 )
-
-
-class FrameTiming(Protocol):
-    @property
-    def max_frame_age_s(self) -> float: ...
-    @property
-    def frame_wait_timeout_s(self) -> float: ...
-    @property
-    def frame_poll_interval_s(self) -> float: ...
-    @property
-    def max_transition_wait_s(self) -> float: ...
-
-
-async def fresh_frame(frames: FrameReader, cfg: FrameTiming) -> RingFrame | None:
-    max_age = cfg.max_frame_age_s * 1e9
-    with suppress(TimeoutError):
-        async with asyncio.timeout(cfg.frame_wait_timeout_s):
-            while True:
-                with suppress(FrameRingTornError):
-                    frame = frames.read_latest()
-                    if frame and frame_age_ns(frame.capture_ns) <= max_age:
-                        return frame
-                await asyncio.sleep(cfg.frame_poll_interval_s)
-    return None
-
-
-async def stable_frame(frames: FrameReader, cfg: FrameTiming) -> RingFrame | None:
-    frame = await fresh_frame(frames, cfg)
-    if frame is None or detect_transition(frame) is None:
-        return frame
-    clock = asyncio.get_running_loop().time
-    deadline, prev = clock() + cfg.max_transition_wait_s, frame
-    while clock() < deadline:
-        await asyncio.sleep(min(0.15, max(0.0, deadline - clock())))
-        nxt = await fresh_frame(frames, cfg)
-        if nxt is None:
-            return None
-        if detect_transition(nxt, prev) is None:
-            return nxt
-        prev = nxt
-    return prev
-
-
-@dataclass
-class PhaseTracker:
-    """Detect major phase transitions after prolonged waits or combat (e.g. battle -> prep)."""
-
-    waits: int = 0
-    had_long_wait: bool = False
-    saw_combat: bool = False
-
-    def observe_screen(self, screen_kind: str) -> None:
-        if screen_kind == "combat":
-            self.saw_combat = True
-
-    def reset_waits(self) -> None:
-        self.waits = 0
-
-    def record_wait(self, *, continuous: bool) -> tuple[str, str] | None:
-        self.waits += 1
-        if self.waits >= 3:
-            self.had_long_wait = True
-        if continuous and self.waits >= 12:
-            return ("wait_limit", "extended wait without completion")
-        return None
-
-    def consume_phase_change(
-        self, *, status: str, change_level: str, screen_kind: str, prior_waits: int
-    ) -> bool:
-        if status != ExecutionStatus.VERIFIED_CHANGED or change_level != "major":
-            return False
-        combat_end = (
-            self.saw_combat and prior_waits >= 2 and screen_kind in ("menu", "choice", "unknown")
-        )
-        if not (self.had_long_wait or combat_end):
-            return False
-        self.had_long_wait = self.saw_combat = False
-        return True
-
-
-@dataclass
-class LoopCounters:
-    """Mutable per-goal counters grouped out of FastLoop._drive."""
-
-    errors: int = 0
-    no_change: int = 0
-    dead_blocks: int = 0
-    voice_waited: bool = False
-    first_input: bool = True
-    phase: PhaseTracker = field(default_factory=PhaseTracker)
-
-    def reset_for_replan(self) -> None:
-        self.errors = self.no_change = self.dead_blocks = 0
-        self.phase.reset_waits()
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,12 +80,20 @@ class InputStepResult:
     stuck_info: tuple[str, str] | None = None
     released: events.ControlReleased | None = None
     emit_first: bool = False
+    local_progressed: bool = False
+    after_sig: bytes = b""
 
 
 def resolve_non_input(
-    guards: SessionGuards, sig: bytes, proposal: object, st: LoopCounters, *,
-    goal_id: str, step: int, frame_number: int,
-) -> tuple[str, str, str, events.GoalCompleted | events.GoalStuck | None, bool] | None:  # fmt: skip
+    guards: SessionGuards,
+    sig: bytes,
+    proposal: object,
+    st: LoopCounters,
+    *,
+    goal_id: str,
+    step: int,
+    frame_number: int,
+) -> tuple[str, str, str, events.GoalCompleted | events.GoalStuck | None, bool] | None:
     """Handle done/stop/dead-blocked proposals; return (action, summary, status, terminal, stop)."""
     if isinstance(proposal, DoneProposal):
         ev_text = proposal.evidence
@@ -192,11 +126,19 @@ def resolve_non_input(
 
 
 def on_decision_received(
-    decision: AgentDecision, *, is_rescue: bool, goal_id: str, step: int, frame_number: int,
-    st: LoopCounters, guards: SessionGuards, pending: PendingInput | None,
-    scenes: events.SceneUpdates, attrs: dict[str, object],
+    decision: AgentDecision,
+    *,
+    is_rescue: bool,
+    goal_id: str,
+    step: int,
+    frame_number: int,
+    st: LoopCounters,
+    guards: SessionGuards,
+    pending: PendingInput | None,
+    scenes: events.SceneUpdates,
+    attrs: dict[str, object],
     on_milestone_step: Callable[[], None] | None = None,
-) -> None:  # fmt: skip
+) -> None:
     st.phase.observe_screen(decision.screen_kind)
     if is_rescue:
         attrs["advisor_rescue"] = True
@@ -211,39 +153,86 @@ def on_decision_received(
 
 
 def _record_guards(
-    guards: SessionGuards, tracker: StateLoopTracker, frames: FrameReader, before_sig: bytes,
-    proposal: object, execution: ExecutionOutcome, *, action: str, expected_effect: str,
-) -> tuple[PendingInput | None, str | None]:  # fmt: skip
+    guards: SessionGuards,
+    tracker: StateLoopTracker,
+    frames: FrameReader,
+    before_sig: bytes,
+    proposal: object,
+    execution: ExecutionOutcome,
+    *,
+    action: str,
+    expected_effect: str,
+    repeatable_keywords: Sequence[str] = (),
+) -> tuple[PendingInput | None, str | None, bool, bytes]:
     after_sig = after_signature(execution, frames, before_sig)
     pending: PendingInput | None = None
-    kw = dict(
-        status=execution.status, change_level=execution.change_level,
-        expected_effect=expected_effect,
-    )  # fmt: skip
+    local_progressed = False
     if isinstance(proposal, ClickProposal):
+        repeatable = is_repeatable_target(proposal.target, repeatable_keywords)
         pending = guards.record_click_attempt(
-            before_sig, after_sig, proposal.nx, proposal.ny, proposal.target, **kw
+            before_sig,
+            after_sig,
+            proposal.nx,
+            proposal.ny,
+            proposal.target,
+            status=execution.status,
+            change_level=execution.change_level,
+            expected_effect=expected_effect,
+            local_changed=execution.local_changed,
+            local_before_sig=execution.local_before_sig,
+            local_after_sig=execution.local_after_sig,
+            repeatable=repeatable,
         )
+        local_progressed = pending.local_progressed if pending is not None else False
     elif isinstance(proposal, DragProposal):
         pending = guards.record_drag_attempt(
-            before_sig, after_sig, proposal.from_nx, proposal.from_ny,
-            proposal.to_nx, proposal.to_ny, proposal.target, **kw,
-        )  # fmt: skip
+            before_sig,
+            after_sig,
+            proposal.from_nx,
+            proposal.from_ny,
+            proposal.to_nx,
+            proposal.to_ny,
+            proposal.target,
+            status=execution.status,
+            change_level=execution.change_level,
+            expected_effect=expected_effect,
+        )
     reason = tracker.observe_transition(
-        before_sig, after_sig, action=action, status=execution.status,
-        change_level=execution.change_level, action_key=action_fingerprint(proposal),
-    )  # fmt: skip
-    return pending, reason
+        before_sig,
+        after_sig,
+        action=action,
+        status=execution.status,
+        change_level=execution.change_level,
+        action_key=action_fingerprint(proposal),
+        local_progressed=local_progressed,
+    )
+    return pending, reason, local_progressed, after_sig
 
 
 async def execute_input_step(
-    executor: ActionExecutor, guards: SessionGuards, tracker: StateLoopTracker,
-    frames: FrameReader, st: LoopCounters, proposal: InputProposal | WaitProposal,
-    frame: RingFrame, sig: bytes, transform: FrameTransform, *, goal_id: str, step: int,
-    is_rescue: bool, continuous: bool, screen_kind: str, voice: events.VoiceMonitor | None,
-    control: events.LoopControl, cfg: events.LoopConfig, deadline: float | None,
-    attrs: dict[str, object], on_progress: Callable[..., None],
-) -> InputStepResult:  # fmt: skip
+    executor: ActionExecutor,
+    guards: SessionGuards,
+    tracker: StateLoopTracker,
+    frames: FrameReader,
+    st: LoopCounters,
+    proposal: InputProposal | WaitProposal,
+    frame: RingFrame,
+    sig: bytes,
+    transform: FrameTransform,
+    *,
+    goal_id: str,
+    step: int,
+    is_rescue: bool,
+    continuous: bool,
+    screen_kind: str,
+    voice: events.VoiceMonitor | None,
+    control: events.LoopControl,
+    cfg: events.LoopConfig,
+    deadline: float | None,
+    attrs: dict[str, object],
+    on_progress: Callable[..., None],
+    repeatable_keywords: Sequence[str] = (),
+) -> InputStepResult:
     is_wait = isinstance(proposal, WaitProposal)
     if not is_rescue and not is_wait and not st.voice_waited and voice is not None and voice.busy:
         on_progress("voice_wait")
@@ -272,7 +261,8 @@ async def execute_input_step(
     else:
         action, summary = describe_input(proposal)
         if isinstance(proposal, ClickProposal):
-            attrs["nx"], attrs["ny"] = round(proposal.nx, 3), round(proposal.ny, 3)
+            attrs["nx"] = round(proposal.nx, 3)
+            attrs["ny"] = round(proposal.ny, 3)
         elif isinstance(proposal, DragProposal):
             attrs["drag"] = [
                 round(v, 3)
@@ -295,14 +285,23 @@ async def execute_input_step(
         )
     pending: PendingInput | None = None
     loop_reason: str | None = None
+    local_progressed = False
+    after_sig = sig
     status = execution.status
     executed = status in _EXECUTED
     if executed:
         attrs["change_level"] = execution.change_level
-        pending, loop_reason = _record_guards(
-            guards, tracker, frames, sig, proposal, execution,
-            action=action, expected_effect=expected,
-        )  # fmt: skip
+        pending, loop_reason, local_progressed, after_sig = _record_guards(
+            guards,
+            tracker,
+            frames,
+            sig,
+            proposal,
+            execution,
+            action=action,
+            expected_effect=expected,
+            repeatable_keywords=repeatable_keywords,
+        )
     stuck: tuple[str, str] | None = None
     if status == ExecutionStatus.VERIFIED_CHANGED:
         st.no_change = 0
@@ -330,83 +329,56 @@ async def execute_input_step(
             prior_waits=prior_waits,
         )
     return InputStepResult(
-        "ok", action, summary, expected, status, ratio, change_level,
-        pending, phase_changed, stuck, None, emit_first,
-    )  # fmt: skip
+        "ok",
+        action,
+        summary,
+        expected,
+        status,
+        ratio,
+        change_level,
+        pending,
+        phase_changed,
+        stuck,
+        None,
+        emit_first,
+        local_progressed,
+        after_sig,
+    )
 
 
 async def observe_step_with_guards(
-    vlm: events.VisionModel, profile: GameProfile, frames: FrameReader, cfg: FrameTiming,
-    guards: SessionGuards, pending: PendingInput | None, prompt_goal: events.GoalSet, *,
-    step_index: int, history: Sequence[events.ActionRecord], system_prompt: str,
-    on_frame: Callable[[RingFrame], None], session_context: dict[str, object] | None,
+    vlm: events.VisionModel,
+    profile: GameProfile,
+    frames: FrameReader,
+    cfg: FrameTiming,
+    guards: SessionGuards,
+    pending: PendingInput | None,
+    prompt_goal: events.GoalSet,
+    *,
+    step_index: int,
+    history: Sequence[events.ActionRecord],
+    system_prompt: str,
+    on_frame: Callable[[RingFrame], None],
+    session_context: dict[str, object] | None,
     trace_id: str,
-) -> tuple[RingFrame, bytes, FrameTransform, AgentDecision] | None:  # fmt: skip
+    troubleshooter: Troubleshooter | None = None,
+) -> tuple[RingFrame, bytes, FrameTransform, AgentDecision] | None:
     last_click = pending.to_prompt_dict() if isinstance(pending, PendingClick) else None
     last_drag = pending.to_prompt_dict() if isinstance(pending, PendingDrag) else None
     return await events.observe_stable_step(
-        vlm, profile, stable_frame(frames, cfg), prompt_goal,
-        step_index=step_index, history=history, system_prompt=system_prompt,
+        vlm,
+        profile,
+        stable_frame(frames, cfg),
+        prompt_goal,
+        step_index=step_index,
+        history=history,
+        system_prompt=system_prompt,
         on_frame=on_frame,
         markers_for=lambda sig: guards.markers_for(sig, pending),
         dead_points_for=guards.prompt_dead_points,
-        last_click=last_click, last_drag=last_drag,
-        session_context=session_context, trace_id=trace_id,
-    )  # fmt: skip
-
-
-def handle_step_error(
-    exc: VlmError | ProposalError, st: LoopCounters, *, step: int, number: int,
-    attrs: dict[str, object], history: Any, on_step: Callable[[Any], None] | None,
-    progress_fn: Callable[..., None], prompt_goal: Any, prompt_step: int, max_vlm_errors: int,
-) -> tuple[str, str, bool]:  # fmt: skip
-    st.errors += 1
-    status, detail, record_hist = events.format_step_error(exc)
-    if status == "proposal_error":
-        attrs["error_detail"] = detail
-    rec = events.ActionRecord(step, number, "", "none", detail, status)
-    record_step_entry(
-        history, on_step, progress_fn, prompt_goal, prompt_step, rec, append=record_hist
+        last_click=last_click,
+        last_drag=last_drag,
+        session_context=session_context,
+        trace_id=trace_id,
+        plan_for_frame=troubleshooter.plan_for_frame if troubleshooter is not None else None,
     )
-    return status, detail, st.errors >= max_vlm_errors
-
-
-def _parse_wait_ms(summary: str) -> tuple[int, int]:
-    head, _, rest = summary.partition(" ms")
-    try:
-        base_ms = int(head.strip())
-    except ValueError:
-        return 1, 0
-    if rest.startswith(" (x") and ", total " in rest and rest.endswith(" ms)"):
-        cnt_s, _, tot_s = rest[3:-4].partition(", total ")
-        try:
-            return int(cnt_s), int(tot_s)
-        except ValueError:
-            pass
-    return 1, base_ms
-
-
-def record_step_entry(
-    history: Any, on_step: Callable[[Any], None] | None, progress_fn: Callable[..., None],
-    goal: Any, step: int, rec: Any, *, append: bool = True,
-) -> None:  # fmt: skip
-    if append:
-        if (
-            rec.action == "wait"
-            and rec.status == "waited"
-            and history
-            and history[-1].action == "wait"
-            and history[-1].status == "waited"
-        ):
-            prev_n, prev_ms = _parse_wait_ms(history[-1].summary)
-            cur_n, cur_ms = _parse_wait_ms(rec.summary)
-            total_n, total_ms = prev_n + cur_n, prev_ms + cur_ms
-            history[-1] = replace(rec, summary=f"{cur_ms} ms (x{total_n}, total {total_ms} ms)")
-        else:
-            history.append(rec)
-    if on_step is not None:
-        on_step(rec)
-    progress_fn(
-        goal, step, "step_done", action=rec.action, summary=rec.summary,
-        status=str(rec.status), observation=rec.observation,
-    )  # fmt: skip

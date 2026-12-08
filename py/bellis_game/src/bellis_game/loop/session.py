@@ -348,13 +348,23 @@ class GameSession:
                 resumed_nb = self._saved_notebook[1]
             self._saved_notebook = None
             loop = FastLoop(
-                self._core, self._frames, self._vlm, self._executor, self._profile, producer,
-                advisor=self._advisor, searcher=self._searcher, notebook=resumed_nb,
-                config=self._config.loop_config, telemetry=self._telemetry,
-                voice=self._voice, guards=self._guards,
+                self._core,
+                self._frames,
+                self._vlm,
+                self._executor,
+                self._profile,
+                producer,
+                advisor=self._advisor,
+                searcher=self._searcher,
+                notebook=resumed_nb,
+                config=self._config.loop_config,
+                telemetry=self._telemetry,
+                voice=self._voice,
+                guards=self._guards,
                 on_step=lambda record: _observe(self._on_step, record),
-                on_event=self._emit_event, on_progress=self._send_event,
-            )  # fmt: skip
+                on_event=self._emit_event,
+                on_progress=self._send_event,
+            )
             self._loop = loop
             self._active_task = goals.create_task(self._run_goal(cmd, loop, self._control))
         elif isinstance(cmd, ev.HintUpdate):

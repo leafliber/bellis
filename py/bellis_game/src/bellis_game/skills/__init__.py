@@ -1,4 +1,4 @@
-"""Bounded game decisions, policy checks, and independently verified input."""
+"""Bounded game decisions, policy checks, micro-skills, and independently verified input."""
 
 from .actions import DECISION_ALLOWED_KEYS as DECISION_ALLOWED_KEYS
 from .actions import DECISION_REQUIRED_KEYS as DECISION_REQUIRED_KEYS
@@ -22,6 +22,7 @@ from .actions import ResolvedScroll as ResolvedScroll
 from .actions import ScrollProposal as ScrollProposal
 from .actions import StopProposal as StopProposal
 from .actions import WaitProposal as WaitProposal
+from .actions import describe_input as describe_input
 from .actions import parse_agent_decision as parse_agent_decision
 from .actions import resolve_input_action as resolve_input_action
 from .executor import ActionCore as ActionCore
@@ -30,3 +31,10 @@ from .executor import ExecutionConfig as ExecutionConfig
 from .executor import ExecutionOutcome as ExecutionOutcome
 from .executor import ExecutionStatus as ExecutionStatus
 from .executor import FrameReader as FrameReader
+from .micro_skills import is_repeatable_target as is_repeatable_target
+from .micro_skills import project_dead_points_to_crop as project_dead_points_to_crop
+from .micro_skills import project_markers_to_crop as project_markers_to_crop
+from .micro_skills import unproject_decision_from_crop as unproject_decision_from_crop
+from .micro_skills import zoom_crop_rect as zoom_crop_rect
+from .verify import click_roi as click_roi
+from .verify import drag_rois as drag_rois

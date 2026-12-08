@@ -209,10 +209,13 @@ def _host_live_args(args: argparse.Namespace) -> list[str]:
 
 def _game_common_args(args: argparse.Namespace) -> list[str]:
     out = [
-        "--profile", str(args.profile),
-        "--permit-cred", args.permit_cred,
-        "--emergency-hotkey", args.emergency_hotkey,
-    ]  # fmt: skip
+        "--profile",
+        str(args.profile),
+        "--permit-cred",
+        args.permit_cred,
+        "--emergency-hotkey",
+        args.emergency_hotkey,
+    ]
     if args.core_task:
         out.extend(["--core-task", args.core_task, "--core-cred", args.core_cred])
     elif args.core_exe is not None:

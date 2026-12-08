@@ -1,8 +1,9 @@
-"""Session-scoped working memory, verified facts, and generic gameplay agenda."""
+"""Session-scoped working memory, pinned mode state, and atomic agenda decomposition."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -17,13 +18,31 @@ type ActivityStatus = Literal["pending", "active", "done", "skipped"]
 _UNRECOVERABLE_STUCK = frozenset(
     {"cancelled", "no_fresh_frame", "decision_unavailable", "rejected", "loop_error"}
 )
-_MAX_FACTS = 12
+_MAX_FACTS = 16
+_CLAUSE_SPLIT_RE = re.compile(r"[，；;]+")
 
 
 def is_recoverable_stuck(reason: str, detail: str) -> bool:
     if reason == "vlm_error":
         return detail.startswith(("vlm:schema_error", "vlm:invalid_json", "vlm:truncated"))
     return reason not in _UNRECOVERABLE_STUCK
+
+
+def decompose_activity_steps(goal_text: str, explicit_steps: Sequence[str] = ()) -> tuple[str, ...]:
+    """Return atomic sub-milestones for an agenda activity when declared or clearly multi-stage."""
+    if explicit_steps:
+        cleaned = tuple(
+            text for s in explicit_steps[:5] if (text := " ".join(s.split())[:140].strip())
+        )
+        if cleaned:
+            return cleaned
+    clean_goal = " ".join(goal_text.split()).strip()
+    if len(clean_goal) < 30:
+        return ()
+    clauses = [c.strip()[:140] for c in _CLAUSE_SPLIT_RE.split(clean_goal) if len(c.strip()) >= 6]
+    if 2 <= len(clauses) <= 5:
+        return tuple(clauses)
+    return ()
 
 
 @dataclass
@@ -35,9 +54,13 @@ class AgendaItem:
     goal: str
     done_when: str = ""
     repeatable: bool = False
+    steps: tuple[str, ...] = ()
     status: ActivityStatus = "pending"
     note: str = ""
     rounds: int = 0
+
+    def initial_plan(self) -> tuple[str, ...]:
+        return decompose_activity_steps(self.goal, self.steps)
 
     def to_prompt_dict(self) -> dict[str, object]:
         data: dict[str, object] = {"id": self.id, "title": self.title, "status": self.status}
@@ -60,16 +83,19 @@ class AgendaItem:
 
 @dataclass
 class SessionNotebook:
-    """Compact session memory, verified facts, and optional multi-activity agenda."""
+    """Compact session memory, pinned mode state, verified facts, and multi-activity agenda."""
 
     objective: str
     autonomous: bool = False
+    active_mode_id: str = ""
     strategy: str = ""
     plan: deque[str] = field(default_factory=lambda: deque(maxlen=6))
     completed: deque[str] = field(default_factory=lambda: deque(maxlen=12))
     failed: deque[str] = field(default_factory=lambda: deque(maxlen=6))
     hints: deque[str] = field(default_factory=lambda: deque(maxlen=8))
     avoid: deque[str] = field(default_factory=lambda: deque(maxlen=8))
+    pinned_keys: frozenset[str] = frozenset()
+    mode_state: dict[str, str] = field(default_factory=dict[str, str])
     facts: dict[str, str] = field(default_factory=dict[str, str])
     agenda: list[AgendaItem] = field(default_factory=list[AgendaItem])
 
@@ -93,26 +119,47 @@ class SessionNotebook:
                 target.append(text)
                 existing.add(key)
 
+    def mount_mode_schema(self, mode_id: str, state_schema: Sequence[str] = ()) -> bool:
+        clean_id = mode_id.strip()[:48]
+        changed = self.active_mode_id != clean_id
+        self.active_mode_id = clean_id
+        schema = frozenset(k.strip()[:32] for k in state_schema if k.strip())
+        self.pinned_keys = schema
+        if not clean_id:
+            self.mode_state.clear()
+            return changed
+        for existing in list(self.facts):
+            if existing in schema:
+                self.mode_state[existing] = self.facts.pop(existing)
+        return changed
+
     def seed_agenda(self, activities: Sequence[AgendaActivity]) -> None:
         if self.agenda or not activities:
             return
         self.agenda = [
-            AgendaItem(a.id, a.title, a.goal, a.done_when, a.repeatable) for a in activities[:12]
+            AgendaItem(a.id, a.title, a.goal, a.done_when, a.repeatable, a.steps)
+            for a in activities[:12]
         ]
         self._activate_next()
 
     def active_activity(self) -> AgendaItem | None:
         return next((item for item in self.agenda if item.status == "active"), None)
 
+    def _seed_activity_plan(self, item: AgendaItem) -> None:
+        if not self.plan and (sub := item.initial_plan()):
+            self.set_plan(sub)
+
     def _activate_next(self) -> AgendaItem | None:
         for want_repeatable in (False, True):
             for item in self.agenda:
                 if item.status == "pending" and item.repeatable == want_repeatable:
                     item.status = "active"
+                    self._seed_activity_plan(item)
                     return item
         for item in self.agenda:
             if item.repeatable and item.status != "skipped":
                 item.status = "active"
+                self._seed_activity_plan(item)
                 return item
         return None
 
@@ -133,6 +180,7 @@ class SessionNotebook:
             current.status = "pending"
         target.status = "active"
         target.note = ""
+        self._seed_activity_plan(target)
         return target
 
     def advance_activity(
@@ -161,18 +209,23 @@ class SessionNotebook:
             key = " ".join(raw_k.split())[:32].strip()
             if not key:
                 continue
+            store = self.mode_state if key in self.pinned_keys else self.facts
             if raw_v is None or not raw_v.strip():
-                if key in self.facts:
-                    del self.facts[key]
-                    changed = True
+                for bucket in (self.mode_state, self.facts):
+                    if key in bucket:
+                        del bucket[key]
+                        changed = True
                 continue
-            val = " ".join(raw_v.split())[:80].strip()
-            if self.facts.get(key) != val:
-                if key not in self.facts and len(self.facts) >= _MAX_FACTS:
-                    self.facts.pop(next(iter(self.facts)))
-                self.facts[key] = val
+            val = " ".join(raw_v.split())[:120].strip()
+            if store.get(key) != val:
+                if store is self.facts and key not in store and len(store) >= _MAX_FACTS:
+                    store.pop(next(iter(store)))
+                store[key] = val
                 changed = True
         return changed
+
+    def all_facts(self) -> dict[str, str]:
+        return {**self.mode_state, **self.facts}
 
     def add_constraints(self, hints: Sequence[str] = (), avoid: Sequence[str] = ()) -> None:
         self._merge(self.hints, hints)
@@ -186,7 +239,7 @@ class SessionNotebook:
             if text := " ".join(step.split())[:140].strip():
                 self.plan.append(text)
         if strategy:
-            self.strategy = " ".join(strategy.split())[:240].strip()
+            self.strategy = " ".join(strategy.split())[:320].strip()
         if extra_avoid:
             self._merge(self.avoid, extra_avoid)
 
@@ -221,8 +274,11 @@ class SessionNotebook:
             if self.agenda
             else ""
         )
+        merged_facts = self.all_facts()
         facts_json = (
-            json.dumps(self.facts, ensure_ascii=False, separators=(",", ":")) if self.facts else ""
+            json.dumps(merged_facts, ensure_ascii=False, separators=(",", ":"))
+            if merged_facts
+            else ""
         )
         return agenda_json, facts_json
 
@@ -230,16 +286,26 @@ class SessionNotebook:
         data: dict[str, object] = {"objective": self.objective}
         if self.autonomous:
             data["mode"] = "autonomous_agenda"
+        if self.active_mode_id:
+            data["active_mode"] = self.active_mode_id
         if act := self.active_activity():
-            data["active_activity"] = {
-                "id": act.id, "title": act.title, "goal": act.goal,
-                **({"done_when": act.done_when} if act.done_when else {}),
-                **({"repeatable": True} if act.repeatable else {}),
-            }  # fmt: skip
+            act_dict: dict[str, object] = {
+                "id": act.id,
+                "title": act.title,
+                "goal": act.goal,
+            }
+            if act.done_when:
+                act_dict["done_when"] = act.done_when
+            if act.repeatable:
+                act_dict["repeatable"] = True
+            data["active_activity"] = act_dict
         if self.agenda and not omit_active:
             data["agenda"] = [item.to_prompt_dict() for item in self.agenda]
-        if self.facts:
-            data["facts"] = dict(self.facts)
+        if self.mode_state:
+            data["mode_state"] = dict(self.mode_state)
+        merged_facts = self.all_facts()
+        if merged_facts:
+            data["facts"] = merged_facts
         if self.strategy:
             data["strategy"] = self.strategy
         upcoming = list(self.plan)[1:] if omit_active else list(self.plan)
@@ -293,7 +359,7 @@ class ContinuousState:
         label = (
             f"完成 {self.milestones_done}"
             if self.notebook.autonomous
-            else (f"完成 {self.milestones_done}/{goal.max_steps}")
+            else f"完成 {self.milestones_done}/{goal.max_steps}"
         )
         summary = f"{label}: {evidence}"
         if not self.notebook.autonomous and self.milestones_done >= goal.max_steps:

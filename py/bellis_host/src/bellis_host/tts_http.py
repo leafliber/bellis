@@ -64,8 +64,13 @@ class OpenAiPcmTtsClient:
     async def _stream(self, text: str) -> AsyncGenerator[TtsChunk]:
         voice = self.voice
         headers = _headers(self._auth())
-        body = {"input": text, "model": voice.model, "voice": voice.voice_id,
-                "response_format": "pcm", "speed": voice.speed}  # fmt: skip
+        body = {
+            "input": text,
+            "model": voice.model,
+            "voice": voice.voice_id,
+            "response_format": "pcm",
+            "speed": voice.speed,
+        }
         url = tts_api_base(self.provider.endpoint) + "/audio/speech"
         try:
             async with self._http.stream(
@@ -172,8 +177,12 @@ def make_tts_client(
     native = legacy or MinimaxConfig()
     cfg = replace(native, endpoint=provider.endpoint, **synthesis_settings(voice))
     if legacy is None or voice.timeout_s != TtsVoiceProfile.timeout_s:
-        cfg = replace(cfg, connect_timeout_s=voice.timeout_s, first_audio_timeout_s=voice.timeout_s,
-                      stall_timeout_s=voice.timeout_s)  # fmt: skip
+        cfg = replace(
+            cfg,
+            connect_timeout_s=voice.timeout_s,
+            first_audio_timeout_s=voice.timeout_s,
+            stall_timeout_s=voice.timeout_s,
+        )
     return MiniMaxTtsClient(cfg, api_key=key, telemetry=telemetry)
 
 
@@ -247,9 +256,13 @@ async def test_tts_provider(
         async with asyncio.timeout(timeout_s):
             if provider.protocol == "openai_pcm" and voice is None:
                 voices = await fetch_custom_voices(
-                    provider, explicit_key=explicit_key, env=env, cred_reader=cred_reader,
-                    transport=transport, timeout_s=timeout_s,
-                )  # fmt: skip
+                    provider,
+                    explicit_key=explicit_key,
+                    env=env,
+                    cred_reader=cred_reader,
+                    transport=transport,
+                    timeout_s=timeout_s,
+                )
                 count = len(voices)
             else:
                 cfg = MinimaxConfig()

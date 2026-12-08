@@ -51,13 +51,21 @@ FATAL_VERIFICATIONS = frozenset(
 DEFAULT_LEASE_TTL_S: Final = 2.0
 DEFAULT_RENEW_INTERVAL_S: Final = 0.5
 DEFAULT_RPC_TIMEOUT_S: Final = 2.0
-REVOKING_REASONS: Final = frozenset((
-    ReleaseReason.TAKEOVER, ReleaseReason.EMERGENCY_STOP, ReleaseReason.HOOK_LOST,
-    ReleaseReason.INJECTION_BLOCKED, ReleaseReason.LEASE_REVOKED,
-    ReleaseReason.LEASE_EXPIRED, ReleaseReason.INPUT_STOP,
-    ReleaseReason.LEASE_SOURCE_LOST, ReleaseReason.SHUTDOWN,
-    ReleaseReason.STDIN_CLOSED, ReleaseReason.CORE_CONNECTION_LOST,
-))  # fmt: skip
+REVOKING_REASONS: Final = frozenset(
+    (
+        ReleaseReason.TAKEOVER,
+        ReleaseReason.EMERGENCY_STOP,
+        ReleaseReason.HOOK_LOST,
+        ReleaseReason.INJECTION_BLOCKED,
+        ReleaseReason.LEASE_REVOKED,
+        ReleaseReason.LEASE_EXPIRED,
+        ReleaseReason.INPUT_STOP,
+        ReleaseReason.LEASE_SOURCE_LOST,
+        ReleaseReason.SHUTDOWN,
+        ReleaseReason.STDIN_CLOSED,
+        ReleaseReason.CORE_CONNECTION_LOST,
+    )
+)
 
 
 def _noop(_value: object) -> None:
@@ -358,10 +366,31 @@ class PermitServer:
 
 
 __all__ = [
-    "CaptureState", "DEFAULT_LEASE_TTL_S", "DEFAULT_RENEW_INTERVAL_S", "DEFAULT_RPC_TIMEOUT_S",
-    "Empty", "FATAL_VERIFICATIONS", "HealthParams", "HeldAxis", "HeldInput", "HeldKey",
-    "HeldMouseButton", "InputReleasedParams", "InputStopParams", "InputStopResult",
-    "LatestAudio", "LatestFrame", "LeaseRenewParams", "LeaseRevokeParams", "LeaseStatus",
-    "MouseButton", "PERMIT_ROLE", "PermitMethods", "PermitServer", "Producer",
-    "REVOKING_REASONS", "ReleaseReason", "ReleaseVerification",
-]  # fmt: skip
+    "CaptureState",
+    "DEFAULT_LEASE_TTL_S",
+    "DEFAULT_RENEW_INTERVAL_S",
+    "DEFAULT_RPC_TIMEOUT_S",
+    "Empty",
+    "FATAL_VERIFICATIONS",
+    "HealthParams",
+    "HeldAxis",
+    "HeldInput",
+    "HeldKey",
+    "HeldMouseButton",
+    "InputReleasedParams",
+    "InputStopParams",
+    "InputStopResult",
+    "LatestAudio",
+    "LatestFrame",
+    "LeaseRenewParams",
+    "LeaseRevokeParams",
+    "LeaseStatus",
+    "MouseButton",
+    "PERMIT_ROLE",
+    "PermitMethods",
+    "PermitServer",
+    "Producer",
+    "REVOKING_REASONS",
+    "ReleaseReason",
+    "ReleaseVerification",
+]

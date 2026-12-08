@@ -57,20 +57,35 @@ def _live(cfg: HostConfig, args: argparse.Namespace) -> int:
     channel_env = dict(BELLIS_CHANNEL_PATH=cred.path, BELLIS_CHANNEL_KEY=cred.encoded_key)
     obs = cfg.obs
     command = [
-        str(watchdog.find_watchdog_executable()), "--obs-url", obs.url,
-        "--stage-source", obs.stage_source, "--safe-scene", obs.safe_scene,
-        "--heartbeat-timeout-ms", str(cfg.watchdog_timeout_ms), "--exit-on-stop", "--once",
-    ]  # fmt: skip
+        str(watchdog.find_watchdog_executable()),
+        "--obs-url",
+        obs.url,
+        "--stage-source",
+        obs.stage_source,
+        "--safe-scene",
+        obs.safe_scene,
+        "--heartbeat-timeout-ms",
+        str(cfg.watchdog_timeout_ms),
+        "--exit-on-stop",
+        "--once",
+    ]
     if obs.stop_stream:
         command.append("--stop-stream")
-    options = [f"--db={cfg.db_path}", f"--console-port={cfg.console.port}",
-               f"--stage-port={cfg.stage.port}"]  # fmt: skip
+    options = [
+        f"--db={cfg.db_path}",
+        f"--console-port={cfg.console.port}",
+        f"--stage-port={cfg.stage.port}",
+    ]
     target = cfg.permit.cred_target
     options.append(f"--permit-cred={target}" if target else "--no-permit-cred")
     link_target = cfg.game_link.cred_target
     options.append(f"--link-cred={link_target}" if link_target else "--no-link-cred")
-    for flag, path in (("llm-config", cfg.llm_config_path), ("tts-config", cfg.tts_config_path),
-                       ("config", args.config), ("telemetry", cfg.telemetry_path)):  # fmt: skip
+    for flag, path in (
+        ("llm-config", cfg.llm_config_path),
+        ("tts-config", cfg.tts_config_path),
+        ("config", args.config),
+        ("telemetry", cfg.telemetry_path),
+    ):
         if path:
             options.append(f"--{flag}={path}")
     if not cfg.enable_obs:
@@ -148,13 +163,15 @@ def main(argv: list[str] | None = None) -> int:
             target = None if args.no_link_cred else args.link_cred or None
             cfg = replace(cfg, game_link=replace(cfg.game_link, cred_target=target))
         cfg = replace(
-            cfg, db_path=args.db or cfg.db_path, enable_obs=cfg.enable_obs and not args.no_obs,
+            cfg,
+            db_path=args.db or cfg.db_path,
+            enable_obs=cfg.enable_obs and not args.no_obs,
             telemetry_path=args.telemetry or cfg.telemetry_path,
             llm_config_path=args.llm_config or cfg.llm_config_path,
             tts_config_path=args.tts_config or cfg.tts_config_path,
             reset_memory_on_start=cfg.reset_memory_on_start or args.reset_memory or args.reset_all,
             reset_knowledge_on_start=cfg.reset_knowledge_on_start or args.reset_all,
-        )  # fmt: skip
+        )
         if args.console_port is not None:
             cfg = replace(cfg, console=replace(cfg.console, port=args.console_port))
         if args.stage_port is not None:

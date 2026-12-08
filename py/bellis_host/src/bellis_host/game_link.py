@@ -1,14 +1,11 @@
 """Host endpoint for goals, pacing commands and game outcomes."""
 
 import asyncio
-import json
 import os
 import secrets
 from collections import deque
 from collections.abc import Callable
 from contextlib import AsyncExitStack, suppress
-from dataclasses import dataclass
-from typing import cast
 
 from bellis_common import agent_events as ev
 from bellis_common import channel as ch
@@ -18,88 +15,29 @@ from bellis_common.llm import ResolvedRoute
 from bellis_common.permit_messages import Empty
 from bellis_common.wire_codec import ProtocolError
 
+from .game_link_types import (
+    GameLinkConfig as GameLinkConfig,
+)
+from .game_link_types import (
+    GameLinkSnapshot as GameLinkSnapshot,
+)
+from .game_link_types import (
+    parse_agenda_payload as _parse_agenda,
+)
+from .game_link_types import (
+    parse_facts_payload as _parse_facts,
+)
+from .game_link_types import (
+    sanitize_game_llm_status,
+)
 
-@dataclass(frozen=True, slots=True)
-class GameLinkConfig:
-    cred_target: str | None = None
-    rpc_timeout_s: float = 2.0
-    session_id: str | None = None
-
-    def __post_init__(self) -> None:
-        if not ev.positive_time(self.rpc_timeout_s):
-            raise ValueError("rpc_timeout_s must be finite and positive")
-        target = self.cred_target
-        if target is not None and (type(target) is not str or not target.strip() or "\0" in target):
-            raise ValueError("invalid game link credential target")
-
-
-_AGENDA_STATUSES = frozenset({"pending", "active", "done", "skipped"})
-
-
-def _parse_agenda(raw: str) -> tuple[dict[str, str], ...]:
-    if not raw or len(raw) > 4096:
-        return ()
-    out: list[dict[str, str]] = []
-    with suppress(ValueError):
-        if isinstance(items := json.loads(raw), list):
-            for entry in cast(list[object], items)[:12]:
-                if not isinstance(entry, dict):
-                    continue
-                d = cast(dict[object, object], entry)
-                aid, title = d.get("id"), d.get("title")
-                st, note = d.get("status"), d.get("note", "")
-                if (
-                    isinstance(aid, str) and isinstance(title, str)
-                    and isinstance(st, str) and st in _AGENDA_STATUSES and isinstance(note, str)
-                ):  # fmt: skip
-                    out.append(
-                        {"id": aid[:32], "title": title[:48], "status": st, "note": note[:60]}
-                    )
-    return tuple(out)
-
-
-def _parse_facts(raw: str) -> tuple[dict[str, str], ...]:
-    if not raw or len(raw) > 2048:
-        return ()
-    with suppress(ValueError):
-        if isinstance(obj := json.loads(raw), dict):
-            return tuple(
-                {"key": k[:32], "value": v[:80]}
-                for k, v in list(cast(dict[object, object], obj).items())[:8]
-                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
-            )
-    return ()
-
-
-@dataclass(frozen=True, slots=True)
-class GameLinkSnapshot:
-    connected: bool
-    game_id: str | None
-    display_name: str | None
-    active_goal_id: str | None
-    active_goal_description: str | None
-    paused: bool
-    last_outcome: str | None
-    last_outcome_detail: str | None
-    pending_decision: ev.DecisionNeeded | None
-    last_highlight: str | None
-    voice_state: str = "unknown"
-    screen_kind: str = "unknown"
-    recent_narrative: tuple[str, ...] = ()
-    phase: str = "idle"
-    current_step: int = 0
-    max_steps: int = 0
-    recent_steps: tuple[dict[str, object], ...] = ()
-    current_plan: str = ""
-    recent_milestones: tuple[str, ...] = ()
-    agenda: tuple[dict[str, str], ...] = ()
-    session_facts: tuple[dict[str, str], ...] = ()
+_DEFAULT_LINK_CONFIG = GameLinkConfig()
 
 
 class HostGameLink:
     def __init__(
         self,
-        config: GameLinkConfig = GameLinkConfig(),
+        config: GameLinkConfig = _DEFAULT_LINK_CONFIG,
         *,
         on_event: Callable[[ev.FastEvent], None] | None = None,
         on_llm_status: Callable[[dict[str, object] | None], None] | None = None,
@@ -212,48 +150,11 @@ class HostGameLink:
                 await self.push_llm_route(self._advisor_route_provider())
 
     def _receive_llm_status(self, status: dict[str, object]) -> None:
-        if not self.connected or status.get("slot") != "fast_vlm":
+        if not self.connected:
             return
-        # Only expose health fields on the console, even if the peer sends extra metadata.
-        rows = status.get("candidates")
-        if not isinstance(rows, list) or type(status.get("degraded")) is not bool:
+        safe = sanitize_game_llm_status(status)
+        if safe is None:
             return
-        fields = (
-            "model_ref", "model", "provider_id", "provider_name", "display_name", "protocol",
-            "is_primary", "in_cooldown", "cooldown_remaining_s", "consecutive_failures",
-            "cooldown_until", "last_error_code", "last_status_code", "last_success_at",
-        )  # fmt: skip
-        candidates: list[dict[str, object]] = []
-        for raw in cast(list[object], rows):
-            if not isinstance(raw, dict):
-                return
-            row = cast(dict[str, object], raw)
-            if any(isinstance(row.get(k), (dict, list)) for k in fields):
-                return
-            remaining = row.get("cooldown_remaining_s")
-            if (
-                not isinstance(row.get("model_ref"), str)
-                or type(row.get("is_primary")) is not bool
-                or not isinstance(remaining, (float, int))
-                or not 0 <= remaining <= 600
-            ):
-                return
-            candidates.append({k: row.get(k) for k in fields})
-        safe = {
-            k: status.get(k)
-            for k in (
-                "slot",
-                "primary_ref",
-                "primary_issue",
-                "active_ref",
-                "cooldown_s",
-                "failure_threshold",
-                "degraded",
-            )  # fmt: skip
-        }
-        if any(isinstance(v, (dict, list)) for v in safe.values()):
-            return
-        safe["candidates"] = candidates
         self.llm_status = safe
         if self._on_llm_status:
             self._on_llm_status(safe)
@@ -466,14 +367,28 @@ class HostGameLink:
         elif isinstance(event, ev.ControlReleased):
             detail = f"{event.reason.value} ({event.verification.value})"
         return GameLinkSnapshot(
-            self.connected, hello and hello.game_id, hello and hello.display_name,
-            goal and goal.goal_id, goal and goal.description, self._paused,
-            event and event.TAG, detail, self._pending_decision, self._last_highlight,
-            self._voice_state, self._screen_kind, tuple(self._narrative),
-            self._phase, self._current_step, self._max_steps, tuple(self._recent_steps),
-            self._current_plan, tuple(self._recent_milestones),
-            self._agenda, self._session_facts,
-        )  # fmt: skip
+            self.connected,
+            hello and hello.game_id,
+            hello and hello.display_name,
+            goal and goal.goal_id,
+            goal and goal.description,
+            self._paused,
+            event and event.TAG,
+            detail,
+            self._pending_decision,
+            self._last_highlight,
+            self._voice_state,
+            self._screen_kind,
+            tuple(self._narrative),
+            self._phase,
+            self._current_step,
+            self._max_steps,
+            tuple(self._recent_steps),
+            self._current_plan,
+            tuple(self._recent_milestones),
+            self._agenda,
+            self._session_facts,
+        )
 
     def _unpublish(self, target: str) -> None:
         with suppress(cred.CredError):

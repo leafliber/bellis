@@ -152,8 +152,10 @@ def test_dead_points_match_screen_radius_and_evict_least_recent() -> None:
     a, b = bytes([80]), bytes([200])
     guards.mark_dead(a, 0.2, 0.3, "a", reason="first")
     guards.mark_dead(b, 0.2, 0.3, "b", reason="first")
-    refreshed = guards.mark_dead(bytes([81]), 0.21, 0.32, "a", reason="again")
-    assert refreshed.failures == 2 and guards.find_dead_click(a, 0.21, 0.32) == refreshed
+    refreshed = guards.mark_dead(bytes([81]), 0.208, 0.31, "a", reason="again")
+    assert refreshed.failures == 2 and guards.find_dead_click(a, 0.208, 0.31) == refreshed
+    # Adjacent buttons >= 0.022 away (~42px on 1080p) must not be collateral-banned.
+    assert guards.find_dead_click(a, 0.21, 0.32) is None
     assert guards.find_dead_click(a, 0.23, 0.33) is None
     guards.mark_dead(a, 0.7, 0.3, "c", reason="other")
     assert not guards.dead_points_for(b)
