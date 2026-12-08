@@ -31,6 +31,9 @@ from .executor import ExecutionConfig as ExecutionConfig
 from .executor import ExecutionOutcome as ExecutionOutcome
 from .executor import ExecutionStatus as ExecutionStatus
 from .executor import FrameReader as FrameReader
+from .micro_skills import TutorialPageObservation as TutorialPageObservation
+from .micro_skills import find_help_button_box as find_help_button_box
+from .micro_skills import inspect_tutorial_modal as inspect_tutorial_modal
 from .micro_skills import is_repeatable_target as is_repeatable_target
 from .micro_skills import project_dead_points_to_crop as project_dead_points_to_crop
 from .micro_skills import project_markers_to_crop as project_markers_to_crop

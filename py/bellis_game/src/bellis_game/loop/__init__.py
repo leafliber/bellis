@@ -17,14 +17,17 @@ from .events import (
     LoopControl,
     LoopCore,
     LoopOutcome,
+    ModeChanged,
     SceneObserved,
     StepProgress,
     VisionModel,
     build_system_prompt,
     build_user_prompt,
 )
+from .mode_router import ModeRouter
 from .notebook import decompose_activity_steps
 from .session import GameSession, GameSessionConfig
+from .takeover import TakeoverObserver, TakeoverSummary
 from .troubleshooter import Troubleshooter, TroubleshootPlan
 
 __all__ = [
@@ -48,9 +51,13 @@ __all__ = [
     "LoopControl",
     "LoopCore",
     "LoopOutcome",
+    "ModeChanged",
+    "ModeRouter",
     "SceneObserved",
     "SessionNotebook",
     "StepProgress",
+    "TakeoverObserver",
+    "TakeoverSummary",
     "TroubleshootPlan",
     "Troubleshooter",
     "VisionModel",

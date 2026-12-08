@@ -343,6 +343,21 @@ class StepProgress(TaggedModel):
                 raise ProtocolError("expected string step progress field")
 
 
+@dataclass(frozen=True, slots=True)
+class ModeChanged(TaggedModel):
+    TAG = "mode_changed"
+    goal_id: str
+    mode_id: str = ""
+    mode_title: str = ""
+    screen_anchor: str = ""
+
+    def __post_init__(self) -> None:
+        _text(self.goal_id)
+        for value in (self.mode_id, self.mode_title, self.screen_anchor):
+            if not isinstance(value, str) or len(value) > 120:  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ProtocolError("invalid mode_changed string field")
+
+
 type SlowCommand = GoalSet | GoalCancel | PacingPause | PacingResume | DecisionResolved | HintUpdate
 type LoopOutcome = GoalCompleted | GoalStuck | ControlReleased
 type FastEvent = (
@@ -352,6 +367,7 @@ type FastEvent = (
     | GameVoiceChanged
     | SceneObserved
     | StepProgress
+    | ModeChanged
 )
 
 
@@ -389,6 +405,7 @@ def parse_fast_event(raw: object) -> FastEvent:
             GameVoiceChanged,
             SceneObserved,
             StepProgress,
+            ModeChanged,
         ),
         "game.event",
     )

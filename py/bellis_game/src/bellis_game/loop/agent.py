@@ -19,12 +19,14 @@ from bellis_common.telemetry import JsonlTelemetry, new_trace_id
 
 import bellis_game.perception as vision
 import bellis_game.skills as skills
+from bellis_game.io import RingFrame
 from bellis_game.io.protocol import Producer
 
 from . import advisor as adv
 from . import driver, events, step_runner
 from . import guards as loop_guards
 from .events import ControlReleased, GoalCompleted, GoalSet, GoalStuck, LoopOutcome
+from .mode_router import ModeRouter
 from .troubleshooter import Troubleshooter
 
 
@@ -47,6 +49,7 @@ class FastLoop:
         ocr: vision.OcrEngine | None = None,
         guards: loop_guards.SessionGuards | None = None,
         troubleshooter: Troubleshooter | None = None,
+        mode_router: ModeRouter | None = None,
         on_step: Callable[[events.ActionRecord], None] | None = None,
         on_event: Callable[[events.DecisionEvent], None] | None = None,
         on_progress: Callable[[events.StepProgress], None] | None = None,
@@ -76,6 +79,7 @@ class FastLoop:
             on_step=on_step,
             on_event=on_event,
             on_progress=on_progress,
+            mode_router=mode_router,
         )
         self._per_milestone_steps = max(4, per_milestone_steps)
         self._max_consecutive_stuck = max(1, max_consecutive_stuck)
@@ -88,6 +92,14 @@ class FastLoop:
     @property
     def notebook(self) -> adv.SessionNotebook | None:
         return self._notebook
+
+    @property
+    def mode_router(self) -> ModeRouter:
+        return self._ctx.mode_router
+
+    @property
+    def last_captured_frame(self) -> RingFrame | None:
+        return self._ctx.last_frame_obj
 
     def update_hints(self, hints: Sequence[str] = (), avoid: Sequence[str] = ()) -> bool:
         if self._notebook is None:
@@ -267,7 +279,13 @@ class FastLoop:
             return None
         if (frame := await step_runner.fresh_frame(self._ctx.frames, self._ctx.config)) is None:
             return None
+        self._ctx.last_frame_obj = frame
         self._ctx.last_frame, adv_sig = frame.frame_number, vision.frame_signature(frame)
+        if self._ctx.ocr is not None:
+            headers = await asyncio.to_thread(vision.extract_header_anchors, self._ctx.ocr, frame)
+            if headers:
+                m_changed = self._ctx.mode_router.observe_texts(headers, cont.notebook)
+                self._ctx.emit_mode_if_changed(goal.goal_id, m_changed)
         adv_prog = partial(self._ctx.progress, goal, cont.milestones_done, "advising")
         adv_prog(action="advisor", summary=f"会诊（{trigger}）")
         in_story = is_story_screen(self._ctx.last_screen_kind)
@@ -297,6 +315,7 @@ class FastLoop:
             search_allowed=not in_story,
             query_sanitizer=lambda q: sanitize_mechanic_search_query(q, in_story=in_story),
             snippet_scrubber=scrub_search_snippets,
+            mode_prompt=self._ctx.mode_router.mode_prompt,
         )
         if (result := await control.until_pause(coro)) is None:
             return None

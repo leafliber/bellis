@@ -23,6 +23,8 @@ from .advisor import SearchClient, SessionNotebook
 from .agent import FastLoop
 from .events import ActionRecord, LoopConfig, LoopControl, LoopCore, VisionModel, VoiceMonitor
 from .guards import SessionGuards
+from .mode_router import ModeRouter
+from .takeover import TakeoverObserver
 
 
 def _observe[**P](callback: Callable[P, None] | None, *args: P.args, **kwargs: P.kwargs) -> None:
@@ -105,6 +107,8 @@ class GameSession:
         self._on_connected, self._on_command, self._on_event = on_connected, on_command, on_event
         self._generation = 0
         self._guards = SessionGuards()
+        self._mode_router = ModeRouter(profile.mode_cards)
+        self._takeover = TakeoverObserver(frames, ocr)
         self._saved_notebook: tuple[str, SessionNotebook] | None = None
         self._executor: ActionExecutor | None = None
         self._loop: FastLoop | None = None
@@ -266,6 +270,7 @@ class GameSession:
         self._peer = self._goals = None
         self._hello_done = self._paused = False
         self._saved_notebook = None
+        self._mode_router = ModeRouter(self._profile.mode_cards)
         if self._control:
             self._control.cancel("host_disconnected")
 
@@ -349,6 +354,11 @@ class GameSession:
             ):
                 resumed_nb = self._saved_notebook[1]
             self._saved_notebook = None
+            if (takeover_summary := await self._takeover.finish()) is not None and cmd.continuous:
+                if resumed_nb is None:
+                    agenda = self._profile.agenda if cmd.autonomous else ()
+                    resumed_nb = SessionNotebook.from_goal(cmd, agenda=agenda)
+                TakeoverObserver.apply_to_notebook(takeover_summary, resumed_nb)
             loop = FastLoop(
                 self._core,
                 self._frames,
@@ -364,6 +374,7 @@ class GameSession:
                 voice=self._voice,
                 ocr=self._ocr,
                 guards=self._guards,
+                mode_router=self._mode_router,
                 on_step=lambda record: _observe(self._on_step, record),
                 on_event=self._emit_event,
                 on_progress=self._send_event,
@@ -405,6 +416,14 @@ class GameSession:
             ReleaseReason.FOCUS_LOST,
             ReleaseReason.FRAME_STALE,
         )
+        if isinstance(outcome, ev.ControlReleased) and outcome.reason == ReleaseReason.TAKEOVER:
+            nb = loop.notebook
+            self._takeover.start(
+                loop.last_captured_frame,
+                mode_id=self._mode_router.active_mode_id,
+                screen_anchor=self._mode_router.screen_anchor,
+                stuck_milestone=nb.active_milestone() if nb is not None else goal.description,
+            )
         if goal.continuous and recoverable_release and loop.notebook is not None:
             self._saved_notebook = (goal.description.strip(), loop.notebook)
         else:
@@ -423,6 +442,7 @@ class GameSession:
     async def close(self) -> None:
         self._closed = True
         self._stop_event.set()
+        await self._takeover.close()
         if self._connecting:
             self._connecting.cancel()
         if self._control:

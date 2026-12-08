@@ -13,6 +13,7 @@ from bellis_common.llm import LlmConfigError, checked_llm_base_url
 from bellis_game.io.protocol import InputPolicy, NormRect, WindowTargetParams
 
 from .frame import valid_norm_rect
+from .mode_card import ModeCard, ModeCardError, load_mode_cards
 
 
 class ProfileError(ValueError):
@@ -67,6 +68,7 @@ class GameProfile:
     hold_key_names: frozenset[str] = frozenset()
     controls_hint: str = ""
     agenda: tuple[AgendaActivity, ...] = ()
+    mode_cards: tuple[ModeCard, ...] = ()
 
     def scan_code_for(self, key_name: str) -> int | None:
         return self.key_scan_codes.get(key_name.casefold())
@@ -235,8 +237,10 @@ def load_game_profile(path: Path | str) -> GameProfile:
         display = _table(root["display"], "expected_width expected_height")
         codes, hold_names, controls_hint, policy = _policy(root["input"])
         agenda = _agenda(root["agenda"]) if "agenda" in root else ()
+        game_id = _text(root["game_id"])
+        mode_cards = load_mode_cards(path, game_id)
         return GameProfile(
-            _text(root["game_id"]),
+            game_id,
             _text(root["display_name"]),
             window,
             _int(display["expected_width"]),
@@ -247,7 +251,10 @@ def load_game_profile(path: Path | str) -> GameProfile:
             hold_names,
             controls_hint,
             agenda,
+            mode_cards,
         )
+    except ModeCardError as exc:
+        raise ProfileError(str(exc)) from exc
     except ProfileError:
         raise
     except (ValueError, OSError, OverflowError) as exc:

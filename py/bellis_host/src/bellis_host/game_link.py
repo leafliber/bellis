@@ -72,6 +72,7 @@ class HostGameLink:
         self._recent_milestones: deque[str] = deque(maxlen=6)
         self._agenda: tuple[dict[str, str], ...] = ()
         self._session_facts: tuple[dict[str, str], ...] = ()
+        self._active_mode = ""
         self._progress_goal: ev.GoalSet | None = None
         self.last_event: ev.FastEvent | None = None
         self._paused = self._closed = False
@@ -284,6 +285,8 @@ class HostGameLink:
                 line = event.dialogue_line.strip()[:200]
                 if line and (not self._narrative or self._narrative[-1] != line):
                     self._narrative.append(line)
+            elif isinstance(event, ev.ModeChanged):
+                self._active_mode = event.mode_id
             else:
                 self._last_highlight = event.summary
         if self._on_event:
@@ -304,6 +307,7 @@ class HostGameLink:
         self._recent_milestones.clear()
         self._agenda = ()
         self._session_facts = ()
+        self._active_mode = ""
         self._progress_goal = None
         self._paused = False
         self.llm_status = self.synced_route = None
@@ -388,6 +392,7 @@ class HostGameLink:
             tuple(self._recent_milestones),
             self._agenda,
             self._session_facts,
+            self._active_mode,
         )
 
     def _unpublish(self, target: str) -> None:

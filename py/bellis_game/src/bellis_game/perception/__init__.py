@@ -17,6 +17,7 @@ from .frame import (
     roi_signature,
     signature_distance,
 )
+from .mode_card import ModeCard, ModeCardError, load_mode_cards, parse_mode_card
 from .ocr import (
     CHOICE_ROI,
     DIALOGUE_ROI,
@@ -99,6 +100,8 @@ __all__ = [
     "FrameMarker",
     "FrameTransform",
     "GameProfile",
+    "ModeCard",
+    "ModeCardError",
     "OcrBox",
     "OcrEngine",
     "OcrModelPaths",
@@ -138,7 +141,9 @@ __all__ = [
     "load_default_ocr_engine",
     "load_default_vad_model",
     "load_game_profile",
+    "load_mode_cards",
     "norm_rect_to_pixels",
+    "parse_mode_card",
     "parse_strict_json_object",
     "resolve_vlm_api_key",
     "ring_frame_to_rgb",

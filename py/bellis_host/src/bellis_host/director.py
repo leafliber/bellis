@@ -14,6 +14,7 @@ from bellis_common.agent_events import (
     FastEvent,
     GameVoiceChanged,
     HighlightObserved,
+    ModeChanged,
     SceneObserved,
     StepProgress,
 )
@@ -100,7 +101,7 @@ class SlowDirector:
             if event.state != "busy":
                 self._wake_if_live()
             return True
-        if isinstance(event, SceneObserved):
+        if isinstance(event, SceneObserved | ModeChanged):
             return True
         is_adv = dllm.is_advising_event(event)
         is_comm = self._is_commentary_event(event)

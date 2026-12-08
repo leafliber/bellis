@@ -21,6 +21,7 @@ from . import advisor as adv
 from . import events, step_runner
 from . import guards as loop_guards
 from .events import ControlReleased, GoalCompleted, GoalSet, GoalStuck, LoopOutcome
+from .mode_router import ModeRouter
 from .troubleshooter import Troubleshooter
 
 type ReadyStep = tuple[RingFrame, bytes, vision.FrameTransform, skills.AgentDecision, bool, bool]
@@ -59,6 +60,7 @@ class StepContext:
         on_step: Callable[[events.ActionRecord], None] | None,
         on_event: Callable[[events.DecisionEvent], None] | None,
         on_progress: Callable[[events.StepProgress], None] | None,
+        mode_router: ModeRouter | None = None,
     ) -> None:
         self.vlm = vlm
         self.profile = profile
@@ -73,6 +75,9 @@ class StepContext:
         self.on_step = on_step
         self.on_event = on_event
         self.on_progress = on_progress
+        self.mode_router = (
+            mode_router if mode_router is not None else ModeRouter(profile.mode_cards)
+        )
         self.pending: loop_guards.PendingInput | None = None
         self.pending_rescue: PendingRescue | None = None
         self.story_buffer: deque[str] = deque(maxlen=30)
@@ -81,7 +86,19 @@ class StepContext:
         self.fast_diag_repeats = 0
         self.steps = 0
         self.last_frame: int | None = None
+        self.last_frame_obj: RingFrame | None = None
         self.trace_id = ""
+
+    def emit_mode_if_changed(self, goal_id: str, changed: bool) -> None:
+        if changed and self.on_event is not None:
+            self.on_event(
+                events.ModeChanged(
+                    goal_id,
+                    self.mode_router.active_mode_id,
+                    self.mode_router.active_mode_title,
+                    self.mode_router.screen_anchor,
+                )
+            )
 
     def progress(self, goal: GoalSet, step: int, phase: str, **kw: str) -> None:
         events.emit_progress(self.on_progress, goal, step, phase, **kw)
@@ -139,15 +156,44 @@ async def acquire_step(
 
     pre_frame: RingFrame | None = None
     extra_story_ctx: dict[str, object] | None = None
-    if ctx.ocr is not None and "space" in ctx.profile.key_scan_codes:
+    if ctx.ocr is not None:
         pre_frame = await control.until_pause(step_runner.stable_frame(ctx.frames, ctx.config))
         if control.paused:
             ctx.steps = step - 1
             return None
         if pre_frame is None:
             return ctx.stuck(goal, "no_fresh_frame", "no fresh capture")
+        ctx.last_frame_obj = pre_frame
+        headers = await asyncio.to_thread(vision.extract_header_anchors, ctx.ocr, pre_frame)
+        if headers:
+            h_changed = ctx.mode_router.observe_texts(headers, notebook)
+            ctx.emit_mode_if_changed(goal.goal_id, h_changed)
         diag, extra_story_ctx = await _scan_dialogue(ctx, pre_frame)
-        if diag is not None and not diag.is_tutorial and not diag.choices and diag.line:
+        if diag is not None and diag.is_tutorial:
+            t_changed, tut_dec = await asyncio.to_thread(
+                ctx.mode_router.harvest_tutorial_frame,
+                ctx.ocr,
+                pre_frame,
+                notebook,
+                allow_esc="esc" in ctx.profile.key_scan_codes,
+            )
+            ctx.emit_mode_if_changed(goal.goal_id, t_changed)
+            if tut_dec is not None:
+                ctx.steps, ctx.last_frame = step, pre_frame.frame_number
+                return (
+                    pre_frame,
+                    vision.frame_signature(pre_frame),
+                    vision.FrameTransform.full_frame(pre_frame),
+                    tut_dec,
+                    False,
+                    True,
+                )
+        elif (
+            diag is not None
+            and not diag.choices
+            and diag.line
+            and "space" in ctx.profile.key_scan_codes
+        ):
             line = diag.formatted_line
             if line == ctx.fast_diag_line:
                 ctx.fast_diag_repeats += 1
@@ -175,8 +221,13 @@ async def acquire_step(
     ctx.progress(prompt_goal, prompt_step, "thinking")
 
     def mark_frame(f: RingFrame) -> None:
-        ctx.steps, ctx.last_frame = step, f.frame_number
+        ctx.steps, ctx.last_frame, ctx.last_frame_obj = step, f.frame_number, f
 
+    eff_system = (
+        events.build_system_prompt(ctx.profile, mode_prompt=mp)
+        if (mp := ctx.mode_router.mode_prompt)
+        else system
+    )
     session_ctx = notebook.to_prompt_dict(omit_active=True) if notebook else None
     if extra_story_ctx is not None:
         session_ctx = {**(session_ctx or {}), **extra_story_ctx}
@@ -190,7 +241,7 @@ async def acquire_step(
         prompt_goal,
         step_index=prompt_step,
         history=list(history),
-        system_prompt=system,
+        system_prompt=eff_system,
         on_frame=mark_frame,
         session_context=session_ctx,
         trace_id=ctx.trace_id,
@@ -271,7 +322,11 @@ async def run_single_step(
             return StepTurnOutcome("terminal", outcome=acquired)
 
         frame, sig, transform, decision, is_rescue, is_fast_path = acquired
+        ctx.last_frame_obj = frame
         number = frame.frame_number
+        if not is_fast_path and decision.observation:
+            obs_changed = ctx.mode_router.observe_texts((decision.observation,), notebook)
+            ctx.emit_mode_if_changed(gid, obs_changed)
         if decision.screen_kind:
             ctx.last_screen_kind = decision.screen_kind
         if decision.dialogue_line and (
@@ -350,7 +405,7 @@ async def run_single_step(
                 deadline=deadline,
                 attrs=attrs,
                 on_progress=partial(ctx.progress, prompt_goal, prompt_step),
-                repeatable_keywords=repeatable_keywords,
+                repeatable_keywords=repeatable_keywords or ctx.mode_router.repeatable_keywords,
                 ocr=ctx.ocr,
             )
             if r.kind == "abort":

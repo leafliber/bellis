@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from bellis_game.io.protocol import NormRect
-from bellis_game.perception import FrameMarker
+from bellis_game.perception import FrameMarker, OcrBox, OcrSnapshot
 
-from .proposals import AgentDecision, ClickProposal, DragProposal, ScrollProposal
+from .proposals import (
+    AgentDecision,
+    ClickProposal,
+    DragProposal,
+    InputProposal,
+    KeyProposal,
+    ScrollProposal,
+)
 
 _REPEATABLE_TARGET_RE = re.compile(
     r"(?:[+＋]|(?<!\w)-(?!\w)|－|增加|减少|加号|减号|次数|购买|买经验|刷新|升级|强化|合成"
@@ -127,3 +134,117 @@ def unproject_decision_from_crop(decision: AgentDecision, crop: NormRect) -> Age
         tx, ty = _from_crop(prop.to_nx, prop.to_ny, crop)
         return replace(decision, proposal=replace(prop, from_nx=fx, from_ny=fy, to_nx=tx, to_ny=ty))
     return decision
+
+
+_TUTORIAL_TITLE_RE = re.compile(
+    r"(?:教学|教程|玩法说明|规则说明|操作说明|指南说明|机制说明|词条说明|tutorial|how\s+to\s+play)",
+    re.I,
+)
+_PAGE_COUNTER_RE = re.compile(r"(?:第\s*)?(\d{1,2})\s*/\s*(\d{1,2})(?:\s*页)?")
+_NEXT_PAGE_BTN_RE = re.compile(r"^(?:下一页|下一步|继续阅读|next(?:\s*page)?|＞|>|→)$", re.I)
+_CLOSE_TUTORIAL_BTN_RE = re.compile(
+    r"(?:点击空白处关闭|知道了|我知道了|完成教学|完成|确认|关闭|开始体验|got\s+it|close)",
+    re.I,
+)
+_HELP_ICON_RE = re.compile(r"^(?:\?|？|玩法说明|规则说明|说明|帮助)$", re.I)
+
+
+@dataclass(frozen=True, slots=True)
+class TutorialPageObservation:
+    title: str
+    page_index: int | None
+    page_total: int | None
+    rule_summary: str
+    next_proposal: InputProposal
+    page_key: str
+
+
+def find_help_button_box(snap: OcrSnapshot) -> OcrBox | None:
+    """Locate a top-bar '?' or '玩法说明' help button from an OCR snapshot."""
+    for box in snap.boxes:
+        text = box.text.strip()
+        if box.top <= 0.25 and _HELP_ICON_RE.match(text) is not None:
+            return box
+    return None
+
+
+def inspect_tutorial_modal(
+    snap: OcrSnapshot, *, allow_esc: bool = True
+) -> TutorialPageObservation | None:
+    """Parse an in-game multi-page tutorial/help modal and synthesize a page-turn or close step."""
+    if not snap.boxes:
+        return None
+    full = snap.full_text
+    has_title = _TUTORIAL_TITLE_RE.search(full) is not None
+    page_match = _PAGE_COUNTER_RE.search(full)
+    page_idx: int | None = None
+    page_tot: int | None = None
+    if page_match is not None:
+        idx_val, tot_val = int(page_match.group(1)), int(page_match.group(2))
+        if 1 <= idx_val <= tot_val <= 20:
+            page_idx, page_tot = idx_val, tot_val
+
+    next_box: OcrBox | None = None
+    close_box: OcrBox | None = None
+    title = ""
+    body_parts: list[str] = []
+
+    for box in snap.boxes:
+        text = " ".join(box.text.split()).strip()
+        if not text:
+            continue
+        if next_box is None and _NEXT_PAGE_BTN_RE.match(text) is not None:
+            next_box = box
+            continue
+        if (
+            close_box is None
+            and _CLOSE_TUTORIAL_BTN_RE.search(text) is not None
+            and len(text) <= 14
+        ):
+            close_box = box
+            continue
+        if _PAGE_COUNTER_RE.fullmatch(text) is not None:
+            continue
+        if not title and _TUTORIAL_TITLE_RE.search(text) is not None and len(text) <= 28:
+            title = _PAGE_COUNTER_RE.sub("", text).strip(" -·:：")
+            continue
+        body_parts.append(text)
+
+    if not has_title and not (
+        page_idx is not None and (next_box is not None or close_box is not None)
+    ):
+        return None
+
+    eff_title = (title or "玩法教学")[:32]
+    rule_summary = "；".join(body_parts)[:180].strip() or eff_title
+    more_pages = page_idx is not None and page_tot is not None and page_idx < page_tot
+
+    if next_box is not None and (page_idx is None or more_pages):
+        cx, cy = next_box.center
+        proposal: InputProposal = ClickProposal(
+            cx, cy, f"教学翻页: {next_box.text.strip()[:16]}", "翻阅下一页玩法说明"
+        )
+    elif more_pages:
+        proposal = ClickProposal(
+            0.86, 0.52, f"教学翻页箭头 ({page_idx}/{page_tot})", "翻阅下一页玩法说明"
+        )
+    elif close_box is not None:
+        cx, cy = close_box.center
+        proposal = ClickProposal(
+            cx, cy, f"读完关闭教学: {close_box.text.strip()[:16]}", "读完教学规则后关闭弹窗"
+        )
+    elif allow_esc:
+        proposal = KeyProposal("esc", "tutorial_read_complete", "读完教学规则后关闭弹窗")
+    else:
+        proposal = ClickProposal(0.50, 0.88, "点击空白处关闭已读教学", "读完教学规则后关闭弹窗")
+
+    page_tag = f"{page_idx}/{page_tot}" if page_idx is not None and page_tot is not None else "1/1"
+    page_key = f"{eff_title}:{page_tag}:{rule_summary[:32]}"
+    return TutorialPageObservation(
+        title=eff_title,
+        page_index=page_idx,
+        page_total=page_tot,
+        rule_summary=rule_summary,
+        next_proposal=proposal,
+        page_key=page_key,
+    )

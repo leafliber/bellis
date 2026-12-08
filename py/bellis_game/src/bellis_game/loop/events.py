@@ -20,6 +20,7 @@ from bellis_common.agent_events import (
     GoalStuck,
     HighlightObserved,
     LoopOutcome,
+    ModeChanged,
     SceneObserved,
     StepProgress,
     positive_count,
@@ -63,6 +64,7 @@ __all__ = [
     "LoopControl",
     "LoopCore",
     "LoopOutcome",
+    "ModeChanged",
     "SceneObserved",
     "SceneUpdates",
     "StepProgress",
@@ -234,7 +236,7 @@ class LoopControl:
             await asyncio.gather(idle, paused, cancelled, return_exceptions=True)
 
 
-type DecisionEvent = DecisionNeeded | HighlightObserved | SceneObserved
+type DecisionEvent = DecisionNeeded | HighlightObserved | SceneObserved | ModeChanged
 
 
 class SceneUpdates:
