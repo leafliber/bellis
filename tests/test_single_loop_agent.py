@@ -593,10 +593,17 @@ async def test_continuous_waits_checkpoint_reset_and_advisor_no_timeout_retry() 
         {"observation": "victory", "status": "done", "evidence": "战斗结束"},
     )
     loop_w = FastLoop(
-        s_wait, s_wait.frames, s_wait.model, s_wait.executor, PROFILE, PRODUCER,
-        advisor=adv_wait, config=replace(CONFIG, max_frame_age_s=10.0),
-        per_milestone_steps=4, max_consecutive_stuck=1,
-    )  # fmt: skip
+        s_wait,
+        s_wait.frames,
+        s_wait.model,
+        s_wait.executor,
+        PROFILE,
+        PRODUCER,
+        advisor=adv_wait,
+        config=replace(CONFIG, max_frame_age_s=10.0),
+        per_milestone_steps=4,
+        max_consecutive_stuck=1,
+    )
     out_w = await loop_w.run_goal(
         ev.GoalSet("wait-1", "刷副本", max_steps=6, timeout_s=30.0, continuous=True),
         control=LoopControl(),
@@ -623,9 +630,17 @@ async def test_continuous_waits_checkpoint_reset_and_advisor_no_timeout_retry() 
         {"observation": "done", "status": "done", "evidence": "全部完成"},
     )
     loop_p = FastLoop(
-        s_prog, s_prog.frames, s_prog.model, s_prog.executor, PROFILE, PRODUCER,
-        advisor=adv_prog, config=CONFIG, per_milestone_steps=4, max_consecutive_stuck=1,
-    )  # fmt: skip
+        s_prog,
+        s_prog.frames,
+        s_prog.model,
+        s_prog.executor,
+        PROFILE,
+        PRODUCER,
+        advisor=adv_prog,
+        config=CONFIG,
+        per_milestone_steps=4,
+        max_consecutive_stuck=1,
+    )
     out_p = await loop_p.run_goal(
         ev.GoalSet("prog-1", "多阶段推进", max_steps=6, timeout_s=30.0, continuous=True),
         control=LoopControl(),
@@ -639,9 +654,15 @@ async def test_continuous_waits_checkpoint_reset_and_advisor_no_timeout_retry() 
     s_to = Session(DONE)
     adv_to = FakeAdvisor(VlmError("timeout", "slow cloud"))
     loop_to = FastLoop(
-        s_to, s_to.frames, s_to.model, s_to.executor, PROFILE, PRODUCER,
-        advisor=adv_to, config=CONFIG,
-    )  # fmt: skip
+        s_to,
+        s_to.frames,
+        s_to.model,
+        s_to.executor,
+        PROFILE,
+        PRODUCER,
+        advisor=adv_to,
+        config=CONFIG,
+    )
     out_to = await loop_to.run_goal(
         ev.GoalSet("to-1", "单步", max_steps=1, timeout_s=30.0, continuous=True),
         control=LoopControl(),
@@ -703,9 +724,17 @@ async def test_autonomous_agenda_facts_skip_isolation_and_host_sync(tmp_path: Pa
     )
     prog: list[ev.StepProgress] = []
     loop = FastLoop(
-        s_auto, s_auto.frames, s_auto.model, s_auto.executor, prof, PRODUCER,
-        advisor=adv, config=CONFIG, max_consecutive_stuck=1, on_progress=prog.append,
-    )  # fmt: skip
+        s_auto,
+        s_auto.frames,
+        s_auto.model,
+        s_auto.executor,
+        prof,
+        PRODUCER,
+        advisor=adv,
+        config=CONFIG,
+        max_consecutive_stuck=1,
+        on_progress=prog.append,
+    )
     # Inject one extra DONE for the reactivated repeatable quest round before advisor stops.
     s_auto.model.answers.append(DONE)
     out = await loop.run_goal(goal, control=LoopControl())

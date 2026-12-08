@@ -417,14 +417,17 @@ async def test_pause_preserves_active_time_and_history() -> None:
         assert resumed["step"] == 2 and resumed["history"][0]["action"] == "wait"
 
 
-@pytest.mark.parametrize(("generation", "verification"), [
-    (1, rpc.ReleaseVerification.VERIFIED),
-    (2, rpc.ReleaseVerification.VERIFIED),
-    (None, rpc.ReleaseVerification.VERIFIED),
-    (1, rpc.ReleaseVerification.UP_FAILED),
-    (1, rpc.ReleaseVerification.RESIDUAL),
-    (1, rpc.ReleaseVerification.UNAVAILABLE),
-])  # fmt: skip
+@pytest.mark.parametrize(
+    ("generation", "verification"),
+    [
+        (1, rpc.ReleaseVerification.VERIFIED),
+        (2, rpc.ReleaseVerification.VERIFIED),
+        (None, rpc.ReleaseVerification.VERIFIED),
+        (1, rpc.ReleaseVerification.UP_FAILED),
+        (1, rpc.ReleaseVerification.RESIDUAL),
+        (1, rpc.ReleaseVerification.UNAVAILABLE),
+    ],
+)
 async def test_revocation_after_resume(
     generation: int | None,
     verification: rpc.ReleaseVerification,
@@ -468,10 +471,18 @@ async def test_session_accepts_next_goal_after_loop_error(monkeypatch: pytest.Mo
         assert core.revoked == [1, 2]
 
 
-@pytest.mark.parametrize("release", [
-    RELEASE, replace(RELEASE, reason=rpc.ReleaseReason.GENERATION_REVOKED,
-                     verification=rpc.ReleaseVerification.RESIDUAL), None,
-])  # fmt: skip
+@pytest.mark.parametrize(
+    "release",
+    [
+        RELEASE,
+        replace(
+            RELEASE,
+            reason=rpc.ReleaseReason.GENERATION_REVOKED,
+            verification=rpc.ReleaseVerification.RESIDUAL,
+        ),
+        None,
+    ],
+)
 async def test_interrupt_sticky_pause(release: rpc.InputReleasedParams | None) -> None:
     model = Model((DONE,))
     async with running(model) as (link, core, events):

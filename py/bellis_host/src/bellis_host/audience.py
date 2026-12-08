@@ -66,6 +66,17 @@ class DanmakuCandidate:
     count: int
     spoiler_risk: bool = False
 
+    def to_prompt_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "candidate_id": self.candidate_id,
+            "viewer_name": self.viewer_name,
+            "text": self.text,
+            "count": self.count,
+        }
+        if self.spoiler_risk:
+            payload["spoiler_risk"] = True
+        return payload
+
 
 @dataclass(frozen=True)
 class VoteSnapshot:

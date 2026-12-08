@@ -63,20 +63,47 @@ def test_parse_game_directives() -> None:
     ) == (ev.GoalCancel("a", "changed"))
 
 
-@pytest.mark.parametrize("raw", [
-    None, [], {}, {"command": []}, {"command": "unknown"}, {"command": "set_goal"},
-    dict(GOAL, description=" "), dict(GOAL, goal_id=None), dict(GOAL, goal_id=""),
-    dict(GOAL, extra=True), dict(GOAL, type="goal_set"), dict(GOAL, max_steps=True),
-    dict(GOAL, max_steps=1.5), dict(GOAL, max_steps=0), dict(GOAL, max_steps=21),
-    dict(GOAL, timeout_s=True), dict(GOAL, timeout_s="10"), dict(GOAL, timeout_s=4.99),
-    dict(GOAL, timeout_s=181), dict(GOAL, timeout_s=float("nan")),
-    dict(GOAL, timeout_s=float("inf")), dict(GOAL, timeout_s=10**400),
-    {"command": "cancel_goal", "goal_id": False}, {"command": "pause_pacing", "reason": 4},
-    {"command": "resume_pacing", "goal_id": None},
-    {"command": "resolve_decision", "chosen_index": 1},
-    *(dict(command="resolve_decision", goal_id="a", decision_id="d", chosen_option="B",
-           chosen_index=i) for i in (True, -1, 4, 0.5)),
-])  # fmt: skip
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        [],
+        {},
+        {"command": []},
+        {"command": "unknown"},
+        {"command": "set_goal"},
+        dict(GOAL, description=" "),
+        dict(GOAL, goal_id=None),
+        dict(GOAL, goal_id=""),
+        dict(GOAL, extra=True),
+        dict(GOAL, type="goal_set"),
+        dict(GOAL, max_steps=True),
+        dict(GOAL, max_steps=1.5),
+        dict(GOAL, max_steps=0),
+        dict(GOAL, max_steps=21),
+        dict(GOAL, timeout_s=True),
+        dict(GOAL, timeout_s="10"),
+        dict(GOAL, timeout_s=4.99),
+        dict(GOAL, timeout_s=181),
+        dict(GOAL, timeout_s=float("nan")),
+        dict(GOAL, timeout_s=float("inf")),
+        dict(GOAL, timeout_s=10**400),
+        {"command": "cancel_goal", "goal_id": False},
+        {"command": "pause_pacing", "reason": 4},
+        {"command": "resume_pacing", "goal_id": None},
+        {"command": "resolve_decision", "chosen_index": 1},
+        *(
+            dict(
+                command="resolve_decision",
+                goal_id="a",
+                decision_id="d",
+                chosen_option="B",
+                chosen_index=i,
+            )
+            for i in (True, -1, 4, 0.5)
+        ),
+    ],
+)
 def test_invalid_directive(raw: object) -> None:
     with pytest.raises(ValueError):
         parse_game_directive(raw)

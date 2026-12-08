@@ -103,9 +103,7 @@ impl Policy {
         if let Some(delta) = policy.max_relative_delta
             && !(1..=2400).contains(&delta)
         {
-            return Err(format!(
-                "max_relative_delta 须在 1..=2400 之间，得到 {delta}"
-            ));
+            return Err(format!("max_relative_delta 须在 1..=2400 之间，得到 {delta}"));
         }
         Ok(Self {
             click_buttons: policy.click_buttons.iter().copied().collect(),

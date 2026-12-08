@@ -283,7 +283,11 @@ def build_messages(
         "遇到 candidates 中 spoiler_risk 为 true 或标记疑似剧透折叠的弹幕时，"
         "严禁复读、确认或反驳剧透内容，仅可忽略或温和提醒直播间保持无剧透氛围。"
     )
-    data = dict(trigger=trigger, heard=heard, candidates=candidates)
+    data = dict(
+        trigger=trigger,
+        heard=heard,
+        candidates=[c.to_prompt_dict() for c in candidates],
+    )
     context: dict[str, object] = dict(**data, active_vote=active_vote, ended_vote=ended_vote)
     if emotions:
         rules += f' speak 和 silence 可附加 "emotion" 字符串，仅可选自：{"、".join(emotions)}。'

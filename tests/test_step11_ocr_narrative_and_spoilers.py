@@ -570,6 +570,8 @@ def test_wall2_story_journal_and_wall3_danmaku_spoiler_shield(tmp_path: Path) ->
         assert "初见剧情认知时间锁" in system_text
         assert "严禁调用预训练先验知识剧透" in system_text
         assert "spoiler_risk" in system_text
+        assert user_payload["candidates"][0]["spoiler_risk"] is True
+        assert "spoiler_risk" not in user_payload["candidates"][1]
         assert "observed_story" in user_payload["game"]
     finally:
         store.close()

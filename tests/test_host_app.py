@@ -212,12 +212,17 @@ def test_config(tmp_path: Path) -> None:
         HostConfig.from_toml(path)
 
 
-@pytest.mark.parametrize(("section", "options", "expected"), [
-    ("", [], "session.bellis"), ('cred_target="custom"', [], "custom"),
-    ('cred_target=""', [], None), ('cred_target="a"', ["--permit-cred=b"], "b"),
-    ('cred_target="a"', ["--permit-cred="], None),
-    ('cred_target="a"', ["--no-permit-cred", "--permit-cred=b"], None),
-])  # fmt: skip
+@pytest.mark.parametrize(
+    ("section", "options", "expected"),
+    [
+        ("", [], "session.bellis"),
+        ('cred_target="custom"', [], "custom"),
+        ('cred_target=""', [], None),
+        ('cred_target="a"', ["--permit-cred=b"], "b"),
+        ('cred_target="a"', ["--permit-cred="], None),
+        ('cred_target="a"', ["--no-permit-cred", "--permit-cred=b"], None),
+    ],
+)
 @pytest.mark.parametrize("link", [False, True], ids=["permit", "game_link"])
 def test_cli_credential_target(
     tmp_path: Path,
