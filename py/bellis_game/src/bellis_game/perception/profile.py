@@ -139,7 +139,7 @@ def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputP
     table = _table(
         raw,
         "keys click_buttons scroll press_duration_ms max_rate click_regions forbidden_zones",
-        optional="drag hold_keys max_hold_ms controls_hint",
+        optional="drag hold_keys max_hold_ms relative_move max_relative_delta controls_hint",
     )
     keys = _table(table["keys"])
     codes = {_text(name).casefold(): _int(code, 0xFFFF) for name, code in keys.items()}
@@ -163,10 +163,24 @@ def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputP
     max_hold_ms = _int(max_hold, 3000) if max_hold is not None else None
     if max_hold_ms is not None and max_hold_ms < 200:
         raise ProfileError("max_hold_ms must be at least 200")
+    rel_move = table.get("relative_move", False)
+    if type(rel_move) is not bool:
+        raise ProfileError("relative_move must be a boolean")
+    raw_rel_delta = table.get("max_relative_delta")
+    if rel_move != (raw_rel_delta is not None):
+        raise ProfileError("max_relative_delta is required if and only if relative_move is true")
+    max_rel_delta = _int(raw_rel_delta, 2400) if raw_rel_delta is not None else None
     controls_hint = ""
     if "controls_hint" in table:
         controls_hint = _text(table["controls_hint"]).strip()
-    excluded = {"keys", "hold_keys", "max_hold_ms", "controls_hint"}
+    excluded = {
+        "keys",
+        "hold_keys",
+        "max_hold_ms",
+        "relative_move",
+        "max_relative_delta",
+        "controls_hint",
+    }
     wire = {k: v for k, v in table.items() if k not in excluded}
     wire.setdefault("drag", False)
     policy = InputPolicy.from_dict(
@@ -176,6 +190,8 @@ def _policy(raw: object) -> tuple[Mapping[str, int], frozenset[str], str, InputP
             hold_keys=hold_codes,
             hold_buttons=[],
             max_hold_ms=max_hold_ms,
+            relative_move=rel_move,
+            max_relative_delta=max_rel_delta,
         )
     )
     if not 1 <= policy.press_duration_ms <= 500 or policy.max_rate <= 0:

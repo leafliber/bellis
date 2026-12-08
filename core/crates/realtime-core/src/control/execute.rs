@@ -224,6 +224,9 @@ impl State {
                 cursor.and_then(|from| PointerOp::scroll(block_seq, base_frame, from, scroll, now))
             }
             Action::Drag(drag) => Some(PointerOp::drag(block_seq, base_frame, cursor, drag, now)),
+            Action::MouseMove(moved) if self.policy.is_some() => {
+                PointerOp::relative_move(block_seq, base_frame, moved, now)
+            }
             Action::KeyPress(_) | Action::MouseMove(_) => None,
         }
     }

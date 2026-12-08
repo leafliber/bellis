@@ -85,13 +85,18 @@ impl HookState {
     }
 }
 
-/// 钩子自检计数的事件数：排除 `MouseMoveAbs`，仅计键、鼠标键与滚轮。
+/// 钩子自检计数的事件数：排除 `MouseMoveAbs` 与 `MouseMoveRel`，仅计键、鼠标键与滚轮。
 #[must_use]
 pub fn self_check_count(events: &[Event], sent: u32) -> u64 {
     let counted = events
         .iter()
         .take(sent as usize)
-        .filter(|event| !matches!(event, Event::MouseMoveAbs { .. }))
+        .filter(|event| {
+            !matches!(
+                event,
+                Event::MouseMoveAbs { .. } | Event::MouseMoveRel { .. }
+            )
+        })
         .count();
     counted as u64
 }

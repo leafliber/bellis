@@ -12,10 +12,12 @@ import bellis_game.skills as skills
 ADVISOR_REQUIRED_KEYS = frozenset({"observation", "status"})
 RESCUE_PROPOSALS = (
     skills.ClickProposal,
+    skills.AltClickProposal,
     skills.KeyProposal,
     skills.ScrollProposal,
     skills.DragProposal,
     skills.HoldKeyProposal,
+    skills.CameraTurnProposal,
     skills.WaitProposal,
 )
 
@@ -121,8 +123,8 @@ def _parse_hypothesis(raw: object) -> CandidateHypothesis | None:
     if not isinstance(raw, dict):
         return None
     d = cast(dict[str, object], raw)
-    mode_raw = d.get("mode_id", "general")
-    anchor_raw = d.get("screen_anchor")
+    mode_raw = d.get("mode_id", "")
+    anchor_raw = d.get("screen_anchor", "")
     content_raw = d.get("content")
     kind_raw = d.get("kind", "tip")
     if not (
@@ -132,10 +134,10 @@ def _parse_hypothesis(raw: object) -> CandidateHypothesis | None:
         and kind_raw in ("tip", "avoid")
     ):
         return None
-    mode_id = " ".join(mode_raw.split())[:48].strip() or "general"
+    mode_id = " ".join(mode_raw.split())[:48].strip()
     anchor = " ".join(anchor_raw.split())[:48].strip()
     content = " ".join(content_raw.split())[:120].strip()
-    if not anchor or not content:
+    if not content:
         return None
     return CandidateHypothesis(mode_id, anchor, content, kind_raw)
 

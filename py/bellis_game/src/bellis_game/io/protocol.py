@@ -166,6 +166,8 @@ class InputPolicy(WireModel):
     hold_keys: tuple[U16, ...]
     hold_buttons: tuple[MouseButton, ...]
     max_hold_ms: U32 | None
+    relative_move: bool = False
+    max_relative_delta: U32 | None = None
 
 
 @dataclass(frozen=True, slots=True)

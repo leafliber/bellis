@@ -5,7 +5,9 @@ from .actions import DECISION_REQUIRED_KEYS as DECISION_REQUIRED_KEYS
 from .actions import ActionPolicyError as ActionPolicyError
 from .actions import ActionProposal as ActionProposal
 from .actions import AgentDecision as AgentDecision
+from .actions import AltClickProposal as AltClickProposal
 from .actions import AskDecisionProposal as AskDecisionProposal
+from .actions import CameraTurnProposal as CameraTurnProposal
 from .actions import ClickProposal as ClickProposal
 from .actions import DoneProposal as DoneProposal
 from .actions import DragProposal as DragProposal
@@ -14,6 +16,8 @@ from .actions import InputProposal as InputProposal
 from .actions import KeyProposal as KeyProposal
 from .actions import ProposalError as ProposalError
 from .actions import ResolvedAction as ResolvedAction
+from .actions import ResolvedAltClick as ResolvedAltClick
+from .actions import ResolvedCameraTurn as ResolvedCameraTurn
 from .actions import ResolvedClick as ResolvedClick
 from .actions import ResolvedDrag as ResolvedDrag
 from .actions import ResolvedHoldKey as ResolvedHoldKey
@@ -35,6 +39,7 @@ from .micro_skills import TutorialPageObservation as TutorialPageObservation
 from .micro_skills import find_help_button_box as find_help_button_box
 from .micro_skills import inspect_tutorial_modal as inspect_tutorial_modal
 from .micro_skills import is_repeatable_target as is_repeatable_target
+from .micro_skills import plan_minimap_navigation as plan_minimap_navigation
 from .micro_skills import project_dead_points_to_crop as project_dead_points_to_crop
 from .micro_skills import project_markers_to_crop as project_markers_to_crop
 from .micro_skills import unproject_decision_from_crop as unproject_decision_from_crop

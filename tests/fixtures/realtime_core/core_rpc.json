@@ -191,7 +191,9 @@
           "max_rate": 12.5,
           "hold_keys": [17, 30, 31, 32],
           "hold_buttons": ["left"],
-          "max_hold_ms": 5000
+          "max_hold_ms": 5000,
+          "relative_move": true,
+          "max_relative_delta": 850
         }
       }
     },

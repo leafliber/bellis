@@ -101,10 +101,19 @@ class FastLoop:
     def last_captured_frame(self) -> RingFrame | None:
         return self._ctx.last_frame_obj
 
-    def update_hints(self, hints: Sequence[str] = (), avoid: Sequence[str] = ()) -> bool:
+    def update_hints(
+        self,
+        hints: Sequence[str] = (),
+        avoid: Sequence[str] = (),
+        *,
+        scoped_mode_id: str = "",
+        scoped_anchor: str = "",
+    ) -> bool:
         if self._notebook is None:
             return False
         self._notebook.add_constraints(hints, avoid)
+        if scoped_mode_id and scoped_anchor:
+            self._ctx.mode_router.record_scoped_hints(scoped_mode_id, scoped_anchor, hints, avoid)
         return True
 
     async def _beat(self) -> None:
@@ -316,6 +325,11 @@ class FastLoop:
             query_sanitizer=lambda q: sanitize_mechanic_search_query(q, in_story=in_story),
             snippet_scrubber=scrub_search_snippets,
             mode_prompt=self._ctx.mode_router.mode_prompt,
+            on_hypothesis=(
+                self._ctx.mode_router.record_hypothesis
+                if trigger in ("stuck", "need_advisor")
+                else None
+            ),
         )
         if (result := await control.until_pause(coro)) is None:
             return None
@@ -452,6 +466,11 @@ class FastLoop:
             return None
         if is_rescue and isinstance(terminal, GoalStuck):
             return None
+        if isinstance(terminal, GoalCompleted):
+            if (cont is None and self._ctx.steps > 0) or (cont and cont.milestone_actions > 0):
+                self._ctx.settle_lessons(goal.goal_id, verified=True)
+        elif terminal.reason != "cancelled":
+            self._ctx.settle_lessons(goal.goal_id, verified=False)
         if cont is None:
             return terminal
         final, adv_req, reset = cont.resolve_terminal(

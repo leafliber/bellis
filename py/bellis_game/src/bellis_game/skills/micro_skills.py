@@ -7,12 +7,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from bellis_game.io.protocol import NormRect
-from bellis_game.perception import FrameMarker, OcrBox, OcrSnapshot
+from bellis_game.perception import FrameMarker, MinimapReading, OcrBox, OcrSnapshot
 
 from .proposals import (
     AgentDecision,
+    AltClickProposal,
+    CameraTurnProposal,
     ClickProposal,
     DragProposal,
+    HoldKeyProposal,
     InputProposal,
     KeyProposal,
     ScrollProposal,
@@ -123,7 +126,7 @@ def project_dead_points_to_crop(
 def unproject_decision_from_crop(decision: AgentDecision, crop: NormRect) -> AgentDecision:
     """Map crop-relative pointer coordinates back to full-frame ``[0, 1]`` coordinates."""
     prop = decision.proposal
-    if isinstance(prop, ClickProposal):
+    if isinstance(prop, ClickProposal | AltClickProposal):
         fx, fy = _from_crop(prop.nx, prop.ny, crop)
         return replace(decision, proposal=replace(prop, nx=fx, ny=fy))
     if isinstance(prop, ScrollProposal):
@@ -247,4 +250,35 @@ def inspect_tutorial_modal(
         rule_summary=rule_summary,
         next_proposal=proposal,
         page_key=page_key,
+    )
+
+
+def plan_minimap_navigation(
+    reading: MinimapReading,
+    *,
+    pixels_per_deg: float = 7.5,
+    max_turn_px: int = 650,
+    align_tolerance_deg: float = 14.0,
+    move_ms: int = 550,
+) -> InputProposal | None:
+    """Synthesize a smooth 3D camera turn or forward move toward an observed minimap beacon."""
+    if not reading.beacon_detected:
+        return None
+    angle = reading.turn_angle_deg
+    if abs(angle) > align_tolerance_deg:
+        raw_dx = round(angle * pixels_per_deg)
+        clamped = max(-max_turn_px, min(max_turn_px, raw_dx))
+        if clamped == 0:
+            clamped = 1 if angle > 0 else -1
+        return CameraTurnProposal(
+            dx=clamped,
+            dy=0,
+            reason=f"minimap_align({angle:+.1f}deg)",
+            expected_effect="平滑转动视角对准小地图任务追踪黄标",
+        )
+    return HoldKeyProposal(
+        "w",
+        duration_ms=move_ms,
+        reason="minimap_advance",
+        expected_effect="朝正前方任务追踪黄标移动靠近交互点",
     )

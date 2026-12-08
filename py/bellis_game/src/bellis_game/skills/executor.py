@@ -327,7 +327,11 @@ class ActionExecutor:
         receipt_timeout = cfg.receipt_timeout_s + (
             proposal.duration_ms / 1000.0 + 0.5
             if isinstance(proposal, actions.DragProposal)
-            else 0.0
+            else (
+                0.6
+                if isinstance(proposal, actions.CameraTurnProposal | actions.AltClickProposal)
+                else 0.0
+            )
         )
 
         async def submit_and_wait() -> rpc.Rejected | rpc.ActionReceiptParams | None:

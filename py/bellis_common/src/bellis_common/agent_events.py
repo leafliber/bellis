@@ -130,6 +130,8 @@ class HintUpdate(TaggedModel):
     TAG = "hint_update"
     hints: tuple[str, ...] = ()
     avoid: tuple[str, ...] = ()
+    scoped_mode_id: str = ""
+    scoped_anchor: str = ""
 
     def __post_init__(self) -> None:
         for constraints in (self.hints, self.avoid):
@@ -139,6 +141,13 @@ class HintUpdate(TaggedModel):
                 _text(item)
                 if len(item) > 160 or item != item.strip():
                     raise ProtocolError("expected a stripped hint constraint of at most 160 chars")
+        if (
+            not isinstance(self.scoped_mode_id, str)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or len(self.scoped_mode_id) > 48
+            or not isinstance(self.scoped_anchor, str)  # pyright: ignore[reportUnnecessaryIsInstance]
+            or len(self.scoped_anchor) > 64
+        ):
+            raise ProtocolError("invalid scoped hint metadata")
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +367,27 @@ class ModeChanged(TaggedModel):
                 raise ProtocolError("invalid mode_changed string field")
 
 
+@dataclass(frozen=True, slots=True)
+class LessonOutcome(TaggedModel):
+    TAG = "lesson_outcome"
+    goal_id: str
+    mode_id: str
+    screen_anchor: str
+    content: str
+    kind: str = "tip"
+    verified: bool = True
+
+    def __post_init__(self) -> None:
+        _text(self.goal_id)
+        _text(self.mode_id)
+        _text(self.screen_anchor)
+        _text(self.content)
+        if len(self.mode_id) > 48 or len(self.screen_anchor) > 64 or len(self.content) > 160:
+            raise ProtocolError("lesson_outcome field exceeds max length")
+        if self.kind not in ("tip", "avoid") or type(self.verified) is not bool:
+            raise ProtocolError("invalid lesson_outcome kind or verified flag")
+
+
 type SlowCommand = GoalSet | GoalCancel | PacingPause | PacingResume | DecisionResolved | HintUpdate
 type LoopOutcome = GoalCompleted | GoalStuck | ControlReleased
 type FastEvent = (
@@ -368,6 +398,7 @@ type FastEvent = (
     | SceneObserved
     | StepProgress
     | ModeChanged
+    | LessonOutcome
 )
 
 
@@ -385,7 +416,7 @@ def parse_slow_command(raw: object) -> SlowCommand:
                 **raw,
             }
         elif raw.get("type") == HintUpdate.TAG:
-            raw = {"hints": [], "avoid": [], **raw}
+            raw = {"hints": [], "avoid": [], "scoped_mode_id": "", "scoped_anchor": "", **raw}
     return decode_tagged(
         raw,
         (GoalSet, GoalCancel, PacingPause, PacingResume, DecisionResolved, HintUpdate),
@@ -406,6 +437,7 @@ def parse_fast_event(raw: object) -> FastEvent:
             SceneObserved,
             StepProgress,
             ModeChanged,
+            LessonOutcome,
         ),
         "game.event",
     )

@@ -22,7 +22,13 @@ from .proposals import (
     AgentDecision as AgentDecision,
 )
 from .proposals import (
+    AltClickProposal as AltClickProposal,
+)
+from .proposals import (
     AskDecisionProposal as AskDecisionProposal,
+)
+from .proposals import (
+    CameraTurnProposal as CameraTurnProposal,
 )
 from .proposals import (
     ClickProposal as ClickProposal,
@@ -116,8 +122,31 @@ class ResolvedHoldKey:
     duration_ms: int
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedCameraTurn:
+    dx: int
+    dy: int
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedAltClick:
+    x: int
+    y: int
+    button: rpc.MouseButton
+    alt_scan_code: int
+    nx: float
+    ny: float
+    target: str
+
+
 type ResolvedAction = (
-    ResolvedClick | ResolvedKeyPress | ResolvedScroll | ResolvedDrag | ResolvedHoldKey
+    ResolvedClick
+    | ResolvedAltClick
+    | ResolvedKeyPress
+    | ResolvedScroll
+    | ResolvedDrag
+    | ResolvedHoldKey
+    | ResolvedCameraTurn
 )
 
 
@@ -149,11 +178,34 @@ def resolve_input_action(
         if proposal.duration_ms > policy.max_hold_ms - 100:
             raise ActionPolicyError("hold_too_long")
         return ResolvedHoldKey(proposal.key, code, proposal.duration_ms)
+    if isinstance(proposal, CameraTurnProposal):
+        if not policy.relative_move or policy.max_relative_delta is None:
+            raise ActionPolicyError("camera_turn_not_allowed")
+        lim = policy.max_relative_delta
+        if abs(proposal.dx) > lim or abs(proposal.dy) > lim:
+            raise ActionPolicyError("camera_turn_too_large")
+        return ResolvedCameraTurn(proposal.dx, proposal.dy)
     if isinstance(proposal, ScrollProposal):
         if not policy.scroll:
             raise ActionPolicyError("scroll_not_allowed")
         x, y = _resolve_point(proposal.nx, proposal.ny, profile, transform)
         return ResolvedScroll(x, y, proposal.notches, proposal.nx, proposal.ny, proposal.target)
+    if isinstance(proposal, AltClickProposal):
+        alt_code = profile.scan_code_for("alt")
+        if (
+            "alt" not in profile.hold_key_names
+            or alt_code is None
+            or alt_code not in policy.hold_keys
+            or policy.max_hold_ms is None
+            or policy.max_hold_ms < 550
+        ):
+            raise ActionPolicyError("alt_click_not_allowed")
+        if rpc.MouseButton.LEFT not in policy.click_buttons:
+            raise ActionPolicyError("button_not_allowed")
+        x, y = _resolve_point(proposal.nx, proposal.ny, profile, transform)
+        return ResolvedAltClick(
+            x, y, rpc.MouseButton.LEFT, alt_code, proposal.nx, proposal.ny, proposal.target
+        )
     if isinstance(proposal, DragProposal) and not policy.drag:
         raise ActionPolicyError("drag_not_allowed")
     if rpc.MouseButton.LEFT not in policy.click_buttons:
@@ -190,7 +242,7 @@ def build_action_block(
     deadline_s: float,
 ) -> rpc.ActionBlock:
     resolved = resolve_input_action(proposal, profile=profile, transform=transform)
-    if isinstance(resolved, (ResolvedClick, ResolvedScroll, ResolvedDrag)) and (
+    if isinstance(resolved, (ResolvedClick, ResolvedAltClick, ResolvedScroll, ResolvedDrag)) and (
         (transform.frame_number, transform.capture_ns, transform.transform_version)
         != (frame.frame_number, frame.capture_ns, frame.transform_version)
         or (transform.source_width, transform.source_height) != (frame.width, frame.height)
@@ -207,7 +259,24 @@ def build_action_block(
         return rpc.ActionBlock(
             producer, seq, frame.frame_number, start, start + dur_ns + dl_ns, steps
         )
-    extra_ns = resolved.duration_ms * 1_000_000 if isinstance(resolved, ResolvedDrag) else 0
+    if isinstance(resolved, ResolvedAltClick):
+        lead_ns = 60_000_000
+        release_ns = 520_000_000
+        held_alt = (rpc.HeldKey(resolved.alt_scan_code),)
+        click_act = rpc.Click(seq, resolved.x, resolved.y, resolved.button)
+        steps = (
+            rpc.ControlStep(0, held=held_alt),
+            rpc.ControlStep(lead_ns, held=held_alt, actions=(click_act,)),
+            rpc.ControlStep(release_ns, held=()),
+        )
+        return rpc.ActionBlock(
+            producer, seq, frame.frame_number, start, start + release_ns + dl_ns, steps
+        )
+    extra_ns = (
+        resolved.duration_ms * 1_000_000
+        if isinstance(resolved, ResolvedDrag)
+        else (450_000_000 if isinstance(resolved, ResolvedCameraTurn) else 0)
+    )
     action: rpc.Action
     if isinstance(resolved, ResolvedClick):
         action = rpc.Click(seq, resolved.x, resolved.y, resolved.button)
@@ -223,6 +292,8 @@ def build_action_block(
             resolved.button,
             resolved.duration_ms,
         )
+    elif isinstance(resolved, ResolvedCameraTurn):
+        action = rpc.MouseMove(seq, resolved.dx, resolved.dy)
     else:
         action = rpc.KeyPress(seq, resolved.scan_code)
     return rpc.ActionBlock(

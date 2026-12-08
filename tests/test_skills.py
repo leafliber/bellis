@@ -272,6 +272,15 @@ def test_action_specific_fields() -> None:
             reason="",
             expected_effect="move",
         ),
+        dict(action="alt_click", nx=0.8, ny=0.1, target="hud", expected_effect="open", reason=""),
+        dict(
+            action="camera_turn",
+            dx=240,
+            dy=-10,
+            target="beacon",
+            reason="align",
+            expected_effect="turn",
+        ),
         dict(action="wait", duration_ms=100, reason="", expected_effect=""),
         dict(action="done", evidence="proof", reason=""),
         dict(action="stop", reason="unknown", detail=""),
@@ -417,7 +426,7 @@ class Core:
 
 
 def executed(block: rpc.ActionBlock) -> rpc.ActionReceiptParams:
-    action = block.steps[0].actions[0]
+    action = next(act for step in block.steps for act in step.actions)
     return rpc.ActionReceiptParams(
         block.producer, block.seq, (rpc.Executed(action.id, AFTER.capture_ns),)
     )

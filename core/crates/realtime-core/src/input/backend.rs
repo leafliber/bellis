@@ -46,6 +46,7 @@ pub enum Event {
     KeyDown { scan_code: u16, extended: bool },
     KeyUp { scan_code: u16, extended: bool },
     MouseMoveAbs { x: u16, y: u16 },
+    MouseMoveRel { dx: i32, dy: i32 },
     MouseDown { button: PhysicalButton },
     MouseUp { button: PhysicalButton },
     Wheel { notches: i32 },
@@ -354,9 +355,11 @@ impl InputBackend for SendInputBackend {
                     vec![Event::MouseMoveAbs { x, y }, Event::Wheel { notches }]
                 })
             }
-            Action::Click(_) | Action::KeyPress(_) | Action::Drag(_) | Action::MouseMove(_) => {
-                Inject::Done
+            Action::MouseMove(moved) => {
+                let (dx, dy) = (moved.dx, moved.dy);
+                self.inject_down(move |_, _| vec![Event::MouseMoveRel { dx, dy }])
             }
+            Action::Click(_) | Action::KeyPress(_) | Action::Drag(_) => Inject::Done,
         }
     }
 
@@ -374,6 +377,10 @@ impl InputBackend for SendInputBackend {
             let (ax, ay) = absolute_signed(x, y, target, desktop);
             vec![Event::MouseMoveAbs { x: ax, y: ay }]
         })
+    }
+
+    fn move_relative(&mut self, dx: i32, dy: i32) -> Inject {
+        self.inject_down(move |_, _| vec![Event::MouseMoveRel { dx, dy }])
     }
 
     fn scroll_here(&mut self, notches: i32) -> Inject {

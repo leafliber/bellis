@@ -17,6 +17,7 @@ from .frame import (
     roi_signature,
     signature_distance,
 )
+from .minimap import MINIMAP_ROI, MinimapReading, extract_minimap_reading
 from .mode_card import ModeCard, ModeCardError, load_mode_cards, parse_mode_card
 from .ocr import (
     CHOICE_ROI,
@@ -83,6 +84,7 @@ __all__ = [
     "DIALOGUE_ROI",
     "DOUBAO_SEARCH_URL",
     "HEADER_ROI",
+    "MINIMAP_ROI",
     "SILERO_VAD_SHA256",
     "SILERO_VAD_SIZE",
     "SILERO_VAD_URL",
@@ -100,6 +102,7 @@ __all__ = [
     "FrameMarker",
     "FrameTransform",
     "GameProfile",
+    "MinimapReading",
     "ModeCard",
     "ModeCardError",
     "OcrBox",
@@ -132,6 +135,7 @@ __all__ = [
     "encode_frame",
     "extract_dialogue_scene",
     "extract_header_anchors",
+    "extract_minimap_reading",
     "extract_transient_toast",
     "fetch_ocr_models",
     "fetch_silero_vad",

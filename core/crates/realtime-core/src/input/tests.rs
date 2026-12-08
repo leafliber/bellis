@@ -273,6 +273,7 @@ fn session_marker_roundtrips_through_win32_inputs_and_hook_dispatch() {
     };
     let events = [
         Event::MouseMoveAbs { x: 1, y: 2 },
+        Event::MouseMoveRel { dx: 12, dy: -4 },
         Event::MouseDown {
             button: PhysicalButton::Left,
         },
@@ -283,6 +284,7 @@ fn session_marker_roundtrips_through_win32_inputs_and_hook_dispatch() {
     ];
     let raws = [
         RawEvent::MouseMove { dx: 50, dy: 50 },
+        RawEvent::MouseMove { dx: 12, dy: -4 },
         RawEvent::MouseDown,
         RawEvent::KeyDown { vk: 0x57 },
     ];
@@ -304,7 +306,7 @@ fn session_marker_roundtrips_through_win32_inputs_and_hook_dispatch() {
     assert_eq!(last_human_ns.load(Ordering::Acquire), 42);
     classify_and_dispatch(&globals, RawEvent::KeyDown { vk: 0x57 }, false, 0);
     assert!(last_human_ns.load(Ordering::Acquire) > 42);
-    assert_eq!(self_check_count(&events, 3), 2);
+    assert_eq!(self_check_count(&events, 4), 2);
     assert_eq!(classes.try_recv(), Ok(Class::Takeover));
 }
 
@@ -347,6 +349,8 @@ fn residual_verification_repairs_stuck_keys_and_rechecks() {
         hold_keys: vec![],
         hold_buttons: vec![],
         max_hold_ms: None,
+        relative_move: false,
+        max_relative_delta: None,
     };
     control.configure(&policy).unwrap();
 

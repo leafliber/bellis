@@ -66,11 +66,28 @@ def build_system_prompt(profile: GameProfile, *, mode_prompt: str = "") -> str:
             f"from_x, from_y, to_x, to_y (0..1000), target; opt duration_ms (100..{max_drag}), "
             "expected_effect."
         )
-    if profile.hold_key_names and profile.input_policy.max_hold_ms is not None:
+    move_hold_names = profile.hold_key_names - {"alt"}
+    if move_hold_names and profile.input_policy.max_hold_ms is not None:
         max_ms = min(1500, profile.input_policy.max_hold_ms - 100)
-        hold_keys = json.dumps(sorted(profile.hold_key_names))
+        hold_keys = json.dumps(sorted(move_hold_names))
         actions.append("hold_key")
         extras.append(f"hold_key: key ({hold_keys}), duration_ms (100..{max_ms}); opt reason.")
+    if (
+        "alt" in profile.hold_key_names
+        and (profile.input_policy.max_hold_ms or 0) >= 550
+        and profile.input_policy.click_buttons
+    ):
+        actions.append("alt_click")
+        extras.append(
+            "alt_click: bbox_2d ([x1,y1,x2,y2], preferred) OR x, y, target; opt expected_effect."
+        )
+    if profile.input_policy.relative_move and profile.input_policy.max_relative_delta is not None:
+        lim = profile.input_policy.max_relative_delta
+        actions.append("camera_turn")
+        extras.append(
+            f"camera_turn: dx (-{lim}..{lim}, +right/-left), opt dy (-{lim // 2}..{lim // 2}), "
+            "reason, expected_effect."
+        )
     actions.extend(("wait", "done", "stop", "ask_decision"))
     extra_lines = ("\n" + "\n".join(extras)) if extras else ""
     hint_block = ("\n" + profile.controls_hint) if profile.controls_hint else ""

@@ -8,8 +8,8 @@ use crate::control::{Configured, Control, Limits, Notice, Notices, Rejection, ch
 use crate::input::ledger::tests::{Recorder, axis, key};
 use crate::protocol::{
     Action, ActionBlock, ActionOutcome, ActionSubmitResult, Click, ControlStep, Drag, DropReason,
-    InputPolicy, KeyPress, LatestFrame, LeaseRenewParams, LeaseStatus, MouseButton, NormRect,
-    Producer, ProducerHeartbeatParams, RejectReason, ReleaseReason,
+    InputPolicy, KeyPress, LatestFrame, LeaseRenewParams, LeaseStatus, MouseButton, MouseMove,
+    NormRect, Producer, ProducerHeartbeatParams, RejectReason, ReleaseReason,
 };
 
 const MS: u64 = 1_000_000;
@@ -206,6 +206,8 @@ fn policy_enforces_whitelist_regions_rate_momentary_and_max_hold() {
         hold_keys: vec![0x11],
         hold_buttons: vec![],
         max_hold_ms: Some(200),
+        relative_move: false,
+        max_relative_delta: None,
     };
     assert_eq!(control.configure(&policy).unwrap(), Configured::Accepted);
     assert_eq!(control.configure(&policy).unwrap(), Configured::Conflict);
@@ -429,6 +431,13 @@ impl crate::input::InputBackend for CursorRecorder {
         crate::input::Inject::Done
     }
 
+    fn move_relative(&mut self, dx: i32, dy: i32) -> crate::input::Inject {
+        let mut p = self.pos.lock().unwrap();
+        *p = (p.0 + dx, p.1 + dy);
+        self.log.lock().unwrap().push(format!("rel {dx},{dy}"));
+        crate::input::Inject::Done
+    }
+
     fn scroll_here(&mut self, notches: i32) -> crate::input::Inject {
         self.log.lock().unwrap().push(format!("scroll {notches}"));
         crate::input::Inject::Done
@@ -481,6 +490,8 @@ fn pointer_test_harness(start: (i32, i32)) -> (Arc<FrameStatus>, CursorRecorder,
         hold_keys: vec![],
         hold_buttons: vec![],
         max_hold_ms: None,
+        relative_move: true,
+        max_relative_delta: Some(850),
     };
     assert_eq!(control.configure(&policy).unwrap(), Configured::Accepted);
     control
@@ -724,4 +735,39 @@ fn smooth_drag_enforces_press_hold_and_release_settle_dwell() {
     executed.extend(receipts(&control.tick(T0 + 370 * MS)));
     assert_eq!(executed, vec![(1, vec!["executed 1".to_owned()])]);
     assert!(rec.take().iter().any(|e| e.starts_with("end ")));
+}
+
+#[test]
+fn relative_camera_turn_slices_at_100hz_with_exact_displacement() {
+    let (frames, rec, control) = pointer_test_harness((500, 500));
+    let turn_blk = ActionBlock {
+        producer: producer("a", 1),
+        seq: 1,
+        base_frame: 1,
+        start_ns: T0,
+        deadline_ns: T0 + 1500 * MS,
+        steps: vec![ControlStep {
+            offset_ns: 0,
+            held: vec![],
+            actions: vec![Action::MouseMove(MouseMove {
+                id: 9,
+                dx: 240,
+                dy: -30,
+            })],
+        }],
+    };
+    assert!(matches!(
+        control.submit(turn_blk, T0).0,
+        ActionSubmitResult::Accepted(_)
+    ));
+    let mut executed = Vec::new();
+    for step in 0..=25 {
+        let t = T0 + step * 10 * MS;
+        record_pointer_frame(&frames, 2 + step, t);
+        executed.extend(receipts(&control.tick(t)));
+    }
+    assert_eq!(executed, vec![(1, vec!["executed 9".to_owned()])]);
+    let rels = rec.take();
+    assert!(rels.len() >= 6 && rels.iter().all(|s| s.starts_with("rel ")));
+    assert_eq!(*rec.pos.lock().unwrap(), (500 + 240, 500 - 30));
 }

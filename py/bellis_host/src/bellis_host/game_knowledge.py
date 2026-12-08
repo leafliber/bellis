@@ -1,4 +1,4 @@
-"""Objective state and per-game, reusable UI knowledge."""
+"""Scoped 4-state reusable game knowledge and director context merging."""
 
 import re
 import sqlite3
@@ -7,19 +7,24 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import islice
 from typing import Literal, cast
-from uuid import uuid4
 
-from bellis_common import agent_events as ev
-from bellis_common.agent_events import (
-    ControlReleased,
-    FastEvent,
-    GoalCompleted,
-    GoalSet,
-    GoalStuck,
-    StepProgress,
+from bellis_common.agent_events import GoalSet
+
+from .game_objective import (
+    AUTONOMOUS_OBJECTIVE_DESC as AUTONOMOUS_OBJECTIVE_DESC,
 )
-from bellis_common.permit import ReleaseReason
-
+from .game_objective import (
+    SessionObjective as SessionObjective,
+)
+from .game_objective import (
+    apply_objective_event as apply_objective_event,
+)
+from .game_objective import (
+    build_objective_goal as build_objective_goal,
+)
+from .game_objective import (
+    parse_game_directive as parse_game_directive,
+)
 from .memory import (
     check_public_memory_text,
     clean_memory_text,
@@ -29,143 +34,8 @@ from .memory import (
 from .store import HostStore
 
 type KnowledgeKind = Literal["tip", "avoid"]
-AUTONOMOUS_OBJECTIVE_DESC = "自主观察当前游戏画面，自行规划并持续推进安全可玩的日常、任务或探索内容"
-
-
-@dataclass(frozen=True, slots=True)
-class SessionObjective:
-    description: str
-    auto_continue: bool = True
-    completed_steps: int = 0
-    max_auto_steps: int = 12
-    autonomous: bool = False
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.description, str) or not self.description.strip():  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise ValueError("objective description must be non-empty")
-        self.description.encode("utf-8")
-        if type(self.auto_continue) is not bool or type(self.autonomous) is not bool:
-            raise ValueError("auto_continue must be a boolean")
-        if type(self.max_auto_steps) is not int or not 1 <= self.max_auto_steps <= 30:
-            raise ValueError("max_auto_steps must be an integer in [1, 30]")
-        if type(self.completed_steps) is not int or self.completed_steps < 0:
-            raise ValueError("completed_steps must be non-negative")
-
-
-def build_objective_goal(objective: SessionObjective) -> GoalSet:
-    remaining = max(1, objective.max_auto_steps - objective.completed_steps)
-    return GoalSet(
-        uuid4().hex,
-        objective.description,
-        max_steps=remaining,
-        timeout_s=1800.0,
-        continuous=True,
-        autonomous=objective.autonomous,
-    )
-
-
-def apply_objective_event(
-    obj: SessionObjective,
-    event: FastEvent,
-    *,
-    replaced: bool,
-    fatal: bool,
-    paused_for_takeover: bool,
-) -> tuple[SessionObjective, bool]:
-    if isinstance(event, StepProgress) and event.action == "milestone" and event.status == "done":
-        completed = (
-            obj.completed_steps + 1
-            if obj.autonomous
-            else min(obj.max_auto_steps, obj.completed_steps + 1)
-        )
-        return replace(obj, completed_steps=completed), paused_for_takeover
-    if isinstance(event, GoalCompleted):
-        completed = (
-            obj.completed_steps
-            if obj.completed_steps > 0
-            else min(obj.max_auto_steps, obj.completed_steps + 1)
-        )
-        return replace(obj, completed_steps=completed, auto_continue=False), False
-    if isinstance(event, ControlReleased):
-        recoverable = (
-            event.reason in (ReleaseReason.TAKEOVER, ReleaseReason.FOCUS_LOST)
-            and not fatal
-            and obj.auto_continue
-        )
-        return replace(obj, auto_continue=False), recoverable
-    if isinstance(event, GoalStuck) and not replaced:
-        return replace(obj, auto_continue=False), False
-    return obj, paused_for_takeover
-
-
-def parse_game_directive(
-    raw: object, *, pending_decision: ev.DecisionNeeded | None = None
-) -> ev.SlowCommand:
-    if not isinstance(raw, dict):
-        raise ValueError("expected game directive object")
-    if not all(isinstance(key, str) for key in cast(dict[object, object], raw)):
-        raise ValueError("expected string keys")
-    fields = cast(dict[str, object], raw).copy()
-    command = fields.pop("command", None)
-    if "type" in fields:
-        raise ValueError("invalid directive field")
-    for value in fields.values():
-        if isinstance(value, str):
-            value.encode("utf-8")
-    if command in ("set_goal", "replace_goal"):
-        if "replace_active" in fields:
-            raise ValueError("use replace_goal to replace an active goal")
-        fields["replace_active"] = command == "replace_goal"
-        for key in ("hints", "avoid"):
-            items = fields.get(key, [])
-            if not isinstance(items, list):
-                raise ValueError(f"{key} must be an array of strings")
-            cleaned: list[str] = []
-            for item in cast(list[object], items):
-                if not isinstance(item, str):
-                    raise ValueError(f"{key} must contain strings")
-                item.encode("utf-8")
-                if text := item.strip()[:160].rstrip():
-                    cleaned.append(text)
-            fields[key] = cleaned[:8]
-        timeout = fields.get("timeout_s", 90.0)
-        if not isinstance(timeout, int | float) or not 5 <= timeout <= 180:
-            raise ValueError("timeout_s must be between 5 and 180")
-        fields.setdefault("goal_id", uuid4().hex)
-        fields.setdefault("max_steps", 8)
-        fields.setdefault("trace_id", None)
-        fields.setdefault("continuous", False)
-        fields.setdefault("autonomous", False)
-        goal = ev.GoalSet.from_dict({"type": ev.GoalSet.TAG, "timeout_s": timeout, **fields})
-        if goal.max_steps > 20:
-            raise ValueError("max_steps must be between 1 and 20")
-        return goal
-    if command == "resolve_decision":
-        fields.setdefault("reason", "")
-        if pending_decision is not None:
-            index = fields.get("chosen_index")
-            if fields.setdefault("goal_id", pending_decision.goal_id) != pending_decision.goal_id:
-                raise ValueError("goal_mismatch")
-            if (
-                fields.setdefault("decision_id", pending_decision.decision_id)
-                != pending_decision.decision_id
-            ):
-                raise ValueError("decision_mismatch")
-            if type(index) is not int or not 0 <= index < len(pending_decision.options):
-                raise ValueError("chosen_index out of range")
-            option = pending_decision.options[index]
-            if fields.setdefault("chosen_option", option) != option:
-                raise ValueError("option_mismatch")
-        return ev.DecisionResolved.from_dict({"type": ev.DecisionResolved.TAG, **fields})
-    if command == "cancel_goal":
-        defaults = ev.GoalCancel().to_dict()
-    elif command == "pause_pacing":
-        defaults = ev.PacingPause().to_dict()
-    elif command == "resume_pacing":
-        defaults = ev.PacingResume().to_dict()
-    else:
-        raise ValueError("unknown game command")
-    return ev.parse_slow_command({**defaults, **fields})
+type KnowledgeStatus = Literal["verified", "promoted", "quarantined"]
+_VALID_STATUSES = frozenset({"verified", "promoted", "quarantined"})
 
 
 _GAME_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -196,6 +66,11 @@ class GameKnowledge:
     source: str
     created_at_ms: int
     last_used_at_ms: int
+    mode_id: str = ""
+    screen_anchor: str = ""
+    status: KnowledgeStatus = "promoted"
+    pass_count: int = 1
+    fail_count: int = 0
 
 
 def check_game_knowledge_text(text: str) -> tuple[str, ...]:
@@ -226,21 +101,48 @@ class GameKnowledgeService:
         content, blocked = self._screen_text(row["content"])
         game_id, kind = row["game_id"], row["kind"]
         source = clean_memory_text(row["source"], sys.maxsize)
+        keys = row.keys()
+        mode_id = clean_memory_text(str(row["mode_id"]), 48) if "mode_id" in keys else ""
+        anchor = clean_memory_text(str(row["screen_anchor"]), 64) if "screen_anchor" in keys else ""
+        raw_status = str(row["status"]) if "status" in keys else "promoted"
+        passes = int(row["pass_count"]) if "pass_count" in keys else 1
+        fails = int(row["fail_count"]) if "fail_count" in keys else 0
         if (
             blocked
             or not content
             or not _GAME_ID.fullmatch(game_id)
             or kind not in ("tip", "avoid")
+            or raw_status not in _VALID_STATUSES
             or check_public_memory_text(game_id)
             or check_public_memory_text(source)
+            or check_public_memory_text(mode_id)
+            or check_public_memory_text(anchor)
         ):
             return None
         return GameKnowledge(
-            row["id"], game_id, content, kind, source, row["created_at_ms"], row["last_used_at_ms"]
+            row["id"],
+            game_id,
+            content,
+            kind,
+            source,
+            row["created_at_ms"],
+            row["last_used_at_ms"],
+            mode_id=mode_id,
+            screen_anchor=anchor,
+            status=cast(KnowledgeStatus, raw_status),
+            pass_count=max(0, passes),
+            fail_count=max(0, fails),
         )
 
     def learn(
-        self, game_id: str, content: str, *, kind: KnowledgeKind = "tip", source: str = "operator"
+        self,
+        game_id: str,
+        content: str,
+        *,
+        kind: KnowledgeKind = "tip",
+        source: str = "operator",
+        mode_id: str = "",
+        screen_anchor: str = "",
     ) -> GameKnowledge | None:
         if not _GAME_ID.fullmatch(game_id):
             raise ValueError("invalid game_id")
@@ -248,7 +150,14 @@ class GameKnowledgeService:
             raise ValueError("invalid kind")
         clean, blocked = self._screen_text(content)
         source = clean_memory_text(source, sys.maxsize)
-        blocked += check_public_memory_text(source) + check_public_memory_text(game_id)
+        clean_mode = clean_memory_text(mode_id, 48)
+        clean_anchor = clean_memory_text(screen_anchor, 64)
+        blocked += (
+            check_public_memory_text(source)
+            + check_public_memory_text(game_id)
+            + check_public_memory_text(clean_mode)
+            + check_public_memory_text(clean_anchor)
+        )
         if blocked or not clean:
             self.store.append_event(
                 "game_knowledge.blocked", {"categories": list(dict.fromkeys(blocked or ("empty",)))}
@@ -260,8 +169,58 @@ class GameKnowledgeService:
             kind=kind,
             source=source,
             max_entries=self.config.max_entries_per_game,
+            mode_id=clean_mode,
+            screen_anchor=clean_anchor,
+            status="promoted",
+            pass_count=1,
+            fail_count=0,
         )
         return self._screen_row(row)
+
+    def record_lesson_outcome(
+        self,
+        game_id: str,
+        *,
+        mode_id: str,
+        screen_anchor: str,
+        content: str,
+        kind: str = "tip",
+        verified: bool,
+        source: str = "auto_verifier",
+    ) -> GameKnowledge | None:
+        """Apply Candidate -> Verified -> Promoted -> Quarantined state transitions."""
+        if not _GAME_ID.fullmatch(game_id) or kind not in ("tip", "avoid"):
+            return None
+        clean_mode = clean_memory_text(mode_id, 48)
+        clean_anchor = clean_memory_text(screen_anchor, 64)
+        if not clean_mode or not clean_anchor:
+            self.store.append_event(
+                "game_knowledge.blocked", {"categories": ["unscoped_auto_lesson"]}
+            )
+            return None
+        clean, blocked = self._screen_text(content)
+        clean_src = clean_memory_text(source, 48) or "auto_verifier"
+        blocked += (
+            check_public_memory_text(clean_src)
+            + check_public_memory_text(clean_mode)
+            + check_public_memory_text(clean_anchor)
+        )
+        if blocked or not clean:
+            self.store.append_event(
+                "game_knowledge.blocked", {"categories": list(dict.fromkeys(blocked or ("empty",)))}
+            )
+            return None
+        row = self.store.record_scoped_lesson_outcome(
+            game_id=game_id,
+            mode_id=clean_mode,
+            screen_anchor=clean_anchor,
+            content=clean,
+            kind=kind,
+            verified=verified,
+            source=clean_src,
+            max_entries=self.config.max_entries_per_game,
+        )
+        return self._screen_row(row) if row is not None else None
 
     def list_recent(
         self, *, game_id: str | None = None, limit: int = 100
@@ -271,16 +230,44 @@ class GameKnowledgeService:
         return tuple(islice(screened, max(0, limit)))
 
     def recall(
-        self, game_id: str, *, query_texts: Sequence[str] = (), limit: int | None = None
+        self,
+        game_id: str,
+        *,
+        query_texts: Sequence[str] = (),
+        mode_id: str = "",
+        screen_anchor: str = "",
+        include_verified: bool = False,
+        limit: int | None = None,
     ) -> tuple[GameKnowledge, ...]:
-        terms = recall_terms(query_texts)
+        terms = recall_terms((*query_texts, mode_id, screen_anchor))
+        clean_mode = mode_id.strip().casefold()
+        clean_anchor = screen_anchor.strip().casefold()
 
-        def relevance(item: GameKnowledge) -> int:
-            body = item.content.casefold()
-            return sum(term in body for term in terms)
+        def eligible(item: GameKnowledge) -> bool:
+            if item.status == "quarantined":
+                return False
+            item_mode = item.mode_id.casefold()
+            if item_mode and clean_mode and item_mode != clean_mode:
+                return False
+            if item_mode and not clean_mode:
+                return False
+            if item.status == "verified":
+                return include_verified or bool(clean_mode and item_mode == clean_mode)
+            return True
+
+        def relevance(item: GameKnowledge) -> tuple[int, int, int]:
+            item_mode = item.mode_id.casefold()
+            item_anchor = item.screen_anchor.casefold()
+            scope_rank = 0
+            if clean_mode and item_mode == clean_mode:
+                scope_rank = 2 if (clean_anchor and item_anchor == clean_anchor) else 1
+            status_rank = 1 if item.status == "promoted" else 0
+            body = f"{item.content} {item.screen_anchor}".casefold()
+            term_hits = sum(term in body for term in terms)
+            return scope_rank, status_rank, term_hits
 
         recent = self.list_recent(game_id=game_id, limit=self.config.max_entries_per_game)
-        ranked = sorted(recent, key=relevance, reverse=True)
+        ranked = sorted((i for i in recent if eligible(i)), key=relevance, reverse=True)
         recalled = tuple(ranked[: self.config.recall_limit if limit is None else max(0, limit)])
         self.store.touch_game_knowledge(tuple(item.id for item in recalled))
         return recalled

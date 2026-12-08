@@ -61,6 +61,11 @@ pub trait InputBackend: Send {
         Inject::Done
     }
 
+    /// 发送一次相对鼠标位移切片（携带会话标记，供 3D 视角平滑转动调用）。
+    fn move_relative(&mut self, _dx: i32, _dy: i32) -> Inject {
+        Inject::Done
+    }
+
     /// 在当前光标位置直接发滚轮事件（供平滑移入完成后调用）。
     fn scroll_here(&mut self, _notches: i32) -> Inject {
         Inject::Done
@@ -204,6 +209,12 @@ impl InputLedger {
         self.backend
             .as_mut()
             .map_or(Inject::Done, |backend| backend.move_cursor(x, y))
+    }
+
+    pub fn move_relative(&mut self, dx: i32, dy: i32) -> Inject {
+        self.backend
+            .as_mut()
+            .map_or(Inject::Done, |backend| backend.move_relative(dx, dy))
     }
 
     pub fn scroll_here(&mut self, notches: i32) -> Inject {

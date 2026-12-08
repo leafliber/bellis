@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
+
+from bellis_common import agent_events as ev
 
 import bellis_game.perception as vision
 import bellis_game.skills as skills
 from bellis_game.io import RingFrame
 
+from .advisor_schema import CandidateHypothesis
 from .notebook import SessionNotebook
 
 
@@ -20,6 +24,7 @@ class ModeRouter:
         self.screen_anchor: str = ""
         self.harvested_rules: list[str] = []
         self._tutorial_attempts: dict[str, int] = {}
+        self._pending_lessons: list[tuple[str, str, str, str]] = []
 
     @property
     def active_mode_id(self) -> str:
@@ -123,3 +128,70 @@ class ModeRouter:
             screen_kind="menu",
         )
         return changed, decision
+
+    def record_hypothesis(self, hyp: CandidateHypothesis) -> bool:
+        """Bind an Advisor troubleshooting hypothesis to active (mode_id, screen_anchor)."""
+        mode_id = (hyp.mode_id or self.active_mode_id).strip()[:48]
+        anchor = (hyp.screen_anchor or self.screen_anchor).strip()[:64]
+        content = hyp.content.strip()[:160]
+        if not (mode_id and anchor and content):
+            return False
+        item = (mode_id, anchor, content, hyp.kind)
+        if item not in self._pending_lessons:
+            self._pending_lessons.append(item)
+            if len(self._pending_lessons) > 8:
+                del self._pending_lessons[0]
+        return True
+
+    def record_scoped_hints(
+        self,
+        mode_id: str,
+        anchor: str,
+        hints: Sequence[str] = (),
+        avoid: Sequence[str] = (),
+    ) -> None:
+        """Track recalled scoped lessons so milestone pass/fail feeds 4-state auto-promotion."""
+        m_id = mode_id.strip()[:48]
+        s_anc = anchor.strip()[:64]
+        if not (m_id and s_anc):
+            return
+        for text in hints:
+            clean = text.strip()[:160]
+            if clean and (m_id, s_anc, clean, "tip") not in self._pending_lessons:
+                self._pending_lessons.append((m_id, s_anc, clean, "tip"))
+        for text in avoid:
+            clean = text.strip()[:160]
+            if clean and (m_id, s_anc, clean, "avoid") not in self._pending_lessons:
+                self._pending_lessons.append((m_id, s_anc, clean, "avoid"))
+
+    def settle_lessons(self, goal_id: str, *, verified: bool) -> tuple[ev.LessonOutcome, ...]:
+        """Drain active scoped candidates/recalls into deterministic LessonOutcome wire events."""
+        if not self._pending_lessons:
+            return ()
+        cur_mode = self.active_mode_id
+        outcomes: list[ev.LessonOutcome] = []
+        remaining: list[tuple[str, str, str, str]] = []
+        for m_id, anchor, content, kind in self._pending_lessons:
+            if not cur_mode or m_id == cur_mode:
+                outcomes.append(ev.LessonOutcome(goal_id, m_id, anchor, content, kind, verified))
+            else:
+                remaining.append((m_id, anchor, content, kind))
+        self._pending_lessons = remaining
+        return tuple(outcomes)
+
+
+def scan_dialogue_context(
+    ocr: vision.OcrEngine, frame: RingFrame, story_buffer: deque[str]
+) -> tuple[vision.DialogueObservation | None, dict[str, object] | None]:
+    diag = vision.extract_dialogue_scene(ocr, frame)
+    if diag is None or diag.is_tutorial:
+        return diag, None
+    line = diag.formatted_line
+    if line and (not story_buffer or story_buffer[-1] != line):
+        story_buffer.append(line)
+    if diag.choices:
+        return diag, {
+            "recent_dialogue": list(story_buffer)[-15:],
+            "dialogue_choices": list(diag.choices),
+        }
+    return diag, None

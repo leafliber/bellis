@@ -10,6 +10,8 @@ from math import hypot
 from bellis_game.io import FrameRingTornError
 from bellis_game.perception import frame_signature, signature_distance
 from bellis_game.skills import (
+    AltClickProposal,
+    CameraTurnProposal,
     ClickProposal,
     DragProposal,
     ExecutionOutcome,
@@ -27,6 +29,8 @@ def action_fingerprint(proposal: object) -> ActionKey:
     """Action key for sequence-loop detection independent of 3D background motion."""
     if isinstance(proposal, ClickProposal):
         return ("click", proposal.nx, proposal.ny)
+    if isinstance(proposal, AltClickProposal):
+        return ("alt_click", proposal.nx, proposal.ny)
     if isinstance(proposal, DragProposal):
         return ("drag", proposal.from_nx, proposal.from_ny, proposal.to_nx, proposal.to_ny)
     if isinstance(proposal, KeyProposal):
@@ -35,6 +39,9 @@ def action_fingerprint(proposal: object) -> ActionKey:
         return f"scroll:{'up' if proposal.notches > 0 else 'down'}"
     if isinstance(proposal, HoldKeyProposal):
         return f"hold:{proposal.key}"
+    if isinstance(proposal, CameraTurnProposal):
+        direction = "right" if proposal.dx > 0 else ("left" if proposal.dx < 0 else "pitch")
+        return f"turn:{direction}"
     return ""
 
 

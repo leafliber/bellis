@@ -119,11 +119,31 @@ def test_hsr_profile() -> None:
     policy = p.input_policy
     assert policy.click_buttons == (MouseButton.LEFT,)
     assert policy.press_keys == (
-        1, 2, 3, 4, 5, 16, 17, 18, 19, 28, 30, 31, 32, 33, 36, 47, 50, 57, 62,
-    )  # fmt: skip
+        1,
+        2,
+        3,
+        4,
+        5,
+        16,
+        17,
+        18,
+        19,
+        28,
+        30,
+        31,
+        32,
+        33,
+        36,
+        47,
+        50,
+        56,
+        57,
+        62,
+    )
     assert 61 not in policy.press_keys  # F3 (Warp/Gacha) strictly excluded
-    assert policy.hold_keys == (17, 30, 31, 32) and policy.max_hold_ms == 1800
-    assert p.hold_key_names == frozenset({"w", "a", "s", "d"})
+    assert policy.hold_keys == (17, 30, 31, 32, 56) and policy.max_hold_ms == 1800
+    assert p.hold_key_names == frozenset({"w", "a", "s", "d", "alt"})
+    assert policy.relative_move is True and policy.max_relative_delta == 850
     assert "f4" in p.controls_hint and "overworld" in p.controls_hint
     assert [a.id for a in p.agenda] == ["daily", "commissions", "stamina", "quest"]
     assert [a.repeatable for a in p.agenda] == [False, False, False, True]
@@ -160,8 +180,8 @@ def test_profile_without_reasoning_effort(tmp_path: Path) -> None:
         ("esc = 1", "ESC = 2\nesc = 1"),
         ('["left"]', '["other"]'),
         ("scroll = true", "scroll = 0"),
-        ('hold_keys = ["w", "a", "s", "d"]', 'hold_keys = ["f3"]'),
-        ('hold_keys = ["w", "a", "s", "d"]', 'hold_keys = "w"'),
+        ('hold_keys = ["w", "a", "s", "d", "alt"]', 'hold_keys = ["f3"]'),
+        ('hold_keys = ["w", "a", "s", "d", "alt"]', 'hold_keys = "w"'),
         ("max_hold_ms = 1800", "max_hold_ms = 100"),
         ("max_hold_ms = 1800", "max_hold_ms = 3001"),
         ("max_hold_ms = 1800\n", ""),

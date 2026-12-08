@@ -21,7 +21,7 @@ from . import advisor as adv
 from . import events, step_runner
 from . import guards as loop_guards
 from .events import ControlReleased, GoalCompleted, GoalSet, GoalStuck, LoopOutcome
-from .mode_router import ModeRouter
+from .mode_router import ModeRouter, scan_dialogue_context
 from .troubleshooter import Troubleshooter
 
 type ReadyStep = tuple[RingFrame, bytes, vision.FrameTransform, skills.AgentDecision, bool, bool]
@@ -100,6 +100,12 @@ class StepContext:
                 )
             )
 
+    def settle_lessons(self, goal_id: str, *, verified: bool) -> None:
+        if self.on_event is None:
+            return
+        for item in self.mode_router.settle_lessons(goal_id, verified=verified):
+            self.on_event(item)
+
     def progress(self, goal: GoalSet, step: int, phase: str, **kw: str) -> None:
         events.emit_progress(self.on_progress, goal, step, phase, **kw)
 
@@ -116,22 +122,12 @@ async def _scan_dialogue(
     if ctx.ocr is None:
         return None, None
     t0 = perf_counter()
-    diag = await asyncio.to_thread(vision.extract_dialogue_scene, ctx.ocr, frame)
+    diag, extra = await asyncio.to_thread(scan_dialogue_context, ctx.ocr, frame, ctx.story_buffer)
     if ctx.telemetry is not None:
         ctx.telemetry.record_elapsed(
             "perception.ocr", t0, ctx.trace_id, ok=True, kind="dialogue", hit=diag is not None
         )
-    if diag is None or diag.is_tutorial:
-        return diag, None
-    line = diag.formatted_line
-    if line and (not ctx.story_buffer or ctx.story_buffer[-1] != line):
-        ctx.story_buffer.append(line)
-    if diag.choices:
-        return diag, {
-            "recent_dialogue": list(ctx.story_buffer)[-15:],
-            "dialogue_choices": list(diag.choices),
-        }
-    return diag, None
+    return diag, extra
 
 
 async def acquire_step(

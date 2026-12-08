@@ -57,6 +57,7 @@ pub(crate) fn to_input(event: Event, marker: usize) -> INPUT {
             0,
             marker,
         ),
+        Event::MouseMoveRel { dx, dy } => mouse(MOUSEEVENTF_MOVE, dx, dy, 0, marker),
         Event::MouseDown { button } => mouse(down_flag(button), 0, 0, 0, marker),
         Event::MouseUp { button } => mouse(up_flag(button), 0, 0, 0, marker),
         Event::Wheel { notches } => mouse(MOUSEEVENTF_WHEEL, 0, 0, notches * 120, marker),

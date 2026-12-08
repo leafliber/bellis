@@ -413,11 +413,22 @@
               <label>类型<select id="knowledge-kind">
                 <option value="tip">提示</option><option value="avoid">避开</option>
               </select></label>
+              <label>子模式 ID（可选）<input id="knowledge-mode-id" maxlength="48" placeholder="例如 divergent_universe"></label>
+              <label>界面锚点（可选）<input id="knowledge-anchor" maxlength="64" placeholder="例如 选择方程"></label>
             </div>
             <label>经验内容<input id="knowledge-content" required maxlength="120" placeholder="可复用的界面/操作规律"></label>
             <div class="controls"><button type="submit" class="primary" id="add-game-knowledge">添加经验</button></div>
           </form>
           <ul id="game-knowledge-list" class="manage-list" aria-live="polite"></ul>
+        </section>
+
+        <section id="story-journal" aria-labelledby="story-heading">
+          <div class="card-head">
+            <h2 id="story-heading">已观测剧情编年史（防剧透时间锁）</h2>
+            <button type="button" id="refresh-story-journal">刷新</button>
+          </div>
+          <p class="muted">仅收录本账号实际游玩观测到的剧情幕次与出场角色台词，作为主播初见解说认知边界。</p>
+          <ul id="story-episodes-list" class="manage-list" aria-live="polite"></ul>
         </section>
 
         <section id="memories" aria-labelledby="memories-heading">

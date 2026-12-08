@@ -83,7 +83,7 @@ def _norm_box(nx: float, ny: float, pad: float) -> rpc.NormRect:
 
 
 def click_roi(proposal: proposals.InputProposal, *, pad: float = 0.08) -> rpc.NormRect | None:
-    if not isinstance(proposal, proposals.ClickProposal):
+    if not isinstance(proposal, proposals.ClickProposal | proposals.AltClickProposal):
         return None
     if not (0.0 <= proposal.nx <= 1.0 and 0.0 <= proposal.ny <= 1.0):
         return None

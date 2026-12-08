@@ -287,6 +287,8 @@ class HostGameLink:
                     self._narrative.append(line)
             elif isinstance(event, ev.ModeChanged):
                 self._active_mode = event.mode_id
+            elif isinstance(event, ev.LessonOutcome):
+                pass
             else:
                 self._last_highlight = event.summary
         if self._on_event:

@@ -27,6 +27,8 @@ pub struct InputPolicy {
     pub hold_keys: Vec<u16>,
     pub hold_buttons: Vec<MouseButton>,
     pub max_hold_ms: Option<u32>,
+    pub relative_move: bool,
+    pub max_relative_delta: Option<u32>,
 }
 
 /// `action.submit` 的 params：主控向实时核提交的唯一动作块形式。

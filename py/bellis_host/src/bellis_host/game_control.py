@@ -1,7 +1,6 @@
 """Authorize and journal game directives from the director and operator."""
 
 import asyncio
-from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, replace
@@ -16,17 +15,22 @@ from bellis_common.telemetry import JsonlTelemetry, current_trace_id, new_trace_
 from bellis_common.wire_codec import ProtocolError
 
 from .game_knowledge import (
-    AUTONOMOUS_OBJECTIVE_DESC,
     GameKnowledge,
     GameKnowledgeService,
-    apply_objective_event,
     build_director_context,
-    build_objective_goal,
     merge_goal_knowledge,
 )
-from .game_knowledge import SessionObjective as SessionObjective
-from .game_knowledge import parse_game_directive as parse_game_directive
 from .game_link import GameLinkSnapshot, HostGameLink
+from .game_objective import (
+    ObjectiveTracker,
+    build_objective_goal,
+)
+from .game_objective import (
+    SessionObjective as SessionObjective,
+)
+from .game_objective import (
+    parse_game_directive as parse_game_directive,
+)
 from .narrative import StoryJournalService
 from .safety import EmergencySummary, HostMode, IntentRequest, SafetyCore, SafetyError
 from .store import HostStore, IntentSource, IntentState, StoreError
@@ -53,16 +57,11 @@ class GameController:
         self._stops: set[asyncio.Task[None]] = set()
         self._cancel_task: asyncio.Task[None] | None = None
         self._admission = asyncio.Lock()
-        self._objective: SessionObjective | None = None
+        self._obj = ObjectiveTracker()
         self._knowledge = knowledge
         self._story_journal = story_journal
-        self._operator_hints: deque[str] = deque(maxlen=6)
         self._last_dispatch: dict[str, object] | None = None
-        self._paused_for_takeover = False
-        self._auto_play_on_arm = False
-        self._emergency_halted = False
         self._active_continuous = False
-        self._queued_goal: ev.GoalSet | None = None
         self._queued_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
@@ -130,7 +129,7 @@ class GameController:
                 raise SafetyError("closed")
             if isinstance(command, ev.GoalSet):
                 entries = self._recall(self.link.snapshot(), [command.description, *command.hints])
-                command = merge_goal_knowledge(command, self._operator_hints, entries)
+                command = merge_goal_knowledge(command, self._obj.operator_hints, entries)
             stopping = isinstance(command, ev.GoalCancel | ev.PacingPause)
             caps = frozenset({"game.stop" if stopping else "game.control"})
             request = IntentRequest(
@@ -162,8 +161,8 @@ class GameController:
             if ack.accepted and isinstance(command, ev.GoalSet):
                 self._active_continuous = command.continuous
             if isinstance(command, ev.GoalCancel) and source == IntentSource.OPERATOR:
-                self._queued_goal = None
-                self._paused_for_takeover = False
+                self._obj.queued_goal = None
+                self._obj.paused_for_takeover = False
                 if command.reason != "operator_hint":
                     self.halt_auto_continue()
             return ack
@@ -232,70 +231,47 @@ class GameController:
         max_auto_steps: int = 12,
         autonomous: bool = False,
     ) -> SessionObjective:
-        self._paused_for_takeover = False
-        self._auto_play_on_arm = False
-        self._emergency_halted = False
-        self._objective = SessionObjective(
-            description.strip(),
+        return self._obj.set_objective(
+            description,
             auto_continue=auto_continue,
             max_auto_steps=max_auto_steps,
             autonomous=autonomous,
         )
-        return self._objective
 
     def clear_objective(self) -> None:
-        self.clear_operator_hints()
-        self._paused_for_takeover = False
-        self._auto_play_on_arm = False
-        self._emergency_halted = False
-        self._objective = None
-        self._queued_goal = None
+        self._obj.clear()
 
     def add_operator_hint(self, text: str) -> tuple[str, ...]:
-        hint = text.strip()[:160].rstrip()
-        if not hint:
-            raise ValueError("operator hint must be non-empty")
-        hint.encode("utf-8")
-        self._operator_hints.append(hint)
-        obj = self._objective
-        if (
-            obj is not None
-            and not obj.auto_continue
-            and not self._paused_for_takeover
-            and not self._emergency_halted
-            and (obj.autonomous or obj.completed_steps < obj.max_auto_steps)
-        ):
-            self._objective = replace(obj, auto_continue=True)
-        return self.operator_hints()
+        return self._obj.add_hint(text)
 
     def set_auto_play_on_arm(self, enabled: bool) -> None:
-        self._auto_play_on_arm = enabled
+        self._obj.auto_play_on_arm = enabled
         if enabled:
-            self._emergency_halted = False
+            self._obj.emergency_halted = False
 
     def clear_operator_hints(self) -> None:
-        self._operator_hints.clear()
+        self._obj.operator_hints.clear()
 
     def operator_hints(self) -> tuple[str, ...]:
-        return tuple(self._operator_hints)
+        return tuple(self._obj.operator_hints)
 
     def queue_goal(self, goal: ev.GoalSet) -> ev.GoalSet:
         if not self.link.connected:
             raise ch.ChannelError("closed", "game-agent is not connected")
         if self._closed or self._safety.snapshot().mode != HostMode.LIVE:
             raise SafetyError("queueing goal requires LIVE")
-        self._queued_goal = goal
+        self._obj.queued_goal = goal
         return goal
 
     def clear_queued_goal(self) -> None:
-        self._queued_goal = None
+        self._obj.queued_goal = None
 
     def take_queued_goal(self) -> ev.GoalSet | None:
-        goal, self._queued_goal = self._queued_goal, None
+        goal, self._obj.queued_goal = self._obj.queued_goal, None
         return goal
 
     def queued_goal_snapshot(self) -> dict[str, object] | None:
-        return None if self._queued_goal is None else asdict(self._queued_goal)
+        return None if self._obj.queued_goal is None else asdict(self._obj.queued_goal)
 
     def dispatch_queued(self, goal: ev.GoalSet) -> None:
         async def run() -> None:
@@ -307,66 +283,31 @@ class GameController:
         task.add_done_callback(self._queued_tasks.discard)
 
     def halt_auto_continue(self) -> None:
-        if self._objective is not None and self._objective.auto_continue:
-            self._objective = replace(self._objective, auto_continue=False)
+        self._obj.halt_auto_continue()
 
     def objective_snapshot(self) -> dict[str, object] | None:
-        if self._objective is None:
-            return None
-        return {
-            **asdict(self._objective),
-            "paused_for_takeover": self._paused_for_takeover,
-        }
+        return self._obj.snapshot()
 
     def resume_objective_after_takeover(self) -> bool:
-        obj = self._objective
-        if obj is None or (not obj.autonomous and obj.completed_steps >= obj.max_auto_steps):
-            self._paused_for_takeover = False
-            return False
-        if self._paused_for_takeover:
-            self._paused_for_takeover = False
-            self._objective = replace(obj, auto_continue=True)
-            return True
-        return obj.auto_continue and self.link.snapshot().active_goal_id is None
+        return self._obj.resume_after_takeover(active_goal_id=self.link.snapshot().active_goal_id)
 
     def activate_on_arm(self, *, allow_autonomous: bool | None = None) -> bool:
-        want_auto = self._auto_play_on_arm if allow_autonomous is None else allow_autonomous
-        self._auto_play_on_arm = False
-        if allow_autonomous is True:
-            self._emergency_halted = False
-        obj = self._objective
-        if obj is not None:
-            if obj.autonomous and not self._emergency_halted and not obj.auto_continue:
-                completed = 0 if obj.completed_steps >= obj.max_auto_steps else obj.completed_steps
-                self._paused_for_takeover = False
-                self._objective = replace(obj, completed_steps=completed, auto_continue=True)
-                return self.link.snapshot().active_goal_id is None
-            return self.resume_objective_after_takeover()
-        if (
-            want_auto
-            and not self._emergency_halted
-            and self.link.connected
-            and self.link.snapshot().active_goal_id is None
-        ):
-            self._paused_for_takeover = False
-            self._objective = SessionObjective(
-                AUTONOMOUS_OBJECTIVE_DESC,
-                auto_continue=True,
-                max_auto_steps=30,
-                autonomous=True,
-            )
-            return True
-        return False
+        snap = self.link.snapshot()
+        return self._obj.activate_on_arm(
+            allow_autonomous=allow_autonomous,
+            connected=self.link.connected,
+            active_goal_id=snap.active_goal_id,
+        )
 
     def is_autonomous_active(self) -> bool:
-        obj = self._objective
-        return obj is not None and (obj.auto_continue or self._paused_for_takeover)
+        obj = self._obj.objective
+        return obj is not None and (obj.auto_continue or self._obj.paused_for_takeover)
 
     def has_active_continuous_goal(self) -> bool:
         return self._active_continuous and self.link.snapshot().active_goal_id is not None
 
     def dispatch_objective_queued(self) -> bool:
-        obj = self._objective
+        obj = self._obj.objective
         if (
             obj is None
             or not obj.auto_continue
@@ -379,15 +320,50 @@ class GameController:
         self.dispatch_queued(build_objective_goal(obj))
         return True
 
-    async def push_hint_if_active(self, hints: tuple[str, ...]) -> bool:
-        if not (self.has_active_continuous_goal() and self.link.connected):
+    async def push_hint_if_active(
+        self,
+        hints: tuple[str, ...] = (),
+        avoid: tuple[str, ...] = (),
+        *,
+        scoped_mode_id: str = "",
+        scoped_anchor: str = "",
+        source: IntentSource = IntentSource.OPERATOR,
+        holder: str = "operator",
+    ) -> bool:
+        if not (self.has_active_continuous_goal() and self.link.connected and (hints or avoid)):
             return False
         with suppress(SafetyError, ch.ChannelError, ch.RpcError, ProtocolError):
-            ack = await self.dispatch(
-                ev.HintUpdate(hints=hints), source=IntentSource.OPERATOR, holder="operator"
-            )
+            cmd = ev.HintUpdate(hints, avoid, scoped_mode_id, scoped_anchor)
+            ack = await self.dispatch(cmd, source=source, holder=holder)
             return ack.accepted
         return False
+
+    def _schedule_mode_recall(self, game_id: str, mode_id: str, anchor: str) -> None:
+        if not (self._knowledge and mode_id and self.has_active_continuous_goal()):
+            return
+        entries: tuple[GameKnowledge, ...] = ()
+        with suppress(StoreError):
+            entries = self._knowledge.recall(game_id, mode_id=mode_id, screen_anchor=anchor)
+        tips = tuple(k.content for k in entries if k.kind == "tip" and len(k.content) <= 160)[:8]
+        avoids = tuple(k.content for k in entries if k.kind == "avoid" and len(k.content) <= 160)[
+            :8
+        ]
+        if tips or avoids:
+            eff_anchor = anchor or (entries[0].screen_anchor if entries else "")
+
+            async def _push() -> None:
+                await self.push_hint_if_active(
+                    tips,
+                    avoids,
+                    scoped_mode_id=mode_id,
+                    scoped_anchor=eff_anchor,
+                    source=IntentSource.SYSTEM,
+                    holder="operator",
+                )
+
+            task = asyncio.create_task(_push())
+            self._queued_tasks.add(task)
+            task.add_done_callback(self._queued_tasks.discard)
 
     def on_game_event(self, event: ev.FastEvent) -> None:
         replaced = (
@@ -399,10 +375,21 @@ class GameController:
             event.reason == ReleaseReason.EMERGENCY_STOP
             or event.verification in FATAL_VERIFICATIONS
         )
-        if fatal:
-            self._emergency_halted = True
-            self._auto_play_on_arm = False
-        if self._story_journal is not None and (gid := self.link.snapshot().game_id):
+        gid = self.link.snapshot().game_id
+        if self._knowledge is not None and gid:
+            if isinstance(event, ev.LessonOutcome):
+                with suppress(StoreError):
+                    self._knowledge.record_lesson_outcome(
+                        gid,
+                        mode_id=event.mode_id,
+                        screen_anchor=event.screen_anchor,
+                        content=event.content,
+                        kind=event.kind,
+                        verified=event.verified,
+                    )
+            elif isinstance(event, ev.ModeChanged) and event.mode_id:
+                self._schedule_mode_recall(gid, event.mode_id, event.screen_anchor)
+        if self._story_journal is not None and gid:
             if isinstance(event, ev.SceneObserved):
                 self._story_journal.observe_scene(gid, event.screen_kind, event.dialogue_line)
             elif (
@@ -412,18 +399,11 @@ class GameController:
                 self._story_journal.flush(gid)
         if isinstance(event, ev.GoalCompleted | ev.GoalStuck | ev.ControlReleased) and not replaced:
             self._active_continuous = False
-        if self._objective is not None:
-            self._objective, self._paused_for_takeover = apply_objective_event(
-                self._objective,
-                event,
-                replaced=replaced,
-                fatal=fatal,
-                paused_for_takeover=self._paused_for_takeover,
-            )
+        self._obj.on_event(event, replaced=replaced, fatal=fatal)
 
     async def cancel_for_stop(self, reason: str = "host_stopped") -> None:
-        self._paused_for_takeover = False
-        self._queued_goal = None
+        self._obj.paused_for_takeover = False
+        self._obj.queued_goal = None
         self.halt_auto_continue()
         if self.link.connected and self.link.snapshot().active_goal_id is not None:
             if self._cancel_task is None or self._cancel_task.done():
@@ -440,15 +420,24 @@ class GameController:
 
     def _recall(self, snap: GameLinkSnapshot, texts: Sequence[str]) -> tuple[GameKnowledge, ...]:
         if self._knowledge and snap.game_id:
+            obj = self._obj.objective
             queries = [
-                self._objective.description if self._objective else "",
+                obj.description if obj else "",
                 snap.active_goal_description or "",
                 *texts,
                 *snap.recent_narrative,
             ]
             with suppress(StoreError):
-                return self._knowledge.recall(snap.game_id, query_texts=queries)
+                return self._knowledge.recall(
+                    snap.game_id, query_texts=queries, mode_id=snap.active_mode
+                )
         return ()
+
+    def story_snapshot(self, game_id: str | None = None) -> dict[str, object] | None:
+        if self._story_journal is None:
+            return None
+        gid = game_id or self.link.snapshot().game_id
+        return self._story_journal.director_snapshot(gid)
 
     def director_context(self, events: Sequence[ev.FastEvent]) -> dict[str, object]:
         snap = self.link.snapshot()
@@ -460,20 +449,18 @@ class GameController:
             objective=self.objective_snapshot(),
             events=obs,
             knowledge=self._recall(snap, texts),
-            operator_hints=tuple(self._operator_hints),
+            operator_hints=self.operator_hints(),
             last_dispatch=self._last_dispatch,
-            observed_story=(
-                self._story_journal.director_snapshot(snap.game_id) if self._story_journal else None
-            ),
+            observed_story=self.story_snapshot(snap.game_id),
         )
 
     async def close(self) -> None:
         self._closed = True
-        self._queued_goal = None
+        self._obj.queued_goal = None
         if self._off:
             self._off()
             self._off = None
-        await asyncio.sleep(0)  # Admit queued emergency callbacks before closing the pipe.
+        await asyncio.sleep(0)
         await asyncio.gather(*self._stops, *self._queued_tasks, return_exceptions=True)
         if self._cancel_task:
             await asyncio.gather(self._cancel_task, return_exceptions=True)

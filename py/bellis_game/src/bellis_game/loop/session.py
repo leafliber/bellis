@@ -382,7 +382,12 @@ class GameSession:
             self._loop = loop
             self._active_task = goals.create_task(self._run_goal(cmd, loop, self._control))
         elif isinstance(cmd, ev.HintUpdate):
-            if self._loop is None or not self._loop.update_hints(cmd.hints, cmd.avoid):
+            if self._loop is None or not self._loop.update_hints(
+                cmd.hints,
+                cmd.avoid,
+                scoped_mode_id=cmd.scoped_mode_id,
+                scoped_anchor=cmd.scoped_anchor,
+            ):
                 return ev.CommandAck(False, "idle")
         elif isinstance(cmd, ev.GoalCancel | ev.DecisionResolved):
             if self._control is None:

@@ -50,6 +50,8 @@ pub struct Policy {
     hold_keys: HashSet<u16>,
     hold_buttons: HashSet<MouseButton>,
     max_hold: Option<Duration>,
+    relative_move: bool,
+    max_relative_delta: Option<u32>,
 }
 
 /// 提交时持续状态或一次性动作不在白名单内。
@@ -95,6 +97,16 @@ impl Policy {
         if policy.max_hold_ms == Some(0) {
             return Err("max_hold_ms 须大于 0".into());
         }
+        if policy.relative_move != policy.max_relative_delta.is_some() {
+            return Err("允许相对位移时必须给出 max_relative_delta，不允许时须为 null".into());
+        }
+        if let Some(delta) = policy.max_relative_delta
+            && !(1..=2400).contains(&delta)
+        {
+            return Err(format!(
+                "max_relative_delta 须在 1..=2400 之间，得到 {delta}"
+            ));
+        }
         Ok(Self {
             click_buttons: policy.click_buttons.iter().copied().collect(),
             press_keys: policy.press_keys.iter().copied().collect(),
@@ -109,6 +121,8 @@ impl Policy {
             max_hold: policy
                 .max_hold_ms
                 .map(|ms| Duration::from_millis(u64::from(ms))),
+            relative_move: policy.relative_move,
+            max_relative_delta: policy.max_relative_delta,
         })
     }
 
@@ -188,7 +202,22 @@ impl Policy {
                 }
                 Ok(())
             }
-            Action::MouseMove(_) => Err(NotAllowed("不允许相对位移".into())),
+            Action::MouseMove(moved) => {
+                if !self.relative_move {
+                    return Err(NotAllowed("不允许相对位移".into()));
+                }
+                if moved.dx == 0 && moved.dy == 0 {
+                    return Err(NotAllowed("相对位移不能为零".into()));
+                }
+                let max_delta = self.max_relative_delta.unwrap_or(0);
+                if moved.dx.unsigned_abs() > max_delta || moved.dy.unsigned_abs() > max_delta {
+                    return Err(NotAllowed(format!(
+                        "相对位移 ({}, {}) 超出单次上限 {max_delta}",
+                        moved.dx, moved.dy
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -236,6 +265,8 @@ mod tests {
             hold_keys: vec![0x11],
             hold_buttons: vec![MouseButton::Right],
             max_hold_ms: Some(2000),
+            relative_move: false,
+            max_relative_delta: None,
         }
     }
 
@@ -337,5 +368,29 @@ mod tests {
         assert!(!policy.point_allowed(10, 10, 100, 100));
         assert!(policy.within_rate(1));
         assert!(!policy.within_rate(2));
+
+        let mut rel_cfg = base();
+        rel_cfg.relative_move = true;
+        assert!(Policy::parse(&rel_cfg).is_err());
+        rel_cfg.max_relative_delta = Some(600);
+        let rel_policy = Policy::parse(&rel_cfg).unwrap();
+        assert!(
+            rel_policy
+                .allows_action(&Action::MouseMove(MouseMove {
+                    id: 7,
+                    dx: -320,
+                    dy: 40,
+                }))
+                .is_ok()
+        );
+        assert!(
+            rel_policy
+                .allows_action(&Action::MouseMove(MouseMove {
+                    id: 8,
+                    dx: 700,
+                    dy: 0,
+                }))
+                .is_err()
+        );
     }
 }

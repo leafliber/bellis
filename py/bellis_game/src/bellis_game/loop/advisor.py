@@ -281,7 +281,7 @@ async def run_advisor_turn(
     query_sanitizer: Callable[[str], str] | None = None,
     snippet_scrubber: Callable[[list[dict[str, str]]], list[dict[str, str]]] | None = None,
     mode_prompt: str = "",
-    on_hypothesis: Callable[[CandidateHypothesis], None] | None = None,
+    on_hypothesis: Callable[[CandidateHypothesis], object] | None = None,
 ) -> tuple[ev.GoalCompleted | ev.GoalStuck | None, skills.AgentDecision | None, bool]:
     _ = adv_sig
     prev_milestone = cont.notebook.active_milestone()

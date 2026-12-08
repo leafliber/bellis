@@ -32,6 +32,11 @@
     active: ["进行中", "ok"], done: ["已完成", "ok"],
     pending: ["待执行", "off"], skipped: ["已跳过", "warn"],
   };
+  const KNOWLEDGE_STATUS = {
+    promoted: ["已晋升", "ok"],
+    verified: ["已核验待复现", "warn"],
+    quarantined: ["已隔离", "err"],
+  };
   const PRESETS = {
     "auto-play": {
       mode: "autonomous", steps: 30, arm: true, desc: "",
@@ -169,7 +174,7 @@
 
     setPill("pill-core", "游戏核 · " + (permit.connected ? "已连接" : "未连接"), permit.connected ? "ok" : "off");
     setPill("pill-agent", "游戏端 · " + (game.connected ? (game.display_name || "已连接") : "未连接"), game.connected ? "ok" : "off");
-    const winExtras = [SCREENS[game.screen_kind], VOICES[game.voice_state]].filter(Boolean).join(" · ");
+    const winExtras = [game.active_mode && ("模式:" + game.active_mode), SCREENS[game.screen_kind], VOICES[game.voice_state]].filter(Boolean).join(" · ");
     if (!permit.connected) {
       setPill("pill-window", "游戏窗口 · 未知", "off");
     } else {
@@ -413,8 +418,15 @@
       if (isSessionEnded() || request !== knowledgeRequest) return;
       const items = entries.map(entry => {
         const row = document.createElement("li");
+        const [stLabel, stTone] = KNOWLEDGE_STATUS[entry.status] || [entry.status || "已晋升", "ok"];
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.dataset.state = stTone;
+        badge.textContent = stLabel;
+        const scope = [entry.game_id, entry.mode_id, entry.screen_anchor].filter(Boolean).join("/");
+        const stats = entry.pass_count != null ? ` (✓${entry.pass_count}/✗${entry.fail_count || 0})` : "";
         const label = document.createElement("span");
-        label.textContent = `[${entry.game_id} · ${entry.kind} · ${entry.source}] ${entry.content} `;
+        label.textContent = ` [${scope} · ${entry.kind} · ${entry.source}${stats}] ${entry.content} `;
         const remove = document.createElement("button");
         remove.type = "button";
         remove.textContent = "删除";
@@ -428,7 +440,7 @@
           } catch (error) { setFeedback(error.message, "err"); }
           finally { remove.disabled = isSessionEnded(); }
         });
-        row.append(label, remove);
+        row.append(badge, label, remove);
         return row;
       });
       if (!items.length) {
@@ -440,12 +452,36 @@
     } catch (error) { setFeedback(error.message, "err"); }
   }
 
+  async function loadStoryJournal() {
+    const list = el("story-episodes-list");
+    if (!list || isSessionEnded()) return;
+    try {
+      const {story} = await api("game/story");
+      const eps = story?.episodes || [];
+      if (!eps.length) {
+        const empty = document.createElement("li");
+        empty.className = "muted";
+        empty.textContent = "暂无已落盘剧情幕次";
+        list.replaceChildren(empty);
+        return;
+      }
+      list.replaceChildren(...eps.slice().reverse().map(ep => {
+        const li = document.createElement("li");
+        const sp = (ep.speakers || []).length ? `（${ep.speakers.join("、")}）` : "";
+        li.textContent = `#${ep.id}${sp} ${ep.summary}`;
+        return li;
+      }));
+    } catch (error) { setFeedback(error.message, "err"); }
+  }
+
   el("refresh-game-knowledge").addEventListener("click", loadKnowledge);
+  el("refresh-story-journal")?.addEventListener("click", loadStoryJournal);
   onTabChange(id => {
     if (id === "tab-data") {
       const gameId = el("knowledge-game-id");
       if (!gameId.value) gameId.value = getStatus()?.game_link?.game_id || "";
       loadKnowledge();
+      loadStoryJournal();
     }
   });
   el("game-knowledge-form").addEventListener("submit", async event => {
@@ -454,14 +490,20 @@
     const original = input.value;
     const result = await runAction(el("add-game-knowledge"), () => api("game/knowledge", {
       game_id: el("knowledge-game-id").value.trim(),
-      kind: el("knowledge-kind").value, content: original.trim(),
+      kind: el("knowledge-kind").value,
+      mode_id: el("knowledge-mode-id")?.value.trim() || "",
+      screen_anchor: el("knowledge-anchor")?.value.trim() || "",
+      content: original.trim(),
     }), "已保存游戏长期经验");
     if (result?.ok) {
       if (input.value === original) input.value = "";
       await loadKnowledge();
     }
   });
-  onSessionEnded(() => el("game-knowledge-list").replaceChildren());
+  onSessionEnded(() => {
+    el("game-knowledge-list").replaceChildren();
+    el("story-episodes-list")?.replaceChildren();
+  });
 
   el("btn-hint-clear").addEventListener("click", () => {
     runAction(el("btn-hint-clear"), () => api("game/hint", {clear: true}), "已清空纠偏提示");

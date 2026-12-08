@@ -146,6 +146,30 @@ class HoldKeyProposal:
 
 
 @dataclass(frozen=True, slots=True)
+class CameraTurnProposal:
+    dx: int
+    dy: int = 0
+    reason: str = ""
+    expected_effect: str = ""
+
+    def __post_init__(self) -> None:
+        if type(self.dx) is not int or type(self.dy) is not int:
+            raise ProposalError("camera_turn dx and dy must be integers")
+        if self.dx == 0 and self.dy == 0:
+            raise ProposalError("camera_turn requires non-zero dx or dy")
+        if not (-2400 <= self.dx <= 2400 and -1200 <= self.dy <= 1200):
+            raise ProposalError("camera_turn dx/dy outside allowed bounds")
+
+
+@dataclass(frozen=True, slots=True)
+class AltClickProposal:
+    nx: float
+    ny: float
+    target: str
+    expected_effect: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class WaitProposal:
     duration_ms: int
     reason: str = ""
@@ -184,7 +208,15 @@ class AskDecisionProposal:
             raise ProposalError("expected 2 to 4 distinct non-empty options")
 
 
-type InputProposal = ClickProposal | KeyProposal | ScrollProposal | DragProposal | HoldKeyProposal
+type InputProposal = (
+    ClickProposal
+    | AltClickProposal
+    | KeyProposal
+    | ScrollProposal
+    | DragProposal
+    | HoldKeyProposal
+    | CameraTurnProposal
+)
 type ActionProposal = (
     InputProposal | WaitProposal | DoneProposal | StopProposal | AskDecisionProposal
 )
@@ -193,6 +225,8 @@ type ActionProposal = (
 def describe_input(proposal: InputProposal) -> tuple[str, str]:
     if isinstance(proposal, ClickProposal):
         return "click", f"{proposal.target} ({proposal.nx}, {proposal.ny})"
+    if isinstance(proposal, AltClickProposal):
+        return "alt_click", f"{proposal.target} ({proposal.nx}, {proposal.ny})"
     if isinstance(proposal, ScrollProposal):
         return "scroll", f"{proposal.target} ({proposal.nx}, {proposal.ny}, {proposal.notches:+d})"
     if isinstance(proposal, DragProposal):
@@ -200,6 +234,8 @@ def describe_input(proposal: InputProposal) -> tuple[str, str]:
         return "drag", f"{proposal.target} ({pts})"
     if isinstance(proposal, HoldKeyProposal):
         return "hold_key", f"{proposal.key} ({proposal.duration_ms} ms)"
+    if isinstance(proposal, CameraTurnProposal):
+        return "camera_turn", f"dx={proposal.dx:+d}, dy={proposal.dy:+d}"
     return "key_press", proposal.key
 
 
@@ -231,11 +267,13 @@ _OPT = {"target", "expected_effect", "reason"}
 _PT = {"nx", "ny", "x", "y", "bbox_2d"}
 _ACTION_FIELDS = {
     "click": _PT | _OPT,
+    "alt_click": _PT | _OPT,
     "key_press": {"key"} | _OPT,
     "scroll": _PT | {"notches"} | _OPT,
     "drag": {"from_bbox_2d", "to_bbox_2d", "from_x", "from_y", "to_x", "to_y", "duration_ms"}
     | _OPT,
     "hold_key": {"key", "duration_ms"} | _OPT,
+    "camera_turn": {"dx", "dy"} | _OPT,
     "wait": {"duration_ms", "reason", "expected_effect"},
     "ask_decision": {"question", "options", "reason"},
     "done": {"evidence", "reason"},
@@ -294,6 +332,12 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
             proposal = ClickProposal(
                 nx, ny, _text(cleaned.get("target"), "target"), optional("expected_effect")
             )
+        case "alt_click":
+            optional("reason")
+            nx, ny = _extract_coords(cleaned, "bbox_2d", "x", "y", allow_norm=True)
+            proposal = AltClickProposal(
+                nx, ny, _text(cleaned.get("target"), "target"), optional("expected_effect")
+            )
         case "key_press":
             optional("target")
             proposal = KeyProposal(
@@ -328,6 +372,14 @@ def parse_agent_decision(raw: Mapping[str, object]) -> AgentDecision:
             proposal = HoldKeyProposal(
                 _text(cleaned.get("key"), "key"),
                 _whole_int(cleaned.get("duration_ms"), "duration_ms"),
+                optional("reason"),
+                optional("expected_effect"),
+            )
+        case "camera_turn":
+            optional("target")
+            proposal = CameraTurnProposal(
+                _whole_int(cleaned.get("dx"), "dx"),
+                _whole_int(cleaned.get("dy", 0), "dy"),
                 optional("reason"),
                 optional("expected_effect"),
             )

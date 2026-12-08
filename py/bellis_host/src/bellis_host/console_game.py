@@ -89,17 +89,30 @@ class GameConsoleApi:
                 return {"entries": [asdict(item) for item in entries]}
             if method == "POST":
                 kind = data.get("kind", "tip")
-                if data.keys() - {"game_id", "content", "kind"} or kind not in ("tip", "avoid"):
+                allowed = {"game_id", "content", "kind", "mode_id", "screen_anchor"}
+                mode_id = data.get("mode_id", "")
+                anchor = data.get("screen_anchor", "")
+                if (
+                    data.keys() - allowed
+                    or kind not in ("tip", "avoid")
+                    or not isinstance(mode_id, str)
+                    or not isinstance(anchor, str)
+                ):
                     raise HttpError(400)
                 entry = self.knowledge.learn(
                     require_text(data, "game_id"),
                     require_text(data, "content"),
                     kind=kind,
                     source="operator",
+                    mode_id=mode_id,
+                    screen_anchor=anchor,
                 )
                 if not entry:
                     raise HttpError(400, "blocked")
                 return {"ok": True, "entry": asdict(entry)}
+        if path == "/api/game/story" and method == "GET":
+            snap = self.game.story_snapshot() if self.game is not None else None
+            return {"story": snap or {"episodes": [], "observed_characters": []}}
         if path == "/api/game/knowledge/delete" and method == "POST":
             entry_id = data.get("id")
             if data.keys() != {"id"} or type(entry_id) is not int or entry_id < 1:

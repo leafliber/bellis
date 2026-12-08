@@ -3,6 +3,7 @@
 //! 全部状态受单一 `Mutex` 保护：每次状态变更都在锁内先完成物理抬起，再把通知（[`Notices`]）交回
 //! 调用方在锁外异步投递，释放路径绝不等网络写入也不碰采集锁。
 
+mod curve;
 mod execute;
 pub(crate) mod lease;
 mod permit;

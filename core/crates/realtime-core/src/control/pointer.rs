@@ -1,7 +1,11 @@
-//! 非阻塞拟真鼠标轨迹与拖拽状态机：由 `Control::run_scheduler` 按纳秒定时步进，绝不阻塞控制锁。
+//! 非阻塞拟真鼠标轨迹、平滑拖拽与 100Hz 相对视角转动状态机。
 
 use std::collections::VecDeque;
 
+use super::curve::{
+    CurveSpec, MS, Waypoint, WaypointStep, approach_path, build_curve_waypoints,
+    build_relative_waypoints, seed, to_i32,
+};
 use super::plan::{Outcomes, nanos};
 use super::state::State;
 use super::{Limits, Notices};
@@ -9,24 +13,15 @@ use crate::capture::FrameStatus;
 use crate::clock;
 use crate::input::{Inject, Momentary};
 use crate::protocol::{
-    ActionOutcome, Drag, DropReason, Dropped, Executed, MouseButton, ReleaseReason, Uncertain,
+    ActionOutcome, Drag, DropReason, Dropped, Executed, MouseButton, MouseMove, ReleaseReason,
+    Uncertain,
 };
 
-const MS: u64 = 1_000_000;
-const STEP_NS: u64 = 10 * MS;
 const HOVER_SETTLE_NS: u64 = 30 * MS;
 const SCROLL_SETTLE_NS: u64 = 25 * MS;
 const DRAG_PRESS_HOLD_NS: u64 = 70 * MS;
 const DRAG_RELEASE_SETTLE_NS: u64 = 95 * MS;
 const DRAG_SAFETY_MARGIN_NS: u64 = 500 * MS;
-const MIN_GLIDE_DISTANCE_PX: f64 = 2.0;
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Waypoint {
-    pub(super) at_ns: u64,
-    pub(super) x: i32,
-    pub(super) y: i32,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum PointerFinish {
@@ -45,6 +40,7 @@ pub(super) enum PointerFinish {
         duration_ns: u64,
     },
     DragRelease,
+    RelativeDone,
 }
 
 #[derive(Debug)]
@@ -55,16 +51,7 @@ pub(super) struct PointerOp {
     pub(super) waypoints: VecDeque<Waypoint>,
     pub(super) finish_at_ns: u64,
     pub(super) finish: PointerFinish,
-}
-
-#[derive(Clone, Copy)]
-struct CurveSpec {
-    start_ns: u64,
-    duration_ns: u64,
-    seed: u64,
-    arc_scale: f64,
-    max_arc_px: f64,
-    max_steps: u64,
+    pub(super) started_effect: bool,
 }
 
 impl PointerOp {
@@ -76,6 +63,10 @@ impl PointerOp {
 
     pub(super) fn is_dragging(&self) -> bool {
         matches!(self.finish, PointerFinish::DragRelease)
+    }
+
+    pub(super) fn is_relative(&self) -> bool {
+        matches!(self.finish, PointerFinish::RelativeDone)
     }
 
     pub(super) fn click(
@@ -98,6 +89,7 @@ impl PointerOp {
                 y: click.y,
                 button: click.button,
             },
+            started_effect: false,
         })
     }
 
@@ -119,6 +111,7 @@ impl PointerOp {
             finish: PointerFinish::Scroll {
                 notches: scroll.notches,
             },
+            started_effect: false,
         })
     }
 
@@ -147,108 +140,27 @@ impl PointerOp {
                 button: drag.button,
                 duration_ns: u64::from(drag.duration_ms).saturating_mul(MS),
             },
+            started_effect: false,
         }
     }
-}
 
-fn to_i32(value: u32) -> i32 {
-    i32::try_from(value).unwrap_or(i32::MAX)
-}
-
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-fn seed(action_id: u64, now: u64, from: (i32, i32), to: (i32, i32)) -> u64 {
-    let packed = (u64::from(from.0.cast_unsigned()) << 32) ^ u64::from(from.1.cast_unsigned());
-    let dest = (u64::from(to.0.cast_unsigned()) << 32) ^ u64::from(to.1.cast_unsigned());
-    splitmix64(action_id ^ now.rotate_left(13) ^ packed ^ dest.rotate_right(7))
-}
-
-fn min_jerk(u: f64) -> f64 {
-    let u2 = u * u;
-    let u3 = u2 * u;
-    u3 * (10.0 + u * (-15.0 + 6.0 * u))
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn approach_duration_ns(dist: f64) -> u64 {
-    let ms = (65.0 + dist * 0.22).clamp(70.0, 380.0);
-    (ms.round() as u64).saturating_mul(MS)
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn build_curve_waypoints(from: (i32, i32), to: (i32, i32), spec: CurveSpec) -> VecDeque<Waypoint> {
-    let dx = f64::from(to.0) - f64::from(from.0);
-    let dy = f64::from(to.1) - f64::from(from.1);
-    let dist = dx.hypot(dy);
-    if dist <= MIN_GLIDE_DISTANCE_PX {
-        return VecDeque::new();
+    pub(super) fn relative_move(
+        block_seq: u64,
+        base_frame: u64,
+        moved: &MouseMove,
+        now: u64,
+    ) -> Option<Self> {
+        let (waypoints, finish_at_ns) = build_relative_waypoints(moved.dx, moved.dy, now)?;
+        Some(Self {
+            block_seq,
+            action_id: moved.id,
+            base_frame,
+            waypoints,
+            finish_at_ns,
+            finish: PointerFinish::RelativeDone,
+            started_effect: false,
+        })
     }
-    let steps = (spec.duration_ns / STEP_NS).clamp(2, spec.max_steps);
-    let unit_rand = ((spec.seed >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
-    let sign = if spec.seed & 1 == 0 { 1.0 } else { -1.0 };
-    let mag = if dist >= 40.0 {
-        0.25 + 0.75 * unit_rand
-    } else {
-        unit_rand
-    };
-    let bow = sign * mag * (dist * spec.arc_scale).min(spec.max_arc_px);
-    let ctrl_x = f64::midpoint(f64::from(from.0), f64::from(to.0)) - (dy / dist) * bow;
-    let ctrl_y = f64::midpoint(f64::from(from.1), f64::from(to.1)) + (dx / dist) * bow;
-
-    let mut out = VecDeque::with_capacity(usize::try_from(steps).unwrap_or(64));
-    for step in 1..=steps {
-        let at_ns = spec
-            .start_ns
-            .saturating_add(spec.duration_ns.saturating_mul(step) / steps);
-        let (x, y) = if step == steps {
-            to
-        } else {
-            let u = (step as f64) / (steps as f64);
-            let s = min_jerk(u);
-            let inv = 1.0 - s;
-            let px =
-                inv * inv * f64::from(from.0) + 2.0 * inv * s * ctrl_x + s * s * f64::from(to.0);
-            let py =
-                inv * inv * f64::from(from.1) + 2.0 * inv * s * ctrl_y + s * s * f64::from(to.1);
-            (px.round() as i32, py.round() as i32)
-        };
-        out.push_back(Waypoint { at_ns, x, y });
-    }
-    out
-}
-
-fn approach_path(
-    from: (i32, i32),
-    to: (i32, i32),
-    now: u64,
-    curve_seed: u64,
-) -> Option<(VecDeque<Waypoint>, u64)> {
-    let dist = (f64::from(to.0) - f64::from(from.0)).hypot(f64::from(to.1) - f64::from(from.1));
-    if dist <= MIN_GLIDE_DISTANCE_PX {
-        return None;
-    }
-    let duration_ns = approach_duration_ns(dist);
-    let waypoints = build_curve_waypoints(
-        from,
-        to,
-        CurveSpec {
-            start_ns: now,
-            duration_ns,
-            seed: curve_seed,
-            arc_scale: 0.12,
-            max_arc_px: 36.0,
-            max_steps: 48,
-        },
-    );
-    if waypoints.is_empty() {
-        return None;
-    }
-    Some((waypoints, now.saturating_add(duration_ns)))
 }
 
 impl State {
@@ -282,10 +194,22 @@ impl State {
                 && wp.at_ns <= now
             {
                 op.waypoints.pop_front();
-                match self.ledger.move_cursor(wp.x, wp.y) {
+                let res = match wp.step {
+                    WaypointStep::Abs { x, y } => self.ledger.move_cursor(x, y),
+                    WaypointStep::Rel { dx, dy } => self.ledger.move_relative(dx, dy),
+                };
+                match res {
                     Inject::Done => {
+                        if matches!(wp.step, WaypointStep::Rel { .. }) {
+                            op.started_effect = true;
+                        }
                         self.pointer = Some(op);
                         continue;
+                    }
+                    Inject::FocusChanged if matches!(wp.step, WaypointStep::Rel { .. }) => {
+                        op.started_effect = true;
+                        self.abort_pointer(&op, ReleaseReason::FocusLost, false, notices);
+                        return;
                     }
                     Inject::FocusLost | Inject::FocusChanged => {
                         self.abort_pointer(&op, ReleaseReason::FocusLost, false, notices);
@@ -313,7 +237,7 @@ impl State {
         notices: &mut Notices,
     ) {
         let producer = self.current_producer();
-        if !op.is_dragging() && frames.geometry_changed_since(op.base_frame) {
+        if !op.is_dragging() && !op.is_relative() && frames.geometry_changed_since(op.base_frame) {
             let mut out = Outcomes::default();
             out.add(
                 op.block_seq,
@@ -352,6 +276,9 @@ impl State {
                 } else {
                     self.abort_pointer(op, ReleaseReason::InjectionBlocked, true, notices);
                 }
+            }
+            PointerFinish::RelativeDone => {
+                self.record_pointer_executed(op.block_seq, op.action_id, now, notices);
             }
         }
     }
@@ -403,6 +330,7 @@ impl State {
                     .saturating_add(duration_ns)
                     .saturating_add(DRAG_RELEASE_SETTLE_NS),
                 finish: PointerFinish::DragRelease,
+                started_effect: true,
             });
         } else {
             self.fail_pointer_inject(op, res, notices);
@@ -475,7 +403,7 @@ impl State {
         notices: &mut Notices,
     ) {
         let mut first = Outcomes::default();
-        let outcome = if op.is_dragging() {
+        let outcome = if op.is_dragging() || op.started_effect {
             ActionOutcome::Uncertain(Uncertain {
                 id: op.action_id,
                 at_ns: clock::now_ns(),

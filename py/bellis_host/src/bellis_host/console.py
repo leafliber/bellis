@@ -193,7 +193,7 @@ class ConsoleServer:
         }
 
     async def _api(self, method: str, path: str, data: Data) -> Data:
-        if path in {"/api/game/knowledge", "/api/game/knowledge/delete"}:
+        if path in {"/api/game/knowledge", "/api/game/knowledge/delete", "/api/game/story"}:
             return self._game_api.handle_knowledge(method, path, data)
         if path in {"/api/memories", "/api/memories/delete"}:
             return handle_memory_api(self.memory, method, path, data)
