@@ -63,7 +63,7 @@ class HostGameLink:
         self._last_outcome: ev.LoopOutcome | None = None
         self._voice_state = "unknown"
         self._screen_kind = "unknown"
-        self._narrative: deque[str] = deque(maxlen=8)
+        self._narrative: deque[str] = deque(maxlen=30)
         self._phase = "idle"
         self._current_step = 0
         self._max_steps = 0

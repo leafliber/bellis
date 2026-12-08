@@ -29,6 +29,7 @@ from .game_link import GameLinkConfig, HostGameLink
 from .game_permit import GamePermitConfig, HostGamePermit
 from .llm_manager import HostLlmManager
 from .memory import MemoryConfig, PublicMemoryService
+from .narrative import StoryJournalService
 from .obs import ObsClient, ObsConfig, ObsError
 from .preflight import HostPreflight
 from .safety import EmergencySummary, HostMode, LeaseUpdate, SafetyConfig, SafetyCore
@@ -239,6 +240,7 @@ class HostApp:
             stack.callback(self.safety.on_lease_update(close_on_revoke))
         self.memory = PublicMemoryService(self.store, cfg.memory)
         self.game_knowledge = GameKnowledgeService(self.store)
+        self.story_journal = StoryJournalService(self.store)
         self.audience = AudienceHub(self.safety, self.store)
         path = cfg.registry_path(cfg.llm_config_path, "llm_config.json")
         self.llm_manager = HostLlmManager(
@@ -268,6 +270,7 @@ class HostApp:
             permit_armed=lambda: self.game_permit.armed,
             telemetry=telemetry,
             knowledge=self.game_knowledge,
+            story_journal=self.story_journal,
         )
         stack.push_async_callback(self.game.close)
         self.director = SlowDirector(

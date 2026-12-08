@@ -29,6 +29,7 @@ from .game_link import GameLinkConfig, GameLinkSnapshot, HostGameLink
 from .game_permit import GamePermitConfig, GamePermitSnapshot, HostGamePermit
 from .llm_manager import HostLlmManager
 from .memory import MemoryConfig, PublicMemory, PublicMemoryService
+from .narrative import ObservedLore, StoryEpisode, StoryJournalService
 from .obs import (
     EmergencyOutcome,
     ObsClient,
@@ -180,6 +181,7 @@ __all__ = [
     "MinimaxConfig",
     "MouthTracker",
     "ObsClient",
+    "ObservedLore",
     "ObsConfig",
     "ObsError",
     "ObsRequestResult",
@@ -208,6 +210,8 @@ __all__ = [
     "StageServer",
     "StartInfo",
     "StoreError",
+    "StoryEpisode",
+    "StoryJournalService",
     "TtsChunk",
     "TtsConfigError",
     "TtsConfigStore",

@@ -12,6 +12,8 @@ from threading import RLock
 from typing import Literal, cast
 from uuid import uuid4
 
+from bellis_common.spoilers import SPOILER_MASK_NOTICE, looks_like_spoiler_danmaku
+
 from .safety import IntentRequest, SafetyCore, SafetyError
 from .store import HostStore, IntentSource, IntentState
 
@@ -62,6 +64,7 @@ class DanmakuCandidate:
     viewer_name: str
     text: str
     count: int
+    spoiler_risk: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,16 +123,24 @@ class AudienceHub:
             self._queue.append((sanitize_name(viewer_name), text))
         return True
 
-    def drain_candidates(self) -> tuple[DanmakuCandidate, ...]:
+    def drain_candidates(self, *, mask_spoilers: bool = True) -> tuple[DanmakuCandidate, ...]:
         merged: dict[str, DanmakuCandidate] = {}
         with self._lock:
             while self._queue:
                 name, text = self._queue.popleft()
-                key = normalize_ballot(text) or text
+                spoiler = mask_spoilers and looks_like_spoiler_danmaku(text)
+                shown = SPOILER_MASK_NOTICE if spoiler else text
+                key = "__spoiler__" if spoiler else (normalize_ballot(text) or text)
                 if candidate := merged.get(key):
                     merged[key] = replace(candidate, count=candidate.count + 1)
                 elif len(merged) < self._limit:
-                    merged[key] = DanmakuCandidate(f"c-{len(merged) + 1}", name, text, 1)
+                    merged[key] = DanmakuCandidate(
+                        f"c-{len(merged) + 1}",
+                        name,
+                        shown,
+                        1,
+                        spoiler_risk=spoiler,
+                    )
         return tuple(merged.values())
 
     def start_vote(

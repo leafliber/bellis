@@ -300,6 +300,7 @@ def build_director_context(
     knowledge: Sequence[GameKnowledge],
     operator_hints: Sequence[str],
     last_dispatch: dict[str, object] | None,
+    observed_story: dict[str, object] | None = None,
 ) -> dict[str, object]:
     entries = [{"content": k.content, "kind": k.kind, "source": k.source} for k in knowledge]
     return {
@@ -310,6 +311,7 @@ def build_director_context(
         **({"knowledge": entries} if entries else {}),
         **({"operator_hints": list(operator_hints)} if operator_hints else {}),
         **({"last_dispatch": last_dispatch} if last_dispatch else {}),
+        **({"observed_story": observed_story} if observed_story else {}),
     }
 
 

@@ -1,4 +1,4 @@
-"""Per-step acquisition, rescue execution, guard recording, and telemetry span emission."""
+"""Per-step acquisition, OCR dialogue fast-path, rescue execution, and telemetry spans."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from . import guards as loop_guards
 from .events import ControlReleased, GoalCompleted, GoalSet, GoalStuck, LoopOutcome
 from .troubleshooter import Troubleshooter
 
-type ReadyStep = tuple[RingFrame, bytes, vision.FrameTransform, skills.AgentDecision, bool]
+type ReadyStep = tuple[RingFrame, bytes, vision.FrameTransform, skills.AgentDecision, bool, bool]
 type PendingRescue = tuple[RingFrame, bytes, skills.AgentDecision]
 type HoldContext = Callable[[], AbstractAsyncContextManager[None] | AsyncGenerator[None]]
 _NON_INPUT = (skills.AskDecisionProposal, skills.DoneProposal, skills.StopProposal)
@@ -54,6 +54,7 @@ class StepContext:
         guards: loop_guards.SessionGuards,
         troubleshooter: Troubleshooter,
         voice: events.VoiceMonitor | None,
+        ocr: vision.OcrEngine | None,
         telemetry: JsonlTelemetry | None,
         on_step: Callable[[events.ActionRecord], None] | None,
         on_event: Callable[[events.DecisionEvent], None] | None,
@@ -67,12 +68,17 @@ class StepContext:
         self.guards = guards
         self.troubleshooter = troubleshooter
         self.voice = voice
+        self.ocr = ocr
         self.telemetry = telemetry
         self.on_step = on_step
         self.on_event = on_event
         self.on_progress = on_progress
         self.pending: loop_guards.PendingInput | None = None
         self.pending_rescue: PendingRescue | None = None
+        self.story_buffer: deque[str] = deque(maxlen=30)
+        self.last_screen_kind = ""
+        self.fast_diag_line = ""
+        self.fast_diag_repeats = 0
         self.steps = 0
         self.last_frame: int | None = None
         self.trace_id = ""
@@ -85,6 +91,30 @@ class StepContext:
 
     def aborted(self, control: events.LoopControl) -> bool:
         return self.executor.control_released or control.cancelled
+
+
+async def _scan_dialogue(
+    ctx: StepContext, frame: RingFrame
+) -> tuple[vision.DialogueObservation | None, dict[str, object] | None]:
+    if ctx.ocr is None:
+        return None, None
+    t0 = perf_counter()
+    diag = await asyncio.to_thread(vision.extract_dialogue_scene, ctx.ocr, frame)
+    if ctx.telemetry is not None:
+        ctx.telemetry.record_elapsed(
+            "perception.ocr", t0, ctx.trace_id, ok=True, kind="dialogue", hit=diag is not None
+        )
+    if diag is None or diag.is_tutorial:
+        return diag, None
+    line = diag.formatted_line
+    if line and (not ctx.story_buffer or ctx.story_buffer[-1] != line):
+        ctx.story_buffer.append(line)
+    if diag.choices:
+        return diag, {
+            "recent_dialogue": list(ctx.story_buffer)[-15:],
+            "dialogue_choices": list(diag.choices),
+        }
+    return diag, None
 
 
 async def acquire_step(
@@ -105,13 +135,51 @@ async def acquire_step(
         and (checked := adv.rescue_frame_transform(pending[0], pending[1], live)) is not None
     ):
         ctx.steps, ctx.last_frame = step, live.frame_number
-        return live, checked[0], checked[1], pending[2], True
+        return live, checked[0], checked[1], pending[2], True, False
+
+    pre_frame: RingFrame | None = None
+    extra_story_ctx: dict[str, object] | None = None
+    if ctx.ocr is not None and "space" in ctx.profile.key_scan_codes:
+        pre_frame = await control.until_pause(step_runner.stable_frame(ctx.frames, ctx.config))
+        if control.paused:
+            ctx.steps = step - 1
+            return None
+        if pre_frame is None:
+            return ctx.stuck(goal, "no_fresh_frame", "no fresh capture")
+        diag, extra_story_ctx = await _scan_dialogue(ctx, pre_frame)
+        if diag is not None and not diag.is_tutorial and not diag.choices and diag.line:
+            line = diag.formatted_line
+            if line == ctx.fast_diag_line:
+                ctx.fast_diag_repeats += 1
+            else:
+                ctx.fast_diag_line = line
+                ctx.fast_diag_repeats = 0
+            if ctx.fast_diag_repeats < 2:
+                ctx.steps, ctx.last_frame = step, pre_frame.frame_number
+                sig = vision.frame_signature(pre_frame)
+                fast_decision = skills.AgentDecision(
+                    observation=f"对话字幕: {line[:100]}",
+                    proposal=skills.KeyProposal("space", "dialogue_fast_path", "推进下一句台词"),
+                    screen_kind="dialogue",
+                    dialogue_line=line,
+                )
+                return (
+                    pre_frame,
+                    sig,
+                    vision.FrameTransform.full_frame(pre_frame),
+                    fast_decision,
+                    False,
+                    True,
+                )
+
     ctx.progress(prompt_goal, prompt_step, "thinking")
 
     def mark_frame(f: RingFrame) -> None:
         ctx.steps, ctx.last_frame = step, f.frame_number
 
     session_ctx = notebook.to_prompt_dict(omit_active=True) if notebook else None
+    if extra_story_ctx is not None:
+        session_ctx = {**(session_ctx or {}), **extra_story_ctx}
     obs_coro = step_runner.observe_step_with_guards(
         ctx.vlm,
         ctx.profile,
@@ -127,6 +195,7 @@ async def acquire_step(
         session_context=session_ctx,
         trace_id=ctx.trace_id,
         troubleshooter=ctx.troubleshooter,
+        pre_frame=pre_frame,
     )
     res = await control.until_pause(obs_coro)
     if control.paused:
@@ -134,7 +203,7 @@ async def acquire_step(
         return None
     if res is None:
         return ctx.stuck(goal, "no_fresh_frame", "no fresh capture")
-    return (*res, False)
+    return (*res, False, False)
 
 
 async def run_single_step(
@@ -164,7 +233,7 @@ async def run_single_step(
     attrs: dict[str, object] = {}
     change_level = expected_effect = summary = ""
     terminal: GoalCompleted | GoalStuck | None = None
-    is_rescue = phase_changed = is_model_stop = False
+    is_rescue = is_fast_path = phase_changed = is_model_stop = False
     try:
         try:
             acquired = await acquire_step(
@@ -201,8 +270,15 @@ async def run_single_step(
             status = acquired.reason
             return StepTurnOutcome("terminal", outcome=acquired)
 
-        frame, sig, transform, decision, is_rescue = acquired
+        frame, sig, transform, decision, is_rescue, is_fast_path = acquired
         number = frame.frame_number
+        if decision.screen_kind:
+            ctx.last_screen_kind = decision.screen_kind
+        if decision.dialogue_line and (
+            not ctx.story_buffer or ctx.story_buffer[-1] != decision.dialogue_line
+        ):
+            ctx.story_buffer.append(decision.dialogue_line)
+
         step_runner.on_decision_received(
             decision,
             is_rescue=is_rescue,
@@ -216,10 +292,14 @@ async def run_single_step(
             attrs=attrs,
             on_milestone_step=(
                 (lambda: setattr(cont, "milestone_steps", cont.milestone_steps + 1))
-                if cont
+                if (cont and not is_fast_path)
                 else None
             ),
         )
+        if is_fast_path and ctx.telemetry is not None:
+            ctx.telemetry.record_elapsed(
+                "loop.fast_path", start, ctx.trace_id, ok=True, kind="dialogue", step=step
+            )
         if ctx.aborted(control) or (deadline is not None and clock() >= deadline):
             return StepTurnOutcome("abort")
 
@@ -271,13 +351,16 @@ async def run_single_step(
                 attrs=attrs,
                 on_progress=partial(ctx.progress, prompt_goal, prompt_step),
                 repeatable_keywords=repeatable_keywords,
+                ocr=ctx.ocr,
             )
             if r.kind == "abort":
                 return StepTurnOutcome("abort")
             if r.kind == "voice_wait":
                 ctx.steps = step - 1
-                if cont:
+                if cont and not is_fast_path:
                     cont.milestone_steps -= 1
+                if is_fast_path:
+                    ctx.fast_diag_repeats = max(0, ctx.fast_diag_repeats - 1)
                 status = r.status
                 return StepTurnOutcome("retry", frame_number=number)
             action, summary, status = r.action, r.summary, r.status
@@ -286,6 +369,10 @@ async def run_single_step(
                 return StepTurnOutcome("terminal", outcome=r.released)
             ctx.pending = r.pending
             local_progressed, after_sig = r.local_progressed, r.after_sig or sig
+            if r.transient_toast:
+                ctx.troubleshooter.set_transient_toast(r.transient_toast)
+                if notebook is not None:
+                    notebook.update_facts({"瞬态提示": r.transient_toast})
             if not isinstance(proposal, skills.WaitProposal) and cont:
                 cont.milestone_actions += 1
             if r.emit_first and ctx.telemetry is not None:

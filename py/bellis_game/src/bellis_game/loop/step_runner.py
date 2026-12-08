@@ -7,7 +7,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from bellis_game.io import RingFrame
-from bellis_game.perception import FrameTransform, GameProfile
+from bellis_game.perception import (
+    FrameTransform,
+    GameProfile,
+    OcrEngine,
+    extract_transient_toast,
+)
 from bellis_game.skills import (
     ActionExecutor,
     AgentDecision,
@@ -82,6 +87,7 @@ class InputStepResult:
     emit_first: bool = False
     local_progressed: bool = False
     after_sig: bytes = b""
+    transient_toast: str = ""
 
 
 def resolve_non_input(
@@ -232,6 +238,7 @@ async def execute_input_step(
     attrs: dict[str, object],
     on_progress: Callable[..., None],
     repeatable_keywords: Sequence[str] = (),
+    ocr: OcrEngine | None = None,
 ) -> InputStepResult:
     is_wait = isinstance(proposal, WaitProposal)
     if not is_rescue and not is_wait and not st.voice_waited and voice is not None and voice.busy:
@@ -287,6 +294,7 @@ async def execute_input_step(
     loop_reason: str | None = None
     local_progressed = False
     after_sig = sig
+    transient_toast = ""
     status = execution.status
     executed = status in _EXECUTED
     if executed:
@@ -302,6 +310,16 @@ async def execute_input_step(
             expected_effect=expected,
             repeatable_keywords=repeatable_keywords,
         )
+        if (
+            ocr is not None
+            and not is_wait
+            and (
+                status == ExecutionStatus.NO_VISUAL_CHANGE
+                or (execution.change_level == "minor" and not local_progressed)
+            )
+        ):
+            toast_frame = execution.after_frame or frame
+            transient_toast = await asyncio.to_thread(extract_transient_toast, ocr, toast_frame)
     stuck: tuple[str, str] | None = None
     if status == ExecutionStatus.VERIFIED_CHANGED:
         st.no_change = 0
@@ -343,6 +361,7 @@ async def execute_input_step(
         emit_first,
         local_progressed,
         after_sig,
+        transient_toast,
     )
 
 
@@ -362,13 +381,18 @@ async def observe_step_with_guards(
     session_context: dict[str, object] | None,
     trace_id: str,
     troubleshooter: Troubleshooter | None = None,
+    pre_frame: RingFrame | None = None,
 ) -> tuple[RingFrame, bytes, FrameTransform, AgentDecision] | None:
     last_click = pending.to_prompt_dict() if isinstance(pending, PendingClick) else None
     last_drag = pending.to_prompt_dict() if isinstance(pending, PendingDrag) else None
+
+    async def _get_frame() -> RingFrame | None:
+        return pre_frame if pre_frame is not None else await stable_frame(frames, cfg)
+
     return await events.observe_stable_step(
         vlm,
         profile,
-        stable_frame(frames, cfg),
+        _get_frame(),
         prompt_goal,
         step_index=step_index,
         history=history,

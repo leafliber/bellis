@@ -22,11 +22,13 @@ from bellis_game.io.protocol import Producer
 from bellis_game.perception import (
     DoubaoSearchClient,
     GameProfile,
+    OcrEngine,
     VlmClient,
     VlmConfig,
     VoiceActivityMonitor,
     VoiceSnapshot,
     default_vad_model_path,
+    load_default_ocr_engine,
     load_default_vad_model,
     load_game_profile,
 )
@@ -65,6 +67,8 @@ def _runtime_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model")
     parser.add_argument("--llm-config", type=Path)
     parser.add_argument("--vad-model", type=Path)
+    parser.add_argument("--ocr-dir", type=Path)
+    parser.add_argument("--no-ocr", action="store_true")
     parser.add_argument("--no-audio", action="store_true")
     parser.add_argument("--max-width", type=int, default=3840)
     parser.add_argument("--max-height", type=int, default=2160)
@@ -178,6 +182,7 @@ async def open_loop(
     searcher: DoubaoSearchClient | None = None,
     audio_ring: AudioRing | None = None,
     voice: VoiceMonitor | None = None,
+    ocr: OcrEngine | None = None,
     on_step: Callable[[ActionRecord], None] | None = None,
 ) -> FastLoop:
     producer = Producer(GAME_AGENT_ROLE, generation=1)
@@ -197,6 +202,7 @@ async def open_loop(
         searcher=searcher,
         telemetry=telemetry,
         voice=voice,
+        ocr=ocr,
         on_step=on_step,
     )
     stack.push_async_callback(loop.close)
@@ -233,6 +239,16 @@ def report_outcome(outcome: LoopOutcome) -> int:
     if isinstance(outcome, GoalCompleted):
         return 0
     return 2 if isinstance(outcome, ControlReleased) else 1
+
+
+def _build_ocr_engine(args: argparse.Namespace) -> OcrEngine | None:
+    if getattr(args, "no_ocr", False):
+        return None
+    try:
+        return load_default_ocr_engine(getattr(args, "ocr_dir", None))
+    except Exception as exc:
+        print(f"[game-agent] OCR disabled ({exc})", flush=True)
+        return None
 
 
 def _build_voice_monitor(
@@ -334,6 +350,7 @@ async def _serve(args: argparse.Namespace) -> int:
             args.vad_model,
             on_change=lambda snap: session.on_voice_changed(snap.state.value, snap.reason),
         )
+        ocr = _build_ocr_engine(args)
         session = GameSession(
             core,
             ring,
@@ -344,6 +361,7 @@ async def _serve(args: argparse.Namespace) -> int:
             searcher=searcher,
             telemetry=telemetry,
             voice=voice,
+            ocr=ocr,
             lock_vlm_route=args.base_url is not None or args.model is not None,
             on_connected=lambda: print(
                 f"[game-agent] connected host ({args.link_cred})", flush=True
@@ -395,6 +413,7 @@ async def _run(args: argparse.Namespace) -> int:
             else None
         )
         voice = _build_voice_monitor(audio_ring, args.vad_model)
+        ocr = _build_ocr_engine(args)
         loop = await open_loop(
             stack,
             options,
@@ -406,6 +425,7 @@ async def _run(args: argparse.Namespace) -> int:
             searcher=searcher,
             audio_ring=audio_ring,
             voice=voice,
+            ocr=ocr,
             on_step=(lambda record: _log_json("[step]", record.to_prompt_dict()))
             if continuous
             else None,

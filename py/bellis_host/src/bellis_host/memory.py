@@ -6,6 +6,8 @@ import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 
+from bellis_common.spoilers import SPOILER_MASK_NOTICE, looks_like_spoiler_danmaku
+
 from .audience import looks_like_injection, sanitize_text
 from .console_http import Data, HttpError
 from .store import HostStore
@@ -98,6 +100,8 @@ def check_public_memory_text(text: str) -> tuple[str, ...]:
     cats = [name for name, pattern in _PATTERNS.items() if pattern.search(compact)]
     if looks_like_injection(visible) or looks_like_injection(compact):
         cats.append("injection")
+    if SPOILER_MASK_NOTICE in visible or looks_like_spoiler_danmaku(visible):
+        cats.append("spoiler")
     return tuple(cats)
 
 

@@ -83,6 +83,8 @@ def build_system_prompt(profile: GameProfile, *, mode_prompt: str = "") -> str:
         "currency shops/upgrades (局内金币商店/购买经验/刷新/装备) ARE safe.\n"
         "Honor hints, strategy, and avoid unless unsafe. Return stop immediately on unknown, "
         "unexpected, or risky screens.\n"
+        "Story epistemic lock: on dialogue/choice screens, decide strictly as a FIRST-TIME player "
+        "from observed lines only; never rely on unoccurred plot spoilers or future twists.\n"
         "Output ONLY one flat JSON object with NO nested objects (except "
         "bbox_2d/from_bbox_2d/to_bbox_2d arrays) and NO extra keys. Omit unused fields.\n"
         f"Required: observation (visible evidence), action ({' | '.join(actions)}).\n"

@@ -1,75 +1,26 @@
 """Host intent journal. Open one HostStore per host lifetime to run restart recovery."""
 
-import hashlib
+from __future__ import annotations
+
 import json
 import sqlite3
 import time
 from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from threading import RLock
 from typing import Literal, Self
 
+from . import store_intents as si
+from . import store_memories as sm
+from .store_intents import EventRecord as EventRecord
+from .store_intents import IntentRecord as IntentRecord
+from .store_intents import IntentSource as IntentSource
+from .store_intents import IntentState as IntentState
+from .store_intents import StoreError as StoreError
+from .store_intents import payload_hash as payload_hash
 
-class StoreError(RuntimeError):
-    """The journal could not perform the requested operation."""
-
-
-class IntentState(StrEnum):
-    PENDING = "pending"
-    EXECUTING = "executing"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    UNKNOWN = "unknown"
-
-
-class IntentSource(StrEnum):
-    OPERATOR = "operator"
-    SYSTEM = "system"
-    AGENT = "agent"
-    UNTRUSTED = "untrusted"
-
-
-@dataclass(frozen=True)
-class EventRecord:
-    seq: int
-    event_type: str
-    source: str
-    occurred_at_ms: int
-    recorded_at_ms: int
-    data: object
-
-
-@dataclass(frozen=True)
-class IntentRecord:
-    id: int
-    key: str
-    intent_type: str
-    target: str
-    payload_hash: str
-    source: IntentSource
-    capabilities: frozenset[str]
-    time_sensitive: bool
-    state: IntentState
-    result: object
-    error: str | None
-    created_at_ms: int
-    updated_at_ms: int
-
-
-def _json(value: object) -> str:
-    return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    )
-
-
-def payload_hash(payload: object) -> str:
-    return hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
-
-
-_SCHEMA = """
+_SCHEMA = f"""
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO meta VALUES ('schema_version','1');
@@ -90,22 +41,7 @@ CREATE TABLE IF NOT EXISTS intents(
     state TEXT NOT NULL CHECK (state IN ('pending','executing','succeeded','failed','unknown')),
     result TEXT, error TEXT, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS intents_state ON intents(state);
-CREATE TABLE IF NOT EXISTS public_memories(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL,
-    viewer_id TEXT NOT NULL DEFAULT '', viewer_name TEXT NOT NULL DEFAULT '',
-    topic TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'director',
-    created_at_ms INTEGER NOT NULL, last_used_at_ms INTEGER NOT NULL) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS memory_content ON public_memories(lower(replace(content,' ','')));
-CREATE INDEX IF NOT EXISTS memory_recent ON public_memories(last_used_at_ms DESC, id DESC);
-CREATE TABLE IF NOT EXISTS game_knowledge(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, game_id TEXT NOT NULL, content TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'tip' CHECK (kind IN ('tip','avoid')),
-    source TEXT NOT NULL DEFAULT 'director',
-    created_at_ms INTEGER NOT NULL, last_used_at_ms INTEGER NOT NULL) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS game_knowledge_entry
-    ON game_knowledge(game_id, lower(replace(content,' ','')));
-CREATE INDEX IF NOT EXISTS game_knowledge_recent
-    ON game_knowledge(game_id, last_used_at_ms DESC, id DESC);
+{sm.MEMORY_TABLES_DDL}
 CREATE TABLE IF NOT EXISTS lease_tokens(
     resource TEXT PRIMARY KEY, token INTEGER NOT NULL CHECK (token > 0)) STRICT, WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS token_increases BEFORE UPDATE ON lease_tokens
@@ -117,17 +53,6 @@ CREATE TRIGGER IF NOT EXISTS tokens_no_reset BEFORE INSERT ON lease_tokens
     WHEN NEW.token <= (SELECT token FROM lease_tokens WHERE resource=NEW.resource)
     BEGIN SELECT RAISE(ABORT, 'lease token must increase'); END;
 """
-
-
-def _intent(row: sqlite3.Row) -> IntentRecord:
-    fields = dict(row)
-    fields["intent_type"] = fields.pop("type")
-    fields["source"] = IntentSource(row["source"])
-    fields["state"] = IntentState(row["state"])
-    fields["capabilities"] = frozenset(json.loads(row["capabilities"]))
-    fields["time_sensitive"] = bool(row["time_sensitive"])
-    fields["result"] = json.loads(row["result"] or "null")
-    return IntentRecord(**fields)
 
 
 class HostStore:
@@ -147,6 +72,7 @@ class HostStore:
                     raise StoreError("WAL unavailable")
                 db.execute("PRAGMA synchronous = FULL")
                 db.executescript(_SCHEMA)
+                sm.migrate_game_knowledge_columns(db)
                 version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
                 if version[0] != "1":
                     raise StoreError("unsupported schema version")
@@ -155,7 +81,9 @@ class HostStore:
                     "updated_at_ms=? WHERE state IN ('pending','executing') RETURNING *",
                     (self._now(),),
                 )
-                self.recovered_intents = tuple(sorted(map(_intent, rows), key=lambda i: i.id))
+                self.recovered_intents = tuple(
+                    sorted(map(si.decode_intent, rows), key=lambda i: i.id)
+                )
                 for intent in self.recovered_intents:
                     self._event("intent.recovered", {"id": intent.id, "key": intent.key})
         except BaseException:
@@ -173,15 +101,14 @@ class HostStore:
     def _event(
         self, event_type: str, data: object, source: str = "host", occurred_at_ms: int | None = None
     ) -> EventRecord:
-        now = self._now()
-        occurred = now if occurred_at_ms is None else occurred_at_ms
-        encoded = _json(data)
-        seq = self._db.execute(
-            "INSERT INTO events(type,source,occurred_at_ms,recorded_at_ms,data) VALUES(?,?,?,?,?) "
-            "RETURNING seq",
-            (event_type, source, occurred, now, encoded),
-        ).fetchone()[0]
-        return EventRecord(seq, event_type, source, occurred, now, json.loads(encoded))
+        return si.append_event_row(
+            self._db,
+            self._now,
+            event_type,
+            data,
+            source=source,
+            occurred_at_ms=occurred_at_ms,
+        )
 
     def append_event(
         self,
@@ -204,13 +131,6 @@ class HostStore:
                 for seq, kind, src, occurred, recorded, data in rows
             ]
 
-    def _memory_time(
-        self, db: sqlite3.Connection, table: Literal["public_memories", "game_knowledge"]
-    ) -> int:
-        # Preserve LRU order even for multiple operations in one clock tick.
-        latest = db.execute(f"SELECT max(last_used_at_ms) FROM {table}").fetchone()[0]
-        return max(self._now(), latest + 1) if latest is not None else self._now()
-
     def upsert_public_memory(
         self,
         content: str,
@@ -222,19 +142,16 @@ class HostStore:
         max_entries: int,
     ) -> sqlite3.Row:
         with self._access() as db:
-            now = self._memory_time(db, "public_memories")
-            row = db.execute(
-                "INSERT INTO public_memories(content, viewer_id, viewer_name, topic, source,"
-                " created_at_ms, last_used_at_ms) VALUES(?,?,?,?,?,?,?)"
-                " ON CONFLICT DO UPDATE SET last_used_at_ms=excluded.last_used_at_ms RETURNING *",
-                (content, viewer_id, viewer_name, topic, source, now, now),
-            ).fetchone()
-            db.execute(
-                "DELETE FROM public_memories WHERE id IN (SELECT id FROM public_memories"
-                " ORDER BY last_used_at_ms DESC, id DESC LIMIT -1 OFFSET ?)",
-                (max_entries,),
+            return sm.upsert_public_memory_row(
+                db,
+                self._now,
+                content=content,
+                viewer_id=viewer_id,
+                viewer_name=viewer_name,
+                topic=topic,
+                source=source,
+                max_entries=max_entries,
             )
-            return row
 
     def list_public_memories(self, limit: int) -> list[sqlite3.Row]:
         with self._access() as db:
@@ -244,13 +161,8 @@ class HostStore:
             ).fetchall()
 
     def touch_public_memories(self, ids: Collection[int]) -> None:
-        if ids:
-            with self._access() as db:
-                now = self._memory_time(db, "public_memories")
-                db.executemany(
-                    "UPDATE public_memories SET last_used_at_ms=? WHERE id=?",
-                    ((now, memory_id) for memory_id in ids),
-                )
+        with self._access() as db:
+            sm.touch_rows(db, self._now, "public_memories", ids)
 
     def delete_public_memory(self, memory_id: int) -> bool:
         with self._access() as db:
@@ -261,26 +173,67 @@ class HostStore:
 
     def count_public_memories(self) -> int:
         with self._access() as db:
-            return db.execute("SELECT count(*) FROM public_memories").fetchone()[0]
+            return int(db.execute("SELECT count(*) FROM public_memories").fetchone()[0])
 
     def upsert_game_knowledge(
-        self, *, game_id: str, content: str, kind: str, source: str, max_entries: int
+        self,
+        *,
+        game_id: str,
+        content: str,
+        kind: str,
+        source: str,
+        max_entries: int,
+        mode_id: str = "",
+        screen_anchor: str = "",
+        status: str = "promoted",
+        pass_count: int = 1,
+        fail_count: int = 0,
     ) -> sqlite3.Row:
         with self._access() as db:
-            now = self._memory_time(db, "game_knowledge")
-            row = db.execute(
-                "INSERT INTO game_knowledge(game_id, content, kind, source, created_at_ms,"
-                " last_used_at_ms) VALUES(?,?,?,?,?,?) ON CONFLICT DO UPDATE SET"
-                " kind=excluded.kind, source=excluded.source,"
-                " last_used_at_ms=excluded.last_used_at_ms RETURNING *",
-                (game_id, content, kind, source, now, now),
-            ).fetchone()
-            db.execute(
-                "DELETE FROM game_knowledge WHERE id IN (SELECT id FROM game_knowledge"
-                " WHERE game_id=? ORDER BY last_used_at_ms DESC, id DESC LIMIT -1 OFFSET ?)",
-                (game_id, max_entries),
+            return sm.upsert_game_knowledge_row(
+                db,
+                self._now,
+                game_id=game_id,
+                content=content,
+                kind=kind,
+                source=source,
+                max_entries=max_entries,
+                mode_id=mode_id,
+                screen_anchor=screen_anchor,
+                status=status,
+                pass_count=pass_count,
+                fail_count=fail_count,
             )
-            return row
+
+    def record_scoped_lesson_outcome(
+        self,
+        *,
+        game_id: str,
+        mode_id: str,
+        screen_anchor: str,
+        content: str,
+        kind: str,
+        verified: bool,
+        source: str = "auto_verifier",
+        promote_threshold: int = 2,
+        quarantine_threshold: int = 2,
+        max_entries: int = 100,
+    ) -> sqlite3.Row | None:
+        with self._access() as db:
+            return sm.apply_scoped_lesson_outcome_row(
+                db,
+                self._now,
+                game_id=game_id,
+                mode_id=mode_id,
+                screen_anchor=screen_anchor,
+                content=content,
+                kind=kind,
+                verified=verified,
+                source=source,
+                promote_threshold=promote_threshold,
+                quarantine_threshold=quarantine_threshold,
+                max_entries=max_entries,
+            )
 
     def list_game_knowledge(
         self, game_id: str | None = None, *, limit: int = 100
@@ -297,47 +250,89 @@ class HostStore:
             )
 
     def touch_game_knowledge(self, ids: Collection[int]) -> None:
-        if ids:
-            with self._access() as db:
-                now = self._memory_time(db, "game_knowledge")
-                db.executemany(
-                    "UPDATE game_knowledge SET last_used_at_ms=? WHERE id=?",
-                    ((now, entry_id) for entry_id in ids),
-                )
+        with self._access() as db:
+            sm.touch_rows(db, self._now, "game_knowledge", ids)
 
     def delete_game_knowledge(self, entry_id: int) -> bool:
         with self._access() as db:
             return bool(db.execute("DELETE FROM game_knowledge WHERE id=?", (entry_id,)).rowcount)
+
+    def append_story_episode(
+        self,
+        *,
+        game_id: str,
+        summary: str,
+        speakers: str = "",
+        line_count: int = 1,
+        max_episodes: int = 80,
+    ) -> sqlite3.Row:
+        with self._access() as db:
+            return sm.append_story_episode_row(
+                db,
+                self._now,
+                game_id=game_id,
+                summary=summary,
+                speakers=speakers,
+                line_count=line_count,
+                max_episodes=max_episodes,
+            )
+
+    def list_story_episodes(self, game_id: str, *, limit: int = 10) -> tuple[sqlite3.Row, ...]:
+        with self._access() as db:
+            return sm.list_story_episode_rows(db, game_id, limit=limit)
+
+    def upsert_observed_lore(
+        self, *, game_id: str, term: str, note: str = "", max_terms: int = 120
+    ) -> sqlite3.Row:
+        with self._access() as db:
+            return sm.upsert_observed_lore_row(
+                db, self._now, game_id=game_id, term=term, note=note, max_terms=max_terms
+            )
+
+    def list_observed_lore(self, game_id: str, *, limit: int = 20) -> tuple[sqlite3.Row, ...]:
+        with self._access() as db:
+            return sm.list_observed_lore_rows(db, game_id, limit=limit)
 
     def clear_memories(
         self, *, clear_knowledge: bool = False, source: str = "operator"
     ) -> dict[str, int]:
         with self._access() as db:
             mem = db.execute("DELETE FROM public_memories").rowcount
-            know = db.execute("DELETE FROM game_knowledge").rowcount if clear_knowledge else 0
+            know = 0
+            episodes = 0
+            if clear_knowledge:
+                know = db.execute("DELETE FROM game_knowledge").rowcount
+                episodes = db.execute("DELETE FROM story_episodes").rowcount
+                db.execute("DELETE FROM observed_lore")
             counts = {"public_memories": mem, "game_knowledge": know}
-            self._event("memory.reset", {**counts, "clear_knowledge": clear_knowledge}, source)
+            self._event(
+                "memory.reset",
+                {**counts, "story_episodes": episodes, "clear_knowledge": clear_knowledge},
+                source,
+            )
             return counts
 
     def next_lease_token(self, resource: str) -> int:
         with self._access() as db:
-            return db.execute(
-                "INSERT INTO lease_tokens VALUES(?1, COALESCE("
-                "(SELECT token+1 FROM lease_tokens WHERE resource=?1),1)) "
-                "ON CONFLICT(resource) DO UPDATE SET token=excluded.token RETURNING token",
-                (resource,),
-            ).fetchone()[0]
+            return int(
+                db.execute(
+                    "INSERT INTO lease_tokens VALUES(?1, COALESCE("
+                    "(SELECT token+1 FROM lease_tokens WHERE resource=?1),1)) "
+                    "ON CONFLICT(resource) DO UPDATE SET token=excluded.token RETURNING token",
+                    (resource,),
+                ).fetchone()[0]
+            )
 
     def current_lease_token(self, resource: str) -> int:
         with self._access() as db:
-            query = "SELECT token FROM lease_tokens WHERE resource=?"
-            row = db.execute(query, (resource,)).fetchone()
-            return row[0] if row else 0
+            row = db.execute(
+                "SELECT token FROM lease_tokens WHERE resource=?", (resource,)
+            ).fetchone()
+            return int(row[0]) if row else 0
 
     def record_control(
         self, event: str, source: str, revoked: Mapping[str, int], reason: str
     ) -> None:
-        """Fence revoked tokens and journal the control without superseding a later grant."""
         with self._access() as db:
             db.executemany(
                 "UPDATE lease_tokens SET token=token+1 WHERE resource=? AND token=?",
@@ -356,23 +351,18 @@ class HostStore:
         *,
         time_sensitive: bool = True,
     ) -> tuple[IntentRecord, bool]:
-        digest = payload_hash(payload)
         with self._access() as db:
-            now = self._now()
-            caps = _json(sorted(set(capabilities)))
-            row = db.execute(
-                "INSERT INTO intents(key,type,target,payload_hash,source,capabilities,"
-                "time_sensitive,state,created_at_ms,updated_at_ms) "
-                "VALUES(?,?,?,?,?,?,?,'pending',?,?) ON CONFLICT(key) DO NOTHING RETURNING *",
-                (key, intent_type, target, digest, source, caps, time_sensitive, now, now),
-            ).fetchone()
-            if row:
-                self._event("intent.created", {"id": row["id"], "key": key})
-                return _intent(row), False
-            existing = _intent(db.execute("SELECT * FROM intents WHERE key=?", (key,)).fetchone())
-            if existing.payload_hash != digest:
-                raise StoreError("intent key has a different payload hash")
-            return existing, True
+            return si.create_intent_row(
+                db,
+                self._now,
+                key=key,
+                intent_type=intent_type,
+                target=target,
+                payload=payload,
+                source=source,
+                capabilities=capabilities,
+                time_sensitive=time_sensitive,
+            )
 
     def mark_executing(self, intent_id: int) -> IntentRecord:
         with self._access() as db:
@@ -383,7 +373,7 @@ class HostStore:
             ).fetchone()
             if not row:
                 raise StoreError("intent is not pending")
-            return _intent(row)
+            return si.decode_intent(row)
 
     def finish_intent(
         self,
@@ -393,24 +383,13 @@ class HostStore:
         result: object = None,
         error: str | None = None,
     ) -> IntentRecord:
-        if state not in (IntentState.SUCCEEDED, IntentState.FAILED, IntentState.UNKNOWN):
-            raise StoreError("expected final intent state")
         with self._access() as db:
-            encoded = None if result is None else _json(result)
-            row = db.execute(
-                "UPDATE intents SET state=?, result=?, error=?, updated_at_ms=? "
-                "WHERE id=? AND state IN ('pending','executing') RETURNING *",
-                (state, encoded, error, self._now(), intent_id),
-            ).fetchone()
-            if not row:
-                raise StoreError("intent is missing or already final")
-            self._event("intent.finished", {"id": intent_id, "key": row["key"], "state": state})
-            return _intent(row)
+            return si.finish_intent_row(db, self._now, intent_id, state, result=result, error=error)
 
     def list_unknown_intents(self) -> tuple[IntentRecord, ...]:
         with self._access() as db:
             rows = db.execute("SELECT * FROM intents WHERE state='unknown' ORDER BY id")
-            return tuple(map(_intent, rows))
+            return tuple(map(si.decode_intent, rows))
 
     def resolve_unknown_intent(
         self,
@@ -420,61 +399,15 @@ class HostStore:
         note: str = "",
         actor: str = "operator",
     ) -> IntentRecord:
-        if type(intent_id) is not int or intent_id < 1:
-            raise ValueError("intent_id must be a positive integer")
-        if resolution not in (IntentState.SUCCEEDED, IntentState.FAILED):
-            raise StoreError("expected succeeded or failed resolution")
-        if (
-            not isinstance(note, str)  # pyright: ignore[reportUnnecessaryIsInstance]
-            or not isinstance(actor, str)  # pyright: ignore[reportUnnecessaryIsInstance]
-            or not actor.strip()
-        ):
-            raise ValueError("expected string note and non-empty actor")
-        clean_note, clean_actor = note.strip(), actor.strip()
-        clean_note.encode("utf-8")
-        clean_actor.encode("utf-8")
         with self._access() as db:
-            existing = db.execute(
-                "SELECT * FROM intents WHERE id=? AND state='unknown'", (intent_id,)
-            ).fetchone()
-            if not existing:
-                raise StoreError("intent is missing or not unknown")
-            prior_error = existing["error"]
-            resolved_result = {
-                "resolved_from": IntentState.UNKNOWN.value,
-                "resolution": resolution.value,
-                "actor": clean_actor,
-                "note": clean_note,
-                "prior_error": prior_error,
-            }
-            final_error = (
-                None
-                if resolution == IntentState.SUCCEEDED
-                else (clean_note or prior_error or "resolved_failed")
+            return si.resolve_unknown_intent_row(
+                db, self._now, intent_id, resolution, note=note, actor=actor
             )
-            row = db.execute(
-                "UPDATE intents SET state=?, result=?, error=?, updated_at_ms=? "
-                "WHERE id=? AND state='unknown' RETURNING *",
-                (resolution, _json(resolved_result), final_error, self._now(), intent_id),
-            ).fetchone()
-            if not row:
-                raise StoreError("intent is missing or not unknown")
-            self._event(
-                "intent.resolved",
-                {
-                    "id": intent_id,
-                    "key": row["key"],
-                    "state": resolution.value,
-                    "note": clean_note,
-                },
-                source=clean_actor,
-            )
-            return _intent(row)
 
     def get_intent(self, key: str) -> IntentRecord | None:
         with self._access() as db:
             row = db.execute("SELECT * FROM intents WHERE key=?", (key,)).fetchone()
-            return _intent(row) if row else None
+            return si.decode_intent(row) if row else None
 
     @property
     def closed(self) -> bool:

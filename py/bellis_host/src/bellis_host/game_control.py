@@ -27,6 +27,7 @@ from .game_knowledge import (
 from .game_knowledge import SessionObjective as SessionObjective
 from .game_knowledge import parse_game_directive as parse_game_directive
 from .game_link import GameLinkSnapshot, HostGameLink
+from .narrative import StoryJournalService
 from .safety import EmergencySummary, HostMode, IntentRequest, SafetyCore, SafetyError
 from .store import HostStore, IntentSource, IntentState, StoreError
 
@@ -43,6 +44,7 @@ class GameController:
         permit_armed: Callable[[], bool] | None = None,
         telemetry: JsonlTelemetry | None = None,
         knowledge: GameKnowledgeService | None = None,
+        story_journal: StoryJournalService | None = None,
     ):
         self._telemetry = telemetry
         self._safety, self._store, self.link = safety, store, link
@@ -53,6 +55,7 @@ class GameController:
         self._admission = asyncio.Lock()
         self._objective: SessionObjective | None = None
         self._knowledge = knowledge
+        self._story_journal = story_journal
         self._operator_hints: deque[str] = deque(maxlen=6)
         self._last_dispatch: dict[str, object] | None = None
         self._paused_for_takeover = False
@@ -399,6 +402,14 @@ class GameController:
         if fatal:
             self._emergency_halted = True
             self._auto_play_on_arm = False
+        if self._story_journal is not None and (gid := self.link.snapshot().game_id):
+            if isinstance(event, ev.SceneObserved):
+                self._story_journal.observe_scene(gid, event.screen_kind, event.dialogue_line)
+            elif (
+                isinstance(event, ev.GoalCompleted | ev.GoalStuck | ev.ControlReleased)
+                and not replaced
+            ):
+                self._story_journal.flush(gid)
         if isinstance(event, ev.GoalCompleted | ev.GoalStuck | ev.ControlReleased) and not replaced:
             self._active_continuous = False
         if self._objective is not None:
@@ -451,6 +462,9 @@ class GameController:
             knowledge=self._recall(snap, texts),
             operator_hints=tuple(self._operator_hints),
             last_dispatch=self._last_dispatch,
+            observed_story=(
+                self._story_journal.director_snapshot(snap.game_id) if self._story_journal else None
+            ),
         )
 
     async def close(self) -> None:

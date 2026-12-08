@@ -16,7 +16,7 @@ from bellis_common.wire_codec import ProtocolError
 
 from bellis_game.io import FrameRingTornError, RingFrame
 from bellis_game.io.protocol import ActionReceiptParams
-from bellis_game.perception import GameProfile, encode_frame
+from bellis_game.perception import GameProfile, OcrEngine, encode_frame
 from bellis_game.skills import ActionExecutor, FrameReader
 
 from .advisor import SearchClient, SessionNotebook
@@ -87,6 +87,7 @@ class GameSession:
         lock_vlm_route: bool = False,
         telemetry: JsonlTelemetry | None = None,
         voice: VoiceMonitor | None = None,
+        ocr: OcrEngine | None = None,
         on_step: Callable[[ActionRecord], None] | None = None,
         on_connected: Callable[[], None] | None = None,
         on_disconnected: Callable[[], None] | None = None,
@@ -96,6 +97,7 @@ class GameSession:
         self._core, self._frames, self._vlm, self._profile = core, frames, vlm, profile
         self._advisor, self._searcher = advisor, searcher
         self._config, self._telemetry, self._voice = config, telemetry, voice
+        self._ocr = ocr
         self._lock_vlm_route = lock_vlm_route
         self._on_step = on_step
         self._on_disconnected = on_disconnected
@@ -360,6 +362,7 @@ class GameSession:
                 config=self._config.loop_config,
                 telemetry=self._telemetry,
                 voice=self._voice,
+                ocr=self._ocr,
                 guards=self._guards,
                 on_step=lambda record: _observe(self._on_step, record),
                 on_event=self._emit_event,

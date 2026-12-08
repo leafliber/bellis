@@ -10,6 +10,11 @@ from functools import partial
 from time import perf_counter
 
 from bellis_common.channel import ChannelError, RpcError
+from bellis_common.spoilers import (
+    is_story_screen,
+    sanitize_mechanic_search_query,
+    scrub_search_snippets,
+)
 from bellis_common.telemetry import JsonlTelemetry, new_trace_id
 
 import bellis_game.perception as vision
@@ -39,6 +44,7 @@ class FastLoop:
         notebook: adv.SessionNotebook | None = None,
         telemetry: JsonlTelemetry | None = None,
         voice: events.VoiceMonitor | None = None,
+        ocr: vision.OcrEngine | None = None,
         guards: loop_guards.SessionGuards | None = None,
         troubleshooter: Troubleshooter | None = None,
         on_step: Callable[[events.ActionRecord], None] | None = None,
@@ -65,6 +71,7 @@ class FastLoop:
             guards=g,
             troubleshooter=ts,
             voice=voice,
+            ocr=ocr,
             telemetry=telemetry,
             on_step=on_step,
             on_event=on_event,
@@ -263,6 +270,11 @@ class FastLoop:
         self._ctx.last_frame, adv_sig = frame.frame_number, vision.frame_signature(frame)
         adv_prog = partial(self._ctx.progress, goal, cont.milestones_done, "advising")
         adv_prog(action="advisor", summary=f"会诊（{trigger}）")
+        in_story = is_story_screen(self._ctx.last_screen_kind)
+        if not in_story and self._ctx.ocr is not None:
+            diag = await asyncio.to_thread(vision.extract_dialogue_scene, self._ctx.ocr, frame)
+            if diag is not None and not diag.is_tutorial:
+                in_story = True
         coro = adv.run_advisor_turn(
             self._advisor,
             self._profile,
@@ -282,6 +294,9 @@ class FastLoop:
             on_agenda=lambda s, o: adv_prog(action="agenda", summary=s, observation=o),
             searcher=self._searcher,
             on_search=lambda q: adv_prog(action="search", summary=f"搜索：{q[:40]}"),
+            search_allowed=not in_story,
+            query_sanitizer=lambda q: sanitize_mechanic_search_query(q, in_story=in_story),
+            snippet_scrubber=scrub_search_snippets,
         )
         if (result := await control.until_pause(coro)) is None:
             return None
